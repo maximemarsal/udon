@@ -1,0 +1,50 @@
+import type { Page, Property, PropertyType, View, ViewType } from "@app/shared";
+import type { pages, properties, views } from "./db/schema";
+
+export function toPage(row: typeof pages.$inferSelect): Page {
+  return {
+    id: row.id,
+    workspaceId: row.workspaceId,
+    parentId: row.parentId,
+    databaseId: row.databaseId,
+    kind: row.kind,
+    title: row.title,
+    icon: row.icon,
+    props: row.props ?? {},
+    position: row.position,
+    createdAt: row.createdAt.toISOString(),
+    createdBy: row.createdBy,
+    updatedAt: row.updatedAt.toISOString(),
+    updatedBy: row.updatedBy,
+    deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
+    seq: row.seq,
+  };
+}
+
+export function fromPage(page: Page, seq: number): typeof pages.$inferInsert {
+  return {
+    id: page.id,
+    workspaceId: page.workspaceId,
+    parentId: page.parentId,
+    databaseId: page.databaseId,
+    kind: page.kind,
+    title: page.title,
+    icon: page.icon,
+    props: page.props,
+    position: page.position,
+    createdAt: new Date(page.createdAt),
+    createdBy: page.createdBy,
+    updatedAt: new Date(page.updatedAt),
+    updatedBy: page.updatedBy,
+    deletedAt: page.deletedAt ? new Date(page.deletedAt) : null,
+    seq,
+  };
+}
+
+export function toProperty(row: typeof properties.$inferSelect): Property {
+  return { ...row, type: row.type as PropertyType, config: row.config ?? {} };
+}
+
+export function toView(row: typeof views.$inferSelect): View {
+  return { ...row, type: row.type as ViewType, config: row.config ?? {} };
+}

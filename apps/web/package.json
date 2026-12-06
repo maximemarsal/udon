@@ -1,0 +1,43 @@
+{
+  "name": "@app/web",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@app/shared": "workspace:*",
+    "@hocuspocus/provider": "^4.9.0",
+    "@tanstack/react-router": "^1.171.0",
+    "@tiptap/core": "^3.35.1",
+    "@tiptap/extension-collaboration": "^3.35.1",
+    "@tiptap/extension-collaboration-caret": "^3.35.1",
+    "@tiptap/extension-list": "^3.35.1",
+    "@tiptap/extensions": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
+    "@tiptap/suggestion": "^3.35.1",
+    "@tiptap/y-tiptap": "^3.3.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.88.0",
+    "radix-ui": "^1.8.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "yjs": "^13.6.33",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

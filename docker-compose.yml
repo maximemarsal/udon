@@ -1,0 +1,37 @@
+# Recommended setup: the application next to a real Postgres.
+#   docker compose up -d      then open http://localhost:3000
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: postgres://app:app@db:5432/app
+      # Public address when served behind a domain name, e.g. https://docs.example.com
+      APP_URL: ${APP_URL:-}
+    volumes:
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    # Not published to the host: only the application can reach it, on the private network.
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: app
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  app-data:
+  db-data:

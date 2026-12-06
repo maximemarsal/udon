@@ -1,0 +1,96 @@
+import type { IncomingMessage } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { serve } from "@hono/node-server";
+import { WebSocketServer } from "ws";
+import { createApp } from "./app";
+import { createAuth, getSessionUser, isTrustedOrigin } from "./auth";
+import { createCollab } from "./collab";
+import type { Config } from "./config";
+import { openDatabase } from "./db";
+import { Hub } from "./hub";
+import { attachSync } from "./sync";
+
+export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "secret" | "migrationsDir" | "webDist"> & {
+  /** `null` keeps the embedded database in memory. */
+  dataDir: string | null;
+};
+
+function toHeaders(request: IncomingMessage): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (Array.isArray(value)) value.forEach((item) => headers.append(key, item));
+    else if (value !== undefined) headers.set(key, value);
+  }
+  return headers;
+}
+
+function reject(socket: Duplex, status: string): void {
+  socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+  socket.destroy();
+}
+
+export async function startServer(options: ServerOptions) {
+  const database = await openDatabase(options);
+  const { db } = database;
+  const auth = createAuth(db, options);
+  const hub = new Hub();
+  const collab = createCollab({ db, auth });
+  const app = createApp({ db, auth, hub, config: options });
+
+  const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+  attachSync(syncWss, { db, hub });
+
+  const http = await new Promise<ReturnType<typeof serve>>((resolve) => {
+    const server = serve({ fetch: app.fetch, port: options.port, hostname: "0.0.0.0" }, () => resolve(server));
+  });
+
+  // One port for everything: HTTP, the data channel and the text channel.
+  http.on("upgrade", (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    socket.on("error", () => socket.destroy());
+    // Anyone can send a handshake: nothing in it may throw out of this listener.
+    try {
+      const url = new URL(request.url ?? "/", "http://localhost");
+      const headers = toHeaders(request);
+      if (!isTrustedOrigin(headers, options.appUrl)) return reject(socket, "403 Forbidden");
+
+      if (url.pathname === "/api/sync") {
+        getSessionUser(auth, headers)
+          .then((user) => {
+            if (!user) return reject(socket, "401 Unauthorized");
+            syncWss.handleUpgrade(request, socket, head, (ws) => syncWss.emit("connection", ws, request, user.id));
+          })
+          .catch(() => reject(socket, "500 Internal Server Error"));
+        return;
+      }
+
+      if (url.pathname === "/api/collab") {
+        // Authentication happens per document, inside the collaboration protocol.
+        const webRequest = new Request(`http://localhost${url.pathname}${url.search}`, { headers });
+        collabWss.handleUpgrade(request, socket, head, (ws) => collab.handle(ws, webRequest));
+        return;
+      }
+
+      reject(socket, "404 Not Found");
+    } catch {
+      reject(socket, "400 Bad Request");
+    }
+  });
+
+  const port = (http.address() as AddressInfo).port;
+
+  return {
+    port,
+    db,
+    databaseKind: database.kind,
+    async close() {
+      await collab.flush();
+      for (const ws of [...syncWss.clients, ...collabWss.clients]) ws.terminate();
+      syncWss.close();
+      collabWss.close();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+      await database.close();
+    },
+  };
+}

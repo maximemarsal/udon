@@ -1,0 +1,1 @@
+CREATE INDEX "changes_tx_idx" ON "changes" USING btree ("tx_id");

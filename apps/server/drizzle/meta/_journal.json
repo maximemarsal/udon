@@ -1,0 +1,20 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796596706460,
+      "tag": "0000_yielding_nova",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796597255909,
+      "tag": "0001_keen_mastermind",
+      "breakpoints": true
+    }
+  ]
+}

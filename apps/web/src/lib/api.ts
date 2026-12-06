@@ -1,0 +1,64 @@
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+    public code?: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+/** Thrown when the server could not be reached at all. */
+export class NetworkError extends Error {
+  constructor() {
+    super("Serveur injoignable.");
+    this.name = "NetworkError";
+  }
+}
+
+const authMessages: Record<string, string> = {
+  INVALID_EMAIL_OR_PASSWORD: "Adresse e-mail ou mot de passe incorrect.",
+  USER_ALREADY_EXISTS: "Un compte existe déjà avec cette adresse e-mail.",
+  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: "Un compte existe déjà avec cette adresse e-mail.",
+  PASSWORD_TOO_SHORT: "Le mot de passe doit contenir au moins 8 caractères.",
+  INVALID_EMAIL: "Cette adresse e-mail n'est pas valide.",
+};
+
+export async function api<T>(
+  method: "GET" | "POST",
+  url: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      headers: body === undefined ? headers : { "content-type": "application/json", ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new NetworkError();
+  }
+  const text = await response.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    // A proxy answered with something that is not ours.
+  }
+  if (!response.ok) {
+    const payload = (data ?? {}) as { error?: string; message?: string; code?: string };
+    const message =
+      (payload.code && authMessages[payload.code]) || payload.error || payload.message || `Erreur ${response.status}`;
+    throw new ApiError(response.status, message, payload.code);
+  }
+  return data as T;
+}
+
+export function wsUrl(path: string): string {
+  const { protocol, host } = window.location;
+  return `${protocol === "https:" ? "wss:" : "ws:"}//${host}${path}`;
+}
