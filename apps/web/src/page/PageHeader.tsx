@@ -103,6 +103,7 @@ export function PageHeader({ page, editable, compact, onEnter }: { page: Page; e
         value={draft}
         placeholder={t("Sans titre")}
         aria-label={t("Titre de la page")}
+        data-page-title
         readOnly={!editable}
         className={cx("block w-full resize-none overflow-hidden bg-transparent font-bold leading-[1.2] tracking-tight placeholder:text-faint/70", compact ? "text-[30px]" : "text-[40px]")}
         onChange={(event) => {

@@ -36,6 +36,13 @@ export function RowPeek({ rowId, onClose }: { rowId: ID; onClose(): void }) {
           className="pop fixed inset-y-0 right-0 z-40 flex w-[min(620px,100vw)] flex-col border-l border-line bg-bg shadow-pop outline-none"
           // Clicking in the database behind is not a way out: it is how the next row gets opened.
           onInteractOutside={(event) => event.preventDefault()}
+          // A row without a name opens ready to be named, as it does on a page of its own.
+          onOpenAutoFocus={(event) => {
+            const title = (event.currentTarget as HTMLElement).querySelector<HTMLElement>("[data-page-title]:not([readonly])");
+            if (!title || page.title) return;
+            event.preventDefault();
+            title.focus();
+          }}
           // Escape first belongs to the text being written (closing a menu, leaving a field).
           onEscapeKeyDown={(event) => {
             if ((event.target as HTMLElement | null)?.closest?.(".ProseMirror, input, textarea")) event.preventDefault();

@@ -1,6 +1,7 @@
 import type { ID, Page, PropValue, View } from "@app/shared";
 import { Check, ChevronDown, Copy, FileText, MoreHorizontal, Pencil, Plus, Trash2 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
+import { useRef } from "react";
 import { duplicatePage, rowFromTemplate } from "../collab/duplicate";
 import { rich, t } from "../i18n";
 import { mutate } from "../lib/store";
@@ -33,6 +34,12 @@ function TemplateIcon({ page }: { page: Page }) {
 export function NewRowButton({ database, view, rows, templates, defaults, addBlank, openRow, setDefault }: NewRowProps) {
   // A default template that was removed since leaves "New" making empty rows again.
   const chosen = templates.find((template) => template.id === view.config.defaultTemplate) ?? null;
+  // A page opened from the menu keeps the focus: the menu must not hand it back to its button as it closes.
+  const opened = useRef(false);
+  const open = (id: ID) => {
+    opened.current = true;
+    openRow(id);
+  };
 
   const fromTemplate = async (template: Page) => {
     const id = await rowFromTemplate(template, defaults);
@@ -42,7 +49,7 @@ export function NewRowButton({ database, view, rows, templates, defaults, addBla
   const newTemplate = () => {
     // Positions are shared with the rows: a template is a row, only kept out of sight.
     const op = { ...newRowOp(database.id, [...rows, ...templates], defaults), template: true as const };
-    if (mutate([op])) openRow(op.id);
+    if (mutate([op])) open(op.id);
   };
 
   return (
@@ -57,7 +64,16 @@ export function NewRowButton({ database, view, rows, templates, defaults, addBla
           </button>
         </DropdownMenu.Trigger>
         <DropdownMenu.Portal>
-          <DropdownMenu.Content align="end" sideOffset={4} collisionPadding={8} className={cx(panel, "w-72 p-1")}>
+          <DropdownMenu.Content
+            align="end"
+            sideOffset={4}
+            collisionPadding={8}
+            className={cx(panel, "w-72 p-1")}
+            onCloseAutoFocus={(event) => {
+              if (opened.current) event.preventDefault();
+              opened.current = false;
+            }}
+          >
             <div className={menuLabel}>{rich("Modèles de {database}", { database: <span className="text-muted">{database.title || t("Sans titre")}</span> })}</div>
             {templates.map((template) => (
               <div key={template.id} className="group/template flex items-center">
@@ -79,7 +95,7 @@ export function NewRowButton({ database, view, rows, templates, defaults, addBla
                         <Check className={cx("size-4 text-muted", template.id !== chosen?.id && "invisible")} />
                         {t("Par défaut dans cette vue")}
                       </DropdownMenu.Item>
-                      <DropdownMenu.Item className={menuItem} onSelect={() => openRow(template.id)}>
+                      <DropdownMenu.Item className={menuItem} onSelect={() => open(template.id)}>
                         <Pencil className="size-4 text-muted" /> {t("Modifier")}
                       </DropdownMenu.Item>
                       <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(template)}>
