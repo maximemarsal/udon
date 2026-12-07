@@ -203,7 +203,9 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 
 `apps/server/src/features/` regroupe ce qui n'est pas une opération du réducteur :
 
-- `files.ts` : téléversement sur disque (`DATA_DIR/files`), service des fichiers avec contrôle d'accès.
+- `files.ts` : téléversement, service des fichiers avec contrôle d'accès. Le contenu va sur le disque
+  (`DATA_DIR/files`) ou dans un bucket S3 (`storage.ts`, `S3_BUCKET`) : la signature AWS v4 y est écrite à la
+  main (une centaine de lignes, vérifiée sur les valeurs de test publiées par AWS) plutôt que d'ajouter le SDK.
   Un PDF collé par son adresse est importé (`/files/import`) : un cadre vers un autre site ne peut pas être
   isolé, un fichier de l'instance si. Seul un vrai PDF (`%PDF-`) de 50 Mo au plus est gardé.
 - `preview.ts` : aperçu d'un signet (titre, description, nom du site), mis en cache une heure, 30 par

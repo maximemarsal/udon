@@ -1,8 +1,3 @@
-import { createReadStream } from "node:fs";
-import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { Readable } from "node:stream";
 import { newId, type FileRef, type ID } from "@app/shared";
 import { and, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
@@ -26,11 +21,6 @@ const INLINE = /^(image\/(png|jpeg|gif|webp|avif)|video\/(mp4|webm|ogg)|audio\/(
 
 export function fileUrl(id: ID, name: string): string {
   return `/api/files/${id}/${encodeURIComponent(name)}`;
-}
-
-function folderOf(deps: Deps): string {
-  // Without a data folder (tests), files go to a temporary one.
-  return path.join(deps.config.dataDir ?? path.join(os.tmpdir(), "atelier-files"), "files");
 }
 
 function cleanName(name: string): string {
@@ -57,13 +47,11 @@ async function mayUpload(db: Db, userId: ID, workspaceId: ID): Promise<boolean> 
 async function storeFile(deps: Deps, file: { workspaceId: ID; userId: ID; name: string; mime: string; bytes: Buffer }): Promise<FileRef> {
   const id = newId();
   const name = cleanName(file.name);
-  const folder = folderOf(deps);
-  await mkdir(folder, { recursive: true });
-  await writeFile(path.join(folder, id), file.bytes);
+  await deps.files.put(id, file.bytes, file.mime);
   try {
     await deps.db.insert(files).values({ id, workspaceId: file.workspaceId, name, mime: file.mime, size: file.bytes.length, createdBy: file.userId });
   } catch (error) {
-    await unlink(path.join(folder, id)).catch(() => {});
+    await deps.files.remove(id).catch(() => undefined);
     throw error;
   }
   return { id, name, url: fileUrl(id, name), size: file.bytes.length, mime: file.mime };
@@ -82,6 +70,12 @@ function nameFromUrl(address: string): string {
   }
   return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
 }
+
+/** A file recorded but gone from the store (removed by hand, a bucket emptied): reported as missing. */
+const missing = (error: unknown): never => {
+  console.error(error);
+  throw new ApiError(404, "Fichier introuvable.");
+};
 
 export function registerFileRoutes(app: Hono, deps: Deps): void {
   const { db, auth } = deps;
@@ -152,9 +146,8 @@ export function registerFileRoutes(app: Hono, deps: Deps): void {
       if (publicPage?.workspaceId !== row.workspaceId) throw new ApiError(404, "Fichier introuvable.");
     }
 
-    const location = path.join(folderOf(deps), row.id);
-    const size = await stat(location).then((info) => info.size, () => null);
-    if (size === null) throw new ApiError(404, "Fichier introuvable.");
+    // The size recorded at upload: the store is asked for the content only.
+    const size = row.size;
 
     const inline = INLINE.test(row.mime);
     const headers: Record<string, string> = {
@@ -175,10 +168,10 @@ export function registerFileRoutes(app: Hono, deps: Deps): void {
       if (start > end || start >= size) {
         return c.body(null, 416, { "content-range": `bytes */${size}` });
       }
-      const stream = Readable.toWeb(createReadStream(location, { start, end })) as ReadableStream;
+      const stream = await deps.files.read(row.id, { start, end }).catch(missing);
       return c.body(stream, 206, { ...headers, "content-range": `bytes ${start}-${end}/${size}`, "content-length": String(end - start + 1) });
     }
-    const stream = Readable.toWeb(createReadStream(location)) as ReadableStream;
+    const stream = await deps.files.read(row.id).catch(missing);
     return c.body(stream, 200, { ...headers, "content-length": String(size) });
   });
 }

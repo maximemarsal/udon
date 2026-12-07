@@ -74,6 +74,13 @@ Tous sont optionnels.
 | `DATA_DIR`     | Dossier des données (base embarquée, fichiers, secret de session). | `./data`              |
 | `APP_SECRET`   | Secret de session. Sans lui, il est généré dans `DATA_DIR/secret`. | généré                |
 | `TRUST_PROXY`  | `true` derrière un proxy qui renseigne `X-Forwarded-For`.         | désactivé             |
+| `S3_BUCKET`    | Bucket S3 (AWS, Scaleway, OVH, MinIO, R2…) pour les fichiers envoyés. | disque (`DATA_DIR`)   |
+
+Avec `S3_BUCKET`, renseignez aussi `S3_ACCESS_KEY_ID` et `S3_SECRET_ACCESS_KEY`, et selon le service
+`S3_REGION` (`us-east-1` par défaut), `S3_ENDPOINT` (hors AWS, par exemple `https://s3.fr-par.scw.cloud`),
+`S3_FORCE_PATH_STYLE` et `S3_PREFIX` (`files` par défaut). Le bucket reste privé : les fichiers passent
+par le serveur, qui vérifie les droits. Les fichiers déjà envoyés sur le disque ne sont pas déplacés :
+copiez le dossier `DATA_DIR/files` dans le bucket, sous le préfixe, avant de basculer.
 
 Derrière un proxy (Caddy, Nginx, Traefik), laissez passer les WebSockets sur `/api/sync`
 et `/api/collab`.

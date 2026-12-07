@@ -1,5 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
@@ -9,6 +11,7 @@ import { createCollab } from "./collab";
 import type { Config } from "./config";
 import { openDatabase } from "./db";
 import { Hub } from "./hub";
+import { diskStore, s3Store, type S3Settings } from "./storage";
 import { attachSync } from "./sync";
 
 export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "secret" | "migrationsDir" | "webDist"> & {
@@ -16,6 +19,8 @@ export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "se
   dataDir: string | null;
   /** Whether a reverse proxy in front of the server reports the address of the client. Off by default. */
   trustProxy?: boolean;
+  /** A bucket for uploaded files; by default they go to `dataDir/files` (a temporary folder without one). */
+  s3?: S3Settings | null;
 };
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -38,7 +43,8 @@ export async function startServer(options: ServerOptions) {
   const auth = createAuth(db, options);
   const hub = new Hub();
   const collab = createCollab({ db, auth, hub });
-  const app = createApp({ db, auth, hub, collab, config: options });
+  const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "atelier-files"), "files"));
+  const app = createApp({ db, auth, hub, collab, files, config: options });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });

@@ -16,6 +16,7 @@ import type { Config } from "./config";
 import type { Db, DbTx } from "./db";
 import { invites, members, pages, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
+import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
@@ -29,6 +30,8 @@ export interface Deps {
   /** The live page bodies, for features that read or rewrite a document (history). */
   collab: Pick<Collab, "hocuspocus">;
   config: Pick<Config, "webDist" | "appUrl"> & { dataDir: string | null; trustProxy?: boolean };
+  /** Where the content of uploaded files is kept. */
+  files: FileStore;
 }
 
 const uuid = z.uuid();

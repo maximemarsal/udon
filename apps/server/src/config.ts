@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { S3Settings } from "./storage";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -24,6 +25,28 @@ export interface Config {
   webDist: string | null;
   /** Whether a reverse proxy in front of the server reports the address of the client. */
   trustProxy: boolean;
+  /** An S3-compatible bucket for uploaded files, or null to keep them in `DATA_DIR/files`. */
+  s3: S3Settings | null;
+}
+
+/** The bucket described by the `S3_*` variables, when `S3_BUCKET` is set. */
+function s3Settings(env: NodeJS.ProcessEnv): S3Settings | null {
+  const bucket = env.S3_BUCKET?.trim();
+  if (!bucket) return null;
+  const accessKeyId = env.S3_ACCESS_KEY_ID?.trim();
+  const secretAccessKey = env.S3_SECRET_ACCESS_KEY?.trim();
+  if (!accessKeyId || !secretAccessKey) throw new Error("S3_BUCKET is set: S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY are needed too.");
+  const endpoint = env.S3_ENDPOINT?.trim().replace(/\/$/, "") || null;
+  return {
+    bucket,
+    region: env.S3_REGION?.trim() || "us-east-1",
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+    // Services other than AWS mostly expect the bucket in the path.
+    pathStyle: env.S3_FORCE_PATH_STYLE ? /^(1|true|yes)$/i.test(env.S3_FORCE_PATH_STYLE) : endpoint !== null,
+    prefix: env.S3_PREFIX ?? "files",
+  };
 }
 
 /**
@@ -62,5 +85,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     migrationsDir,
     webDist: firstExisting([env.WEB_DIST ?? "", path.resolve(here, "../../web/dist"), path.resolve(here, "public")].filter(Boolean)),
     trustProxy: /^(1|true|yes)$/i.test(env.TRUST_PROXY ?? ""),
+    s3: s3Settings(env),
   };
 }
