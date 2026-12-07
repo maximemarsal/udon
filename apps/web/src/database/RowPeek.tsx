@@ -9,6 +9,7 @@ import { Editor } from "../page/LazyEditor";
 import { PageHeader } from "../page/PageHeader";
 import { IconButton } from "../ui";
 import { RowProperties } from "./RowProperties";
+import { TemplateBanner } from "./TemplateBanner";
 
 /**
  * A row opened beside its database: its properties and its page, without leaving the view.
@@ -53,6 +54,7 @@ export function RowPeek({ rowId, onClose }: { rowId: ID; onClose(): void }) {
               <Maximize2 className="size-3.5" /> {t("Ouvrir en pleine page")}
             </button>
           </div>
+          <TemplateBanner page={page} />
           <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-24 md:px-12" data-page-scroller>
             <PageHeader key={page.id} page={page} editable={canEdit} compact onEnter={() => body.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
             <RowProperties page={page} />

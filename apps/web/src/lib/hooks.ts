@@ -114,6 +114,8 @@ export interface LoadedDatabase {
   propertiesById: Record<ID, Property>;
   views: View[];
   rows: Page[];
+  /** The templates new rows can be made from, in their order. */
+  templates: Page[];
 }
 
 /**
@@ -121,13 +123,13 @@ export interface LoadedDatabase {
  * keeps its identity while its members do: renaming a page elsewhere, or editing another
  * database, leaves the lists of this one untouched, and nothing computed from them runs again.
  */
-function byDatabase<T extends { id: ID; databaseId: ID | null }>(order?: (a: T, b: T) => number): (source: Record<ID, T>) => Map<ID, T[]> {
+function byDatabase<T extends { id: ID; databaseId: ID | null }>(order?: (a: T, b: T) => number, keep?: (item: T) => boolean): (source: Record<ID, T>) => Map<ID, T[]> {
   let last: { source: Record<ID, T>; groups: Map<ID, T[]> } | null = null;
   return (source) => {
     if (last?.source === source) return last.groups;
     const groups = new Map<ID, T[]>();
     for (const item of Object.values(source)) {
-      if (!item.databaseId) continue;
+      if (!item.databaseId || (keep && !keep(item))) continue;
       const list = groups.get(item.databaseId);
       if (list) list.push(item);
       else groups.set(item.databaseId, [item]);
@@ -142,7 +144,8 @@ function byDatabase<T extends { id: ID; databaseId: ID | null }>(order?: (a: T, 
   };
 }
 
-export const rowsByDatabase = byDatabase<Page>();
+export const rowsByDatabase = byDatabase<Page>(undefined, (page) => !page.template);
+export const templatesByDatabase = byDatabase<Page>(byPosition, (page) => page.template === true && !page.deletedAt);
 export const propertiesByDatabase = byDatabase<Property>(byPosition);
 const viewsByDatabase = byDatabase<View>(byPosition);
 
@@ -160,6 +163,7 @@ export function useDatabase(databaseId: ID | null | undefined): LoadedDatabase {
   const properties = useProperties(databaseId);
   const views = useStore((state) => (databaseId && viewsByDatabase(state.records.views).get(databaseId)) || NO_VIEWS);
   const rows = useStore((state) => (databaseId && rowsByDatabase(state.records.pages).get(databaseId)) || NO_PAGES);
+  const templates = useStore((state) => (databaseId && templatesByDatabase(state.records.pages).get(databaseId)) || NO_PAGES);
   // A database created a moment ago exists here before it exists on the server.
   const unconfirmed = useStore((state) => (databaseId ? state.records.pages[databaseId]?.seq === 0 : false));
   // `status` goes back to unknown when a database that was refused is shared with this person.
@@ -168,7 +172,10 @@ export function useDatabase(databaseId: ID | null | undefined): LoadedDatabase {
   }, [databaseId, unconfirmed, status]);
   // Kept apart from the rows: filters and sorts depend on it, and a row edit must not make it new.
   const propertiesById = useMemo(() => Object.fromEntries(properties.map((property) => [property.id, property])), [properties]);
-  return useMemo(() => ({ status: databaseId ? (status ?? "loading") : "loading", properties, propertiesById, views, rows }), [databaseId, status, properties, propertiesById, views, rows]);
+  return useMemo(
+    () => ({ status: databaseId ? (status ?? "loading") : "loading", properties, propertiesById, views, rows, templates }),
+    [databaseId, status, properties, propertiesById, views, rows, templates],
+  );
 }
 
 /** Chain of parents of a page, outermost first. */

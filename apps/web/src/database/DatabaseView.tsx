@@ -38,6 +38,7 @@ import { newPropertyOp, newRowOp, propertyMeta, shownColumns, uniqueName, useRel
 import { Picker } from "./pickers";
 import { RowPeek } from "./RowPeek";
 import { TableView } from "./TableView";
+import { NewRowButton } from "./templates";
 
 /** What every kind of view receives: the rows to show, already filtered and sorted, and how to act on them. */
 export interface ViewProps {
@@ -167,7 +168,8 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
   };
 
   const addRow = (props: Record<ID, PropValue> = {}) => {
-    const op = newRowOp(database.id, db.rows, { ...filterDefaults(view.config.filter, db.propertiesById), ...props });
+    // After the templates as well: they share the positions of the rows.
+    const op = newRowOp(database.id, [...db.rows, ...db.templates], { ...filterDefaults(view.config.filter, db.propertiesById), ...props });
     if (mutate([op])) setFresh(op.id);
   };
 
@@ -342,9 +344,16 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
             }}
           />
           {canEdit && (
-            <button type="button" className="ml-1 flex h-7 flex-none items-center gap-1 rounded-md bg-accent px-2.5 text-sm font-medium text-accent-ink hover:brightness-110" onClick={() => addRow()}>
-              <Plus className="size-4" /> {t("Nouveau")}
-            </button>
+            <NewRowButton
+              database={database}
+              view={view}
+              rows={db.rows}
+              templates={db.templates}
+              defaults={filterDefaults(view.config.filter, db.propertiesById)}
+              addBlank={() => addRow()}
+              openRow={props.openRow}
+              setDefault={(defaultTemplate) => update({ defaultTemplate })}
+            />
           )}
         </div>
       </div>

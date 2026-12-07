@@ -103,6 +103,7 @@ const viewConfig = z
     calculations: z.record(id, z.enum(CALCULATIONS)).optional(),
     hiddenGroups: z.array(z.string().max(200)).max(500).optional(),
     hideEmptyGroups: z.boolean().optional(),
+    defaultTemplate: id.nullable().optional(),
   })
   .loose()
   .refine(bounded, "configuration too large");
@@ -123,6 +124,8 @@ export const opSchema = z.discriminatedUnion("type", [
     icon: z.string().max(64).nullable().optional(),
     position,
     props: z.record(id, propValue).optional(),
+    /** A template of the database the page is created in. */
+    template: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal("page.update"),

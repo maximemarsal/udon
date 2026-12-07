@@ -36,6 +36,13 @@
       "when": 1796656254364,
       "tag": "0004_messy_loners",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796662047350,
+      "tag": "0005_same_solo",
+      "breakpoints": true
     }
   ]
 }

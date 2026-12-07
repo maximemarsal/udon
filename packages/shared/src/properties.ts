@@ -407,6 +407,9 @@ function titlePropertyOf(ctx: ValueContext, databaseId: ID): Property | undefine
   return undefined;
 }
 
+/** Whether a page counts as a row of its database: one in the trash does not, nor a template. */
+export const isLiveRow = (page: Page | undefined): page is Page => Boolean(page && !page.deletedAt && !page.template);
+
 /** Rows whose relation `forwardId` points at each row, built once per context. */
 function reverseIndex(ctx: ValueContext, forwardId: ID): Map<ID, ID[]> {
   const known = ctx.memo?.reverse.get(forwardId);
@@ -415,7 +418,7 @@ function reverseIndex(ctx: ValueContext, forwardId: ID): Map<ID, ID[]> {
   const forward = ctx.records?.properties[forwardId];
   if (forward && ctx.records) {
     const sources = Object.values(ctx.records.pages)
-      .filter((page) => page.databaseId === forward.databaseId && !page.deletedAt)
+      .filter((page) => page.databaseId === forward.databaseId && isLiveRow(page))
       .sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0));
     for (const source of sources) {
       const targets = source.props[forwardId];
@@ -437,7 +440,7 @@ function relatedRows(page: Page, relation: Property, ctx: ValueContext): Page[] 
   const rows: Page[] = [];
   for (const id of ids) {
     const row = ctx.records.pages[id];
-    if (row && !row.deletedAt) rows.push(row);
+    if (isLiveRow(row)) rows.push(row);
   }
   return rows;
 }
@@ -524,7 +527,7 @@ function formulaInput(page: Page, property: Property, ctx: ValueContext, budget:
     case "person":
       return isIdList(value) ? value.map((id) => memberName(ctx, id)).filter(Boolean) : [];
     case "relation":
-      return isIdList(value) ? value.filter((id) => ctx.records?.pages[id] && !ctx.records.pages[id]!.deletedAt).map((id) => ({ page: id })) : [];
+      return isIdList(value) ? value.filter((id) => isLiveRow(ctx.records?.pages[id])).map((id) => ({ page: id })) : [];
     case "files":
       return isFileList(value) ? value.map((file) => file.name) : [];
     case "created_time":

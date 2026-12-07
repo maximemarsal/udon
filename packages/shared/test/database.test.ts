@@ -19,6 +19,7 @@ import {
   positionBetween,
   positionsAfter,
   propertiesOf,
+  queryView,
   readValue,
   resolveAccess,
   resolveDays,
@@ -199,6 +200,29 @@ describe("relations, rollups and formulas across databases", () => {
     expect(readValue(records.pages[first]!, amount, values)).toBe(2 * 450 + 8 * 55);
     expect(readValue(records.pages[second]!, amount, values)).toBe(14 * 90);
     expect(readValue(records.pages[first]!, summary, values)).toBe("1340 € en 2 lignes");
+  });
+
+  it("leaves templates out of what relations, rollups and views show", () => {
+    const { records: start, quote, line, forwardId, mirrorId, first } = quotes();
+    const quantity = named(start, line.id, "Quantité").id;
+    const price = named(start, line.id, "Prix").id;
+    const template = newId();
+    const records = applyOps(
+      start,
+      [{ type: "page.create", id: template, parentId: line.id, kind: "page", title: "Ligne type", position: "z0", template: true, props: { [quantity]: 1, [price]: 1_000, [forwardId]: [first] } }],
+      ctx,
+    );
+    const values = createValueContext(records, {}, NOW);
+    expect(valueText(records.pages[first]!, records.properties[mirrorId]!, values)).toBe("Plan de travail, Pose");
+    expect(readValue(records.pages[first]!, named(records, quote.id, "Montant"), values)).toBe(2 * 450 + 8 * 55);
+    const view = viewsOf(records, line.id)[0]!;
+    const lines = Object.values(records.pages).filter((page) => page.databaseId === line.id);
+    const shown = queryView(lines, view, Object.fromEntries(propertiesOf(records, line.id).map((property) => [property.id, property])), values);
+    expect(shown.map((page) => page.title)).not.toContain("Ligne type");
+    expect(shown).toHaveLength(3);
+    // A template moved out of its database becomes a plain page.
+    const moved = applyOps(records, [{ type: "page.move", id: template, parentId: null, position: "z1" }], ctx);
+    expect(moved.pages[template]!.template).toBeUndefined();
   });
 
   it("groups by relation without naming rows the person cannot read", () => {

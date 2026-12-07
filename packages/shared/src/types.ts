@@ -63,6 +63,11 @@ export interface Page {
   updatedAt: string;
   updatedBy: ID;
   deletedAt: string | null;
+  /**
+   * Set on a row that is a template of its database: a model new rows are copied from. Templates
+   * are rows for everything that stores them, and for nothing that shows or counts rows.
+   */
+  template?: true;
   /** Sequence number of the last change applied to this record. 0 while optimistic. */
   seq: number;
 }
@@ -259,6 +264,8 @@ export interface ViewConfig {
   hiddenGroups?: string[];
   /** Table: groups without a row are left out. */
   hideEmptyGroups?: boolean;
+  /** The template "New" makes rows from in this view; none for an empty row. */
+  defaultTemplate?: ID | null;
   [key: string]: unknown;
 }
 

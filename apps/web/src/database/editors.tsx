@@ -14,6 +14,7 @@ import {
   type SelectOption,
   type StatusGroup,
   type ValueContext,
+  isLiveRow,
 } from "@app/shared";
 import { ArrowDown, ArrowUp, Check, ChevronLeft, FileText, MoreHorizontal, Paperclip, Plus, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -513,7 +514,7 @@ export function RelationEditor({ page, property, selected, values }: { page: Pag
   const [query, setQuery] = useState("");
   const needle = plain(query);
   const rows = Object.values(pages)
-    .filter((row) => row.databaseId === targetId && !row.deletedAt && row.id !== page.id && plain(row.title).includes(needle))
+    .filter((row) => row.databaseId === targetId && isLiveRow(row) && row.id !== page.id && plain(row.title).includes(needle))
     .sort((a, b) => Number(selected.includes(b.id)) - Number(selected.includes(a.id)) || (a.position < b.position ? -1 : 1))
     .slice(0, 60);
   const canCreate = query.trim() !== "" && Boolean(target);

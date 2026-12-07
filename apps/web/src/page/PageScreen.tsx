@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { ChevronsRight, CloudOff } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { DatabaseView, RowProperties } from "../database/lazy";
+import { TemplateBanner } from "../database/TemplateBanner";
 import { t } from "../i18n";
 import { useAncestors, useCanEdit, usePage } from "../lib/hooks";
 import { fetchPage, mutate, useStore } from "../lib/store";
@@ -138,6 +139,7 @@ function PageView({ page }: { page: Page }) {
   return (
     <>
       <Topbar page={page} />
+      <TemplateBanner page={page} />
       {trashed && (
         <div className="flex flex-none items-center justify-center gap-3 bg-danger/10 px-4 py-2 text-sm text-danger">
           {trashed.id === page.id ? t("Cette page est dans la corbeille.") : t("Cette page se trouve dans une page mise à la corbeille.")}

@@ -484,3 +484,65 @@ describe("duplicating a page that shows a database kept elsewhere", () => {
     expect(views.map((view) => [view.name, view.linkId ?? null])).toEqual([["Table", null]]);
   });
 });
+
+describe("templates of a database", () => {
+  const quotes = createDatabaseOps({ parentId: null, position: "a6", title: "Devis", titlePropertyName: "Nom", viewName: "Table" });
+  const number = newId();
+  const status = newId();
+  const template = newId();
+  const fromTemplate = (id: string) => alice.request<{ pageId: string; changes: Change[] }>("POST", `/api/pages/${id}/duplicate`, { as: "row" });
+
+  beforeAll(async () => {
+    await alice.tx(workspaceId, [
+      ...quotes.ops,
+      property(number, quotes.databaseId, "N°", "unique_id", { prefix: "D" }),
+      property(status, quotes.databaseId, "Statut", "text"),
+      page(newId(), "Devis existant", quotes.databaseId, "a0"),
+      { ...(page(template, "Devis type", quotes.databaseId, "a1", { [status]: "Brouillon" }) as Extract<Op, { type: "page.create" }>), template: true },
+    ]);
+  });
+
+  it("are kept as rows of their database, marked as templates and without a number", async () => {
+    const snapshot = await alice.database(quotes.databaseId);
+    const kept = snapshot.rows.find((row) => row.id === template)!;
+    expect(kept.template).toBe(true);
+    expect(kept.props).toEqual({ [status]: "Brouillon" });
+    expect(snapshot.rows.find((row) => row.title === "Devis existant")!.template).toBeUndefined();
+    expect(named(snapshot, "N°").config.next).toBe(2);
+  });
+
+  it("make new rows that take their values, their title and the next number, after the last row", async () => {
+    const made = await fromTemplate(template);
+    expect(made.status).toBe(200);
+    const snapshot = await alice.database(quotes.databaseId);
+    const row = snapshot.rows.find((item) => item.id === made.data.pageId)!;
+    expect(row.template).toBeUndefined();
+    expect(row.title).toBe("Devis type");
+    expect(row.props).toEqual({ [status]: "Brouillon", [number]: 2 });
+    expect(snapshot.rows.every((other) => other.id === row.id || other.position < row.position)).toBe(true);
+  });
+
+  it("copy into other templates, still without a number", async () => {
+    const copied = await alice.duplicate(template);
+    expect(copied.status).toBe(200);
+    const snapshot = await alice.database(quotes.databaseId);
+    const copy = snapshot.rows.find((item) => item.id === copied.data.pageId)!;
+    expect(copy).toMatchObject({ template: true, title: "Devis type (copie)", props: { [status]: "Brouillon" } });
+    expect(named(snapshot, "N°").config.next).toBe(3);
+  });
+
+  it("are not numbered by a property that becomes an identifier", async () => {
+    await alice.tx(workspaceId, [{ type: "property.update", id: status, patch: { propertyType: "unique_id" } }]);
+    const snapshot = await alice.database(quotes.databaseId);
+    const numbered = snapshot.rows.filter((row) => typeof row.props[status] === "number");
+    expect(numbered.map((row) => row.template ?? false)).toEqual([false, false]);
+  });
+
+  it("are the only pages a row can be made from", async () => {
+    const existing = (await alice.database(quotes.databaseId)).rows.find((row) => row.title === "Devis existant")!;
+    expect((await fromTemplate(existing.id)).status).toBe(400);
+    // A template outside a database cannot exist.
+    const loose = await alice.request("POST", "/api/tx", { workspaceId, txId: newId(), ops: [{ ...(page(newId(), "Seul", null, "a7") as object), template: true }] });
+    expect(loose.status).toBe(400);
+  });
+});

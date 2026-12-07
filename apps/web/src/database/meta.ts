@@ -55,7 +55,7 @@ import {
 import { useEffect } from "react";
 import { create } from "zustand";
 import { locale, t, tContext } from "../i18n";
-import { propertiesByDatabase, rowsByDatabase } from "../lib/hooks";
+import { propertiesByDatabase, rowsByDatabase, templatesByDatabase } from "../lib/hooks";
 import { ensureDatabase, mutate, useStore } from "../lib/store";
 
 /**
@@ -223,10 +223,12 @@ const contexts = new Map<ID, { inputs: unknown[]; values: ValueContext }>();
  */
 function inputsOf(state: ReturnType<typeof useStore.getState>, databaseId: ID): unknown[] {
   const rows = rowsByDatabase(state.records.pages);
+  const templates = templatesByDatabase(state.records.pages);
   const properties = propertiesByDatabase(state.records.properties);
   const inputs: unknown[] = [state.members];
   for (const id of readDatabases(state.records.properties, databaseId)) {
-    inputs.push(state.records.pages[id], rows.get(id) ?? NOTHING, properties.get(id) ?? NOTHING);
+    // Templates show values too, on their own page: formulas of theirs follow their edits.
+    inputs.push(state.records.pages[id], rows.get(id) ?? NOTHING, templates.get(id) ?? NOTHING, properties.get(id) ?? NOTHING);
   }
   return inputs;
 }

@@ -7,6 +7,7 @@ import {
   isEmptyValue,
   isFileList,
   isIdList,
+  isLiveRow,
   optionsOf,
   readValue,
   type SortKey,
@@ -237,7 +238,7 @@ export function sortRows(rows: Page[], sorts: ViewSort[] | undefined, properties
 
 /** Rows of a view: filtered, then sorted. Trashed rows are excluded. */
 export function queryView(rows: Page[], view: View, properties: Record<ID, Property>, ctx: ValueContext = {}): Page[] {
-  const visible = rows.filter((row) => !row.deletedAt && matchesFilter(row, view.config.filter, properties, ctx));
+  const visible = rows.filter((row) => isLiveRow(row) && matchesFilter(row, view.config.filter, properties, ctx));
   return sortRows(visible, view.config.sorts, properties, ctx);
 }
 
@@ -309,7 +310,7 @@ export function groupRows(rows: Page[], property: Property, ctx: ValueContext = 
 
   const def = getPropertyDef(property.type);
   // Like the cell, a group never names a linked row the person cannot read, or one in the trash.
-  const shownIds = (ids: string[]) => (property.type === "relation" ? ids.filter((id) => ctx.records?.pages[id] && !ctx.records.pages[id]!.deletedAt) : ids);
+  const shownIds = (ids: string[]) => (property.type === "relation" ? ids.filter((id) => isLiveRow(ctx.records?.pages[id])) : ids);
   for (const row of rows) {
     const value = readValue(row, property, ctx);
     if (property.type === "checkbox") {

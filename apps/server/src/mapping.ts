@@ -19,6 +19,7 @@ export function toPage(row: typeof pages.$inferSelect): Page {
     updatedAt: row.updatedAt.toISOString(),
     updatedBy: row.updatedBy,
     deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
+    ...(row.template ? { template: true as const } : {}),
     seq: row.seq,
   };
 }
@@ -41,6 +42,7 @@ export function fromPage(page: Page, seq: number): typeof pages.$inferInsert {
     updatedAt: new Date(page.updatedAt),
     updatedBy: page.updatedBy,
     deletedAt: page.deletedAt ? new Date(page.deletedAt) : null,
+    template: page.template === true,
     seq,
   };
 }

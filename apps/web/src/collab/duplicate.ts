@@ -1,8 +1,8 @@
-import type { Change, ID, Page } from "@app/shared";
+import type { Change, ID, Page, PropValue } from "@app/shared";
 import { t } from "../i18n";
 import { api } from "../lib/api";
 import { useCanEdit, usePage } from "../lib/hooks";
-import { applyChanges, notify, useStore } from "../lib/store";
+import { applyChanges, mutate, notify, useStore } from "../lib/store";
 import { router } from "../router";
 
 /**
@@ -30,5 +30,26 @@ export async function duplicatePage(page: Page): Promise<void> {
     else void router.navigate({ to: "/p/$pageId", params: { pageId: copy.pageId } });
   } catch (error) {
     notify(error instanceof Error ? error.message : t("La duplication a échoué."));
+  }
+}
+
+/**
+ * Makes a new row of a database from one of its templates: its values, its body and what is inside
+ * it, copied by the server, then `props` on top (those a filtered view gives its new rows).
+ * Returns the new row, or null when it could not be made.
+ */
+export async function rowFromTemplate(template: Page, props: Record<ID, PropValue> = {}): Promise<ID | null> {
+  if (template.seq === 0) {
+    notify(t("Ce modèle est encore en cours d'enregistrement. Réessayez dans un instant."));
+    return null;
+  }
+  try {
+    const made = await api<{ pageId: ID; changes: Change[] }>("POST", `/api/pages/${template.id}/duplicate`, { as: "row" });
+    applyChanges(made.changes);
+    if (Object.keys(props).length > 0) mutate([{ type: "page.setProps", id: made.pageId, props }]);
+    return made.pageId;
+  } catch (error) {
+    notify(error instanceof Error ? error.message : t("La ligne n'a pas pu être créée depuis ce modèle."));
+    return null;
   }
 }

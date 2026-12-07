@@ -15,6 +15,7 @@ import {
   type View,
   type ViewPropertySetting,
   type ViewSort,
+  isLiveRow,
 } from "@app/shared";
 import { closestCenter, DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { arrayMove, SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
@@ -280,7 +281,7 @@ function ConditionValue({ kind, property, value, values, onChange }: { kind: Fil
           label={t("Lignes")}
           value={isIdList(value) ? value : []}
           choices={Object.values(values.records?.pages ?? {})
-            .filter((page) => page.databaseId === property.config.databaseId && !page.deletedAt)
+            .filter((page) => page.databaseId === property.config.databaseId && isLiveRow(page))
             .map((page) => ({ id: page.id, label: page.title || t("Sans titre") }))}
           onChange={(ids) => onChange(ids.length ? ids : null)}
         />

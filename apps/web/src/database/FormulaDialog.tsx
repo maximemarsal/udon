@@ -8,6 +8,7 @@ import {
   isDateValue,
   readValue,
   type Property,
+  isLiveRow,
 } from "@app/shared";
 import { Dialog } from "radix-ui";
 import { useMemo, useRef, useState } from "react";
@@ -75,7 +76,7 @@ export function FormulaDialog({ property, properties, onClose }: { property: Pro
   const sample = useMemo(
     () =>
       Object.values(records.pages)
-        .filter((page) => page.databaseId === property.databaseId && !page.deletedAt)
+        .filter((page) => page.databaseId === property.databaseId && isLiveRow(page))
         .sort(byPosition)[0],
     [records.pages, property.databaseId],
   );

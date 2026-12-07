@@ -151,10 +151,12 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     return open ?? (stored ? documentFromState(stored) : null);
   };
 
-  const copy = async (trx: DbTx, sourceId: ID, userId: ID, rootId: ID): Promise<DirectWrite> => {
+  /** With `asRow`, the source is a template, and the copy a new row of its database, made from it. */
+  const copy = async (trx: DbTx, sourceId: ID, userId: ID, rootId: ID, asRow: boolean): Promise<DirectWrite> => {
     const found = await pageAccess(trx, userId, sourceId);
     if (!found || !canRead(found.access)) throw new ApiError(404, "Page introuvable.");
     const source = found.page;
+    if (asRow && !source.template) throw new ApiError(400, "Cette page n'est pas un modèle.");
     const role = await memberRole(trx, userId, source.workspaceId);
     if (!role) throw new ApiError(404, "Page introuvable.");
     if (isTrashed(await loadChains(trx, source.workspaceId, [source.id]), source.id)) {
@@ -236,32 +238,45 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
       };
     }
 
-    const [following] = await trx
-      .select({ position: pages.position })
-      .from(pages)
-      .where(
-        and(
-          eq(pages.workspaceId, source.workspaceId),
-          source.parentId ? eq(pages.parentId, source.parentId) : isNull(pages.parentId),
-          // Positions compare character by character, as everywhere else, whatever the collation.
-          sql`${pages.position} collate "C" > ${source.position}`,
-        ),
-      )
-      .orderBy(sql`${pages.position} collate "C"`)
-      .limit(1);
+    // Positions compare character by character, as everywhere else, whatever the collation.
+    const [following] = asRow
+      ? []
+      : await trx
+          .select({ position: pages.position })
+          .from(pages)
+          .where(
+            and(
+              eq(pages.workspaceId, source.workspaceId),
+              source.parentId ? eq(pages.parentId, source.parentId) : isNull(pages.parentId),
+              sql`${pages.position} collate "C" > ${source.position}`,
+            ),
+          )
+          .orderBy(sql`${pages.position} collate "C"`)
+          .limit(1);
+    // A row made from a template comes last, as a row added by hand does.
+    const [lastRow] = asRow
+      ? await trx
+          .select({ position: pages.position })
+          .from(pages)
+          .where(eq(pages.databaseId, source.databaseId!))
+          .orderBy(sql`${pages.position} collate "C" desc`)
+          .limit(1)
+      : [];
 
-    for (const page of originals) {
+    for (const { template, ...page } of originals) {
       const isRoot = page.id === source.id;
       const id = ids.get(page.id)!;
       after.pages[id] = {
         ...page,
+        // A copy of a template is another template; a row made from one is not.
+        ...(template && !asRow ? { template } : {}),
         id,
         parentId: isRoot ? page.parentId : ids.get(page.parentId!)!,
         databaseId: page.databaseId ? (ids.get(page.databaseId) ?? page.databaseId) : null,
-        title: isRoot && page.title ? `${page.title} (copie)` : page.title,
+        title: isRoot && page.title && !asRow ? `${page.title} (copie)` : page.title,
         access: accessOfCopy(page.access, userId),
         props: repoint(page.props, ids),
-        position: isRoot ? positionBetween(page.position, following?.position) : page.position,
+        position: !isRoot ? page.position : asRow ? positionBetween(lastRow?.position ?? null, null) : positionBetween(page.position, following?.position),
         createdAt: now,
         createdBy: userId,
         updatedAt: now,
@@ -271,7 +286,7 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     }
 
     // A row copied inside its own database is a new row: it takes the next number of each identifier.
-    if (source.databaseId) {
+    if (source.databaseId && !after.pages[rootId]!.template) {
       const root = after.pages[rootId]!;
       const props = { ...root.props };
       for (const row of await trx.select().from(properties).where(eq(properties.databaseId, source.databaseId))) {
@@ -302,14 +317,16 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     };
   };
 
-  // Copies a page, or a database row, with everything inside it, right after the original.
+  // Copies a page, or a database row, with everything inside it, right after the original. With
+  // `{ as: "row" }`, makes a new row of a database from one of its templates, after its last row.
   app.post("/api/pages/:pageId/duplicate", async (c) => {
     const user = await requireUser(deps, c);
     const sourceId = idParam(c, "pageId");
     const [row] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, sourceId)).limit(1);
     if (!row) throw new ApiError(404, "Page introuvable.");
+    const asRow = (await c.req.json().catch(() => null))?.as === "row";
     const rootId = newId();
-    const changes = await commitRecords(db, hub, user.id, row.workspaceId, (trx) => copy(trx, sourceId, user.id, rootId));
+    const changes = await commitRecords(db, hub, user.id, row.workspaceId, (trx) => copy(trx, sourceId, user.id, rootId, asRow));
     // The author shows the copy without waiting for the live channel; rows of copied databases load with them.
     const shown = (change: Change) => change.id === rootId || change.channel === treeChannel(row.workspaceId);
     return c.json({ pageId: rootId, changes: changes.filter(shown) });

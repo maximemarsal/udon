@@ -155,8 +155,8 @@ function numberRow(records: Records, page: Page): Records {
   return props === page.props ? next : putPage(next, { ...page, props });
 }
 
-function rowsOf(records: Records, databaseId: ID): Page[] {
-  return Object.values(records.pages).filter((page) => page.databaseId === databaseId);
+function rowsOf(records: Records, databaseId: ID, { templates = true }: { templates?: boolean } = {}): Page[] {
+  return Object.values(records.pages).filter((page) => page.databaseId === databaseId && (templates || !page.template));
 }
 
 function assertNoCycle(records: Records, pageId: ID, newParentId: ID | null): void {
@@ -199,6 +199,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
           databaseId = parent.id;
         }
       }
+      if (op.template && !databaseId) throw new OpError("invalid", "only a row of a database can be a template");
       const props = databaseId && op.props ? mergeProps({}, normalizeProps(records, databaseId, op.props, ctx)) : {};
       const page: Page = {
         id: op.id,
@@ -217,10 +218,12 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         updatedAt: ctx.now,
         updatedBy: ctx.userId,
         deletedAt: null,
+        ...(op.template ? { template: true as const } : {}),
         seq: 0,
       };
       const created = putPage(records, page);
-      return databaseId ? numberRow(created, page) : created;
+      // A template takes no number: the rows made from it each take theirs.
+      return databaseId && !page.template ? numberRow(created, page) : created;
     }
 
     case "page.update": {
@@ -253,7 +256,9 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       // A row is shared through its database: settings of its own could never be changed again
       // (`page.setAccess` refuses rows) while its title and values would already show to every reader.
       const access = databaseId ? null : page.access;
-      const moved = { ...touch(page, ctx), parentId: op.parentId, databaseId, access, position: op.position };
+      const { template: _template, ...rest } = touch(page, ctx);
+      // A template stays one among the rows of its own database only.
+      const moved: Page = { ...rest, ...(databaseId === page.databaseId && page.template ? { template: true as const } : {}), parentId: op.parentId, databaseId, access, position: op.position };
       const next = putPage(records, moved);
       // A page dropped into a database becomes a row of it.
       return databaseId && databaseId !== page.databaseId ? numberRow(next, moved) : next;
@@ -304,7 +309,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       };
       if (property.type !== "unique_id") return putProperty(records, property);
       // The rows that already exist are numbered now; later ones as they are created.
-      const { config, values } = convertColumn(rowsOf(records, database.id), property, "unique_id", property.config);
+      const { config, values } = convertColumn(rowsOf(records, database.id, { templates: false }), property, "unique_id", property.config);
       let next = putProperty(records, { ...property, config });
       for (const [rowId, value] of values) {
         const row = next.pages[rowId]!;
@@ -326,7 +331,9 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         // Options survive a switch between the option types; other settings start afresh.
         const kept = property.config.options?.length ? { options: property.config.options } : {};
         const config = { ...defaultConfigFor(op.patch.propertyType), ...kept, ...op.patch.config };
-        const result = convertColumn(rowsOf(records, property.databaseId), property, op.patch.propertyType, config);
+        // Templates keep their values through a conversion, but are not numbered.
+        const rows = rowsOf(records, property.databaseId, { templates: op.patch.propertyType !== "unique_id" });
+        const result = convertColumn(rows, property, op.patch.propertyType, config);
         next.type = op.patch.propertyType;
         next.config = result.config;
         converted = result.values;
