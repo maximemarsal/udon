@@ -23,7 +23,7 @@ import { useHandleSensors } from "./drag";
 import { dropOps, groupDefaults, GroupLabel, namedGroups, shownGroups } from "./grouping";
 import { calculationLabels, formatDay, newPropertyOp, propertyMeta, writeValue } from "./meta";
 import { PropertyMenu, TypeList, type ViewActions } from "./PropertyMenu";
-import { useVisibleSpan } from "./window";
+import { useVisibleSpan, useVisibleWidth } from "./window";
 import type { ViewProps } from "./DatabaseView";
 
 const GUTTER = 32;
@@ -139,6 +139,11 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
 
   const widths = useMemo(() => columns.map((column) => (dragWidth?.id === column.id ? dragWidth.width : (column.width ?? defaultWidth(column.property)))), [columns, dragWidth]);
   const totalWidth = GUTTER + widths.reduce((sum, width) => sum + width, 0) + 44;
+  // Where each column starts, from the left edge of the table.
+  const offsets = useMemo(() => {
+    let left = GUTTER;
+    return widths.map((width) => ((left += width), left - width));
+  }, [widths]);
 
   const sorts = view.config.sorts ?? [];
   const sorted = sorts.length > 0;
@@ -154,6 +159,13 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
   const [dragging, setDragging] = useState<RowItem | null>(null);
   const [target, setTarget] = useState<Target | null>(null);
   const span = useVisibleSpan(body, MARGIN);
+  // Across as well: a table of many properties only draws the cells of the columns on screen.
+  const grid = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  const across = useVisibleWidth(grid, scroller, MARGIN);
+  const first = Math.max(0, offsets.findLastIndex((left) => left <= across.left));
+  const after = offsets.findIndex((left) => left >= across.right);
+  const last = after === -1 ? columns.length - 1 : Math.max(first, after - 1);
   // The selected line and the one being dragged stay drawn wherever the page is scrolled to: one holds the focus, the other the drag.
   const drawn = useMemo(
     () => items.filter((item) => (item.top + heightOf(item) > span.top && item.top < span.bottom) || item.id === active?.id || item.id === dragging?.id),
@@ -182,7 +194,6 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
 
   // A new property opens its menu right away, so it can be named without another click.
   const [justAdded, setJustAdded] = useState<ID | null>(null);
-  const scroller = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!justAdded || !db.propertiesById[justAdded]) return;
     // New properties are appended: bring the end of the table into view.
@@ -338,9 +349,11 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
         onDragCancel={() => (setDragging(null), setTarget(null))}
       >
         <div
+          ref={grid}
           role="grid"
           aria-label={database.title || t("Base de données")}
           aria-rowcount={lines.length + 1}
+          aria-colcount={columns.length}
           style={{ width: totalWidth, minWidth: "100%" }}
           onKeyDown={onKeyDown}
           onBlur={(event) => {
@@ -384,6 +397,9 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
                   item={item}
                   columns={columns}
                   widths={widths}
+                  offsets={offsets}
+                  first={first}
+                  last={last}
                   values={values}
                   canEdit={canEdit}
                   movable={movable}
@@ -482,6 +498,9 @@ const TableRow = memo(function TableRow({
   item,
   columns,
   widths,
+  offsets,
+  first,
+  last,
   values,
   canEdit,
   movable,
@@ -493,6 +512,10 @@ const TableRow = memo(function TableRow({
   item: RowItem;
   columns: Column[];
   widths: number[];
+  offsets: number[];
+  /** The columns on screen, from `first` to `last`: only their cells are drawn. */
+  first: number;
+  last: number;
   values: ValueContext;
   canEdit: boolean;
   movable: boolean;
@@ -503,6 +526,12 @@ const TableRow = memo(function TableRow({
   actions: RowActions;
 }) {
   const { row } = item;
+  // The selected cell is drawn wherever the table is scrolled to: it holds the keyboard focus.
+  const selected = activeProp ? columns.findIndex((column) => column.id === activeProp) : -1;
+  const from = selected === -1 ? first : Math.min(first, selected);
+  const to = selected === -1 ? last : Math.max(last, selected);
+  // The cells left out on the left are stood in for by a blank of their width, so the others stay where they belong.
+  const before = (offsets[from] ?? GUTTER) - GUTTER;
   const draggable = useDraggable({ id: item.id, disabled: !movable });
   const droppable = useDroppable({ id: item.id, disabled: !movable });
   const root = useRef<HTMLDivElement | null>(null);
@@ -577,7 +606,9 @@ const TableRow = memo(function TableRow({
           </DropdownMenu.Root>
         )}
       </div>
-      {columns.map((column, index) => {
+      {before > 0 && <div style={{ width: before }} className="flex-none" />}
+      {columns.slice(from, to + 1).map((column, offset) => {
+        const index = from + offset;
         const property = column.property;
         const isActive = activeProp === column.id;
         const isEditing = isActive && editing !== null;
@@ -588,6 +619,7 @@ const TableRow = memo(function TableRow({
             tabIndex={-1}
             data-prop={column.id}
             data-cell={`${row.id}:${column.id}`}
+            aria-colindex={index + 1}
             aria-selected={isActive}
             style={{ width: widths[index] }}
             className={cx("relative flex-none cursor-default overflow-hidden border-r border-line outline-none", isActive && !isEditing && "z-10 ring-2 ring-inset ring-accent/70")}
