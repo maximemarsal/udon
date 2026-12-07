@@ -1,7 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
-import { createDatabaseOps, newId, positionsAfter, type Op } from "@app/shared";
+import { createDatabaseOps, newId, positionsAfter, type Op, type Page } from "@app/shared";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
@@ -10,8 +10,9 @@ import type { Db } from "../src/db";
 import * as schema from "../src/db/schema";
 import { changes, pages } from "../src/db/schema";
 import { Hub } from "../src/hub";
+import { toPage } from "../src/mapping";
 import { publicTokenIs } from "../src/permissions";
-import { executeTx } from "../src/store";
+import { databaseRows, databaseSnapshot, executeTx, ROWS_PER_PAGE } from "../src/store";
 
 /**
  * What large workspaces cost: queries per transaction, and the indexes the hot lookups rely on.
@@ -103,7 +104,58 @@ describe("a transaction over thousands of rows", () => {
     // Rows added before the limit existed: converting only some of them would be silent damage.
     await insertRows(database.databaseId, 1);
     await expect(tx([{ type: "property.update", id: note, patch: { propertyType: "number" } }])).rejects.toMatchObject({ status: 413 });
+
+    // Such a database still opens, with as many rows as the limit allows.
+    const sent = await allRows(database.databaseId);
+    expect(sent.total).toBe(20_000);
+    expect(sent.rows).toHaveLength(20_000);
   }, 60_000);
+});
+
+/** Every row of a database, page after page, as a client reads them. */
+async function allRows(databaseId: string): Promise<{ total: number; rows: Page[]; pages: number }> {
+  const [found] = await db.select().from(pages).where(eq(pages.id, databaseId));
+  const snapshot = await databaseSnapshot(db, toPage(found!));
+  const rows = [...snapshot.rows];
+  let next = snapshot.next;
+  let count = 1;
+  while (next) {
+    const page = await databaseRows(db, databaseId, next);
+    rows.push(...page.rows);
+    next = page.next;
+    count++;
+  }
+  return { total: snapshot.total, rows, pages: count };
+}
+
+describe("a large database", () => {
+  it("is sent in pages that follow each other without gaps or repeats, in the order of its rows", async () => {
+    const database = createDatabaseOps({ parentId: null, position: "a2", title: "Clients", titlePropertyName: "Nom", viewName: "Table" });
+    await tx(database.ops);
+    await insertRows(database.databaseId, ROWS_PER_PAGE * 2);
+    // Rows that share a position, as two people inserting at the same place at once can leave them,
+    // right where the first page ends.
+    const boundary = `a${String(ROWS_PER_PAGE).padStart(6, "0")}`;
+    await db.execute(sql`
+      insert into ${pages} (id, workspace_id, database_id, parent_id, kind, title, position, created_at, created_by, updated_at, updated_by)
+      select gen_random_uuid(), ${workspaceId}, ${database.databaseId}, ${database.databaseId}, 'page', 'Même place', ${boundary}, now(), ${userId}, now(), ${userId}
+      from generate_series(1, 5)`);
+
+    const sent = await allRows(database.databaseId);
+    expect(sent.total).toBe(ROWS_PER_PAGE * 2 + 5);
+    expect(sent.pages).toBe(3);
+    expect(new Set(sent.rows.map((row) => row.id)).size).toBe(ROWS_PER_PAGE * 2 + 5);
+    const order = sent.rows.map((row) => `${row.position}|${row.id}`);
+    expect(order).toEqual([...order].sort());
+  }, 60_000);
+
+  it("refuses a position it did not give", async () => {
+    const database = createDatabaseOps({ parentId: null, position: "a3", title: "Vide", titlePropertyName: "Nom", viewName: "Table" });
+    await tx(database.ops);
+    for (const after of ["", "nope", Buffer.from(JSON.stringify(["a0", "pas-un-id", 0])).toString("base64url"), Buffer.from("[1,2]").toString("base64url")]) {
+      await expect(databaseRows(db, database.databaseId, after)).rejects.toMatchObject({ status: 400 });
+    }
+  });
 });
 
 describe("a change of sharing", () => {

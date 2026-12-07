@@ -66,12 +66,15 @@ export function rich(text: string, values: Record<string, ReactNode>): ReactNode
 const pluralRules = new Intl.PluralRules(locale);
 const countFormat = new Intl.NumberFormat(locale);
 
+/** A number of things, written as the language writes numbers. */
+export const formatCount = (count: number): string => countFormat.format(count);
+
 /**
  * The sentence for one thing or for several, chosen the way the language counts: zero is singular in French
  * and plural in English. `{count}` is the number itself, written as the language writes numbers.
  */
 export function plural(count: number, one: string, other: string, values?: Values): string {
-  return t(pluralRules.select(count) === "one" ? one : other, { ...values, count: countFormat.format(count) });
+  return t(pluralRules.select(count) === "one" ? one : other, { ...values, count: formatCount(count) });
 }
 
 /**

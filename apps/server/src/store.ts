@@ -8,6 +8,7 @@ import {
   referencedIds,
   resolveAccess,
   type Change,
+  type DatabaseRowsPage,
   type DatabaseSnapshot,
   type EntityName,
   type ID,
@@ -636,26 +637,94 @@ export async function workspaceSnapshot(db: Db, workspaceId: ID, viewer: Viewer)
   };
 }
 
+/** Rows sent at a time: the first ones show at once, the others follow while the person reads. */
+export const ROWS_PER_PAGE = 2_000;
+
+/** Where a page of rows ends: the position and id of its last row, and how many rows were sent before. */
+interface RowCursor {
+  position: string;
+  id: ID;
+  sent: number;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const encodeCursor = (cursor: RowCursor) => Buffer.from(JSON.stringify([cursor.position, cursor.id, cursor.sent])).toString("base64url");
+
+function decodeCursor(text: string): RowCursor | null {
+  try {
+    const value: unknown = JSON.parse(Buffer.from(text, "base64url").toString("utf8"));
+    if (!Array.isArray(value) || value.length !== 3) return null;
+    const [position, id, sent] = value as unknown[];
+    if (typeof position !== "string" || position.length > 1_000 || typeof id !== "string" || !UUID.test(id)) return null;
+    if (typeof sent !== "number" || !Number.isInteger(sent) || sent < 0) return null;
+    return { position, id, sent };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The live rows of a database in their order, from `after` on. Pages follow each other by the
+ * position of the last row sent, not by an offset: a row added or moved meanwhile shifts nothing,
+ * and comes on the live channel anyway, since it changed after the first page.
+ */
+async function rowsPage(db: Db, databaseId: ID, after: RowCursor | null): Promise<DatabaseRowsPage> {
+  const sent = after?.sent ?? 0;
+  // Only a database filled before the limit was enforced can exceed it: it shows its first rows.
+  const wanted = Math.min(ROWS_PER_PAGE, MAX_ROWS_PER_DATABASE - sent);
+  if (wanted <= 0) return { rows: [], next: null };
+  const rows = await db
+    .select()
+    .from(pages)
+    .where(
+      and(
+        eq(pages.databaseId, databaseId),
+        isNull(pages.deletedAt),
+        after
+          ? sql`(${pages.position} collate "C" > ${after.position} collate "C" or (${pages.position} = ${after.position} and ${pages.id} > ${after.id}))`
+          : undefined,
+      ),
+    )
+    .orderBy(sql`${pages.position} collate "C"`, asc(pages.id))
+    .limit(wanted + 1);
+  const more = rows.length > wanted;
+  const kept = more ? rows.slice(0, wanted) : rows;
+  const last = kept.at(-1);
+  return {
+    rows: kept.map(toPage),
+    next: more && last ? encodeCursor({ position: last.position, id: last.id, sent: sent + kept.length }) : null,
+  };
+}
+
 export async function databaseSnapshot(db: Db, database: Page): Promise<DatabaseSnapshot> {
+  // Read first: the rows read after it are at least as recent, and what changes later comes on the live channel.
   const seq = await currentSeq(db, database.workspaceId);
-  const [propertyRows, viewRows, rowRows] = await Promise.all([
+  const [propertyRows, viewRows, first, [counted]] = await Promise.all([
     db.select().from(properties).where(eq(properties.databaseId, database.id)),
     db.select().from(views).where(eq(views.databaseId, database.id)),
+    rowsPage(db, database.id, null),
     db
-      .select()
+      .select({ total: sql<number>`count(*)::int` })
       .from(pages)
-      .where(and(eq(pages.databaseId, database.id), isNull(pages.deletedAt)))
-      // Only a database filled before the limit was enforced can exceed it: it shows its first rows.
-      .orderBy(sql`${pages.position} collate "C"`, asc(pages.id))
-      .limit(MAX_ROWS_PER_DATABASE),
+      .where(and(eq(pages.databaseId, database.id), isNull(pages.deletedAt))),
   ]);
   return {
     seq,
     database,
     properties: propertyRows.map(toProperty),
     views: viewRows.map(toView),
-    rows: rowRows.map(toPage),
+    rows: first.rows,
+    total: Math.min(counted?.total ?? first.rows.length, MAX_ROWS_PER_DATABASE),
+    next: first.next,
   };
+}
+
+/** The rows of a database that follow `after`, a cursor given by the snapshot or the previous page. */
+export async function databaseRows(db: Db, databaseId: ID, after: string): Promise<DatabaseRowsPage> {
+  const cursor = decodeCursor(after);
+  if (!cursor) throw new ApiError(400, "Position invalide dans la base.");
+  return rowsPage(db, databaseId, cursor);
 }
 
 /** Rows read at a time, and at most, while looking for what a person may read. */

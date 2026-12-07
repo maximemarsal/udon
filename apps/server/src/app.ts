@@ -8,6 +8,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { compress } from "hono/compress";
 import { setCookie } from "hono/cookie";
 import { z } from "zod";
 import { CLIENT_IP_HEADER, isTrustedOrigin, type Auth } from "./auth";
@@ -21,7 +22,7 @@ import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
 import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
-import { databaseSnapshot, executeAsServer, executeTx, listMembers, readGrantOps, trashedPages, unnameOps, workspaceSnapshot } from "./store";
+import { databaseRows, databaseSnapshot, executeAsServer, executeTx, listMembers, readGrantOps, trashedPages, unnameOps, workspaceSnapshot } from "./store";
 
 export interface Deps {
   db: Db;
@@ -95,6 +96,11 @@ export function createApp(deps: Deps): Hono {
     console.error(error);
     return c.json({ error: "Erreur interne." }, 500);
   });
+
+  // A database of thousands of rows is tens of megabytes of JSON, a tenth of that compressed.
+  // Uploaded files are left as they are: most are compressed already, and they are read in ranges.
+  const compressor = compress();
+  app.use("*", (c, next) => (c.req.path.startsWith("/api/files/") ? next() : compressor(c, next)));
 
   app.use("/api/*", async (c, next) => {
     if (!SAFE_METHODS.has(c.req.method) && !isTrustedOrigin(c.req.raw.headers, deps.config.appUrl)) {
@@ -362,11 +368,19 @@ export function createApp(deps: Deps): Hono {
     });
   });
 
-  app.get("/api/databases/:databaseId/snapshot", async (c) => {
+  const readableDatabase = async (c: Context) => {
     const user = await requireUser(deps, c);
     const found = await pageAccess(db, user.id, idParam(c, "databaseId"));
     if (!found || !canRead(found.access) || found.page.kind !== "database") throw new ApiError(404, "Base introuvable.");
-    return c.json(await databaseSnapshot(db, found.page));
+    return found.page;
+  };
+
+  app.get("/api/databases/:databaseId/snapshot", async (c) => c.json(await databaseSnapshot(db, await readableDatabase(c))));
+
+  // Asked again for every page: access may have been withdrawn while the rows were coming.
+  app.get("/api/databases/:databaseId/rows", async (c) => {
+    const database = await readableDatabase(c);
+    return c.json(await databaseRows(db, database.id, c.req.query("after") ?? ""));
   });
 
   app.get("/api/pages/:pageId", async (c) => {

@@ -56,12 +56,25 @@ export interface WorkspaceSnapshot {
   members: Member[];
 }
 
+/**
+ * A database as it stands at `seq`, with its first rows. The others follow in pages, through
+ * `next`: a large database shows before all of it has arrived.
+ */
 export interface DatabaseSnapshot {
   seq: number;
   database: Page;
   properties: Property[];
   views: View[];
   rows: Page[];
+  /** How many rows the database has in all, those to come included. */
+  total: number;
+  /** Where the next rows start, for `GET /api/databases/:id/rows?after=`; `null` when all are here. */
+  next: string | null;
+}
+
+export interface DatabaseRowsPage {
+  rows: Page[];
+  next: string | null;
 }
 
 const collections = { page: "pages", property: "properties", view: "views" } as const;

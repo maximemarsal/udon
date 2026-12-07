@@ -523,6 +523,8 @@ export const en: Record<string, string> = {
   "Base": "Database",
   "base": "database",
   "Exporter la vue en CSV": "Export view as CSV",
+  "{loaded} lignes sur {total}": "{loaded} of {total} rows",
+  "Position invalide dans la base.": "Invalid position in the database.",
   "Importer un fichier CSV": "Import a CSV file",
   "Ce fichier est trop volumineux pour être importé d'un coup.": "This file is too large to import in one go.",
   "Nom de la vue": "View name",

@@ -25,9 +25,9 @@ import { useNavigate } from "@tanstack/react-router";
 import { Download, MoreHorizontal, Plus, Search, Trash2, Upload, X } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
-import { t } from "../i18n";
+import { formatCount, t } from "../i18n";
 import { useCanEdit, useDatabase, useLocalStorage, type LoadedDatabase } from "../lib/hooks";
-import { mutate, notify } from "../lib/store";
+import { mutate, notify, useStore } from "../lib/store";
 import { cx, IconButton, menuItem, menuLabel, panel, Spinner, TextInput } from "../ui";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
@@ -103,6 +103,8 @@ function filterDefaults(filter: FilterGroup | null | undefined, properties: Reco
  */
 export function DatabaseView({ database, embedded = false, linkId = null }: { database: Page; embedded?: boolean; linkId?: ID | null }) {
   const db = useDatabase(database.id);
+  // Rows of a large database still arriving: the view shows those that are here, and says so.
+  const progress = useStore((state) => state.databaseProgress[database.id]);
   useRelatedDatabases(database.id);
   const values = useValues(database.id);
   const canEdit = useCanEdit(database);
@@ -232,6 +234,12 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
 
         {/* On a phone the tools of a board or a calendar are wider than the screen: they wrap rather than run off it. */}
         <div className="ml-auto flex min-h-9 max-w-full flex-wrap items-center justify-end gap-0.5">
+          {progress && (
+            <span role="status" className="flex items-center gap-1.5 px-1.5 text-xs text-faint">
+              <Spinner className="size-3 border" />
+              {t("{loaded} lignes sur {total}", { loaded: formatCount(progress.loaded), total: formatCount(progress.total) })}
+            </span>
+          )}
           {search === null ? (
             <IconButton label={t("Rechercher dans la vue")} className="size-7" onClick={() => setSearch("")}>
               <Search className="size-4" />
@@ -301,6 +309,8 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               <DropdownMenu.Content align="end" sideOffset={4} className={cx(panel, "w-60 p-1")}>
                 <DropdownMenu.Item
                   className={menuItem}
+                  // A file holding part of the rows would pass for the whole database.
+                  disabled={Boolean(progress)}
                   onSelect={() =>
                     downloadCsv(
                       database.title || t("Base"),
