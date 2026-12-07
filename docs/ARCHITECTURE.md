@@ -204,6 +204,13 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 `apps/server/src/features/` regroupe ce qui n'est pas une opération du réducteur :
 
 - `files.ts` : téléversement sur disque (`DATA_DIR/files`), service des fichiers avec contrôle d'accès.
+  Un PDF collé par son adresse est importé (`/files/import`) : un cadre vers un autre site ne peut pas être
+  isolé, un fichier de l'instance si. Seul un vrai PDF (`%PDF-`) de 50 Mo au plus est gardé.
+- `preview.ts` : aperçu d'un signet (titre, description, nom du site), mis en cache une heure, 30 par
+  minute et par personne. Pas d'image : chaque lecteur appellerait sinon le site lié.
+- `outbound.ts` : lecture d'une adresse saisie par quelqu'un, pour les deux précédents. Seul l'internet
+  public est atteint : l'adresse est vérifiée au moment d'ouvrir la connexion (et à chaque redirection),
+  ce qui ferme aussi la porte à un nom qui changerait d'adresse entre la vérification et la requête.
 - `search.ts` : recherche dans les titres et le texte des pages (projection du texte des documents Yjs),
   insensible à la casse et aux accents, filtrée par les permissions. Les candidats sont lus par paquets dans
   un ordre fixe (titres d'abord) jusqu'à avoir assez de pages lisibles : un invité trouve ses pages même

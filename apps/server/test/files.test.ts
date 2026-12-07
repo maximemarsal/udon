@@ -70,3 +70,13 @@ it("never serves an uploaded page as a page of the site", async () => {
   expect(served.headers.get("content-disposition")).toContain("attachment");
   expect(served.headers.get("content-security-policy")).toContain("sandbox");
 });
+
+it("brings in a PDF from an address only from the public internet", async () => {
+  // The server itself, by name and by address: never read, whatever it serves.
+  for (const url of [`${base}/api/instance`, `http://127.0.0.1:${server.port}/`, "file:///etc/hosts", "pas une adresse"]) {
+    const response = await call("POST", `/api/workspaces/${workspaceId}/files/import`, json({ url }));
+    expect(response.status, url).toBe(422);
+  }
+  const missing = await call("POST", `/api/workspaces/${workspaceId}/files/import`, json({}));
+  expect(missing.status).toBe(400);
+});

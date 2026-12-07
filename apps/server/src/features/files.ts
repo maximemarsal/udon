@@ -16,6 +16,7 @@ import { files, pages } from "../db/schema";
 import { ApiError } from "../errors";
 import { findPublicPage, memberRole } from "../permissions";
 import { idParam, requireUser } from "./http";
+import { fetchPublic } from "./outbound";
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 const uuid = z.uuid();
@@ -52,6 +53,36 @@ async function mayUpload(db: Db, userId: ID, workspaceId: ID): Promise<boolean> 
   return shared.some((row) => row.access?.grants[userId] === "write");
 }
 
+/** Writes a file on disk and records it for the workspace. */
+async function storeFile(deps: Deps, file: { workspaceId: ID; userId: ID; name: string; mime: string; bytes: Buffer }): Promise<FileRef> {
+  const id = newId();
+  const name = cleanName(file.name);
+  const folder = folderOf(deps);
+  await mkdir(folder, { recursive: true });
+  await writeFile(path.join(folder, id), file.bytes);
+  try {
+    await deps.db.insert(files).values({ id, workspaceId: file.workspaceId, name, mime: file.mime, size: file.bytes.length, createdBy: file.userId });
+  } catch (error) {
+    await unlink(path.join(folder, id)).catch(() => {});
+    throw error;
+  }
+  return { id, name, url: fileUrl(id, name), size: file.bytes.length, mime: file.mime };
+}
+
+const importBody = z.object({ url: z.string().min(1).max(2_000) });
+
+/** The last part of an address, as a file name ending in `.pdf`. */
+function nameFromUrl(address: string): string {
+  const last = new URL(address).pathname.split("/").filter(Boolean).at(-1) ?? "";
+  let name = "document";
+  try {
+    name = decodeURIComponent(last) || name;
+  } catch {
+    name = last || name;
+  }
+  return /\.pdf$/i.test(name) ? name : `${name}.pdf`;
+}
+
 export function registerFileRoutes(app: Hono, deps: Deps): void {
   const { db, auth } = deps;
 
@@ -74,22 +105,38 @@ export function registerFileRoutes(app: Hono, deps: Deps): void {
       if (!(upload instanceof File)) throw new ApiError(400, "Aucun fichier reçu.");
       if (upload.size > MAX_FILE_BYTES) throw new ApiError(413, "Ce fichier dépasse la taille maximale de 50 Mo.");
 
-      const id = newId();
-      const name = cleanName(upload.name);
       const mime = /^[\w.+-]+\/[\w.+-]+$/.test(upload.type) ? upload.type : "application/octet-stream";
-      const folder = folderOf(deps);
-      await mkdir(folder, { recursive: true });
-      await writeFile(path.join(folder, id), Buffer.from(await upload.arrayBuffer()));
-      try {
-        await db.insert(files).values({ id, workspaceId, name, mime, size: upload.size, createdBy: user.id });
-      } catch (error) {
-        await unlink(path.join(folder, id)).catch(() => {});
-        throw error;
-      }
-      const file: FileRef = { id, name, url: fileUrl(id, name), size: upload.size, mime };
+      const file = await storeFile(deps, { workspaceId, userId: user.id, name: upload.name, mime, bytes: Buffer.from(await upload.arrayBuffer()) });
       return c.json({ file });
     },
   );
+
+  /**
+   * A PDF found at an address is brought onto this server, then shown like one sent from the
+   * computer: a page of another site cannot be shown in a frame safely, a file of this server can.
+   */
+  app.post("/api/workspaces/:workspaceId/files/import", async (c) => {
+    const user = await requireUser(deps, c);
+    const workspaceId = idParam(c, "workspaceId");
+    if (!(await mayUpload(db, user.id, workspaceId))) {
+      throw new ApiError(403, "Vous n'avez pas le droit d'ajouter des fichiers à cet espace.");
+    }
+    const body = importBody.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) throw new ApiError(400, "Lien invalide.");
+    const fetched = await fetchPublic(body.data.url, {
+      accept: "application/pdf",
+      types: /^application\/(pdf|octet-stream)\b|^binary\/octet-stream\b/i,
+      maxBytes: MAX_FILE_BYTES,
+      tooLarge: "refuse",
+      timeoutMs: 30_000,
+    });
+    // Whatever the server says it is, only a real PDF is kept.
+    if (!fetched || !fetched.body.subarray(0, 1024).includes("%PDF-")) {
+      throw new ApiError(422, "Ce lien ne mène pas à un PDF que le serveur peut lire.");
+    }
+    const file = await storeFile(deps, { workspaceId, userId: user.id, name: nameFromUrl(fetched.url), mime: "application/pdf", bytes: fetched.body });
+    return c.json({ file });
+  });
 
   app.get("/api/files/:id/:name?", async (c) => {
     const id = uuid.safeParse(c.req.param("id"));

@@ -5,9 +5,10 @@ import { registerDuplicateRoutes } from "./duplicate";
 import { registerFileRoutes } from "./files";
 import { registerHistoryRoutes } from "./history";
 import { registerNotificationRoutes } from "./notifications";
+import { registerPreviewRoutes } from "./preview";
 import { registerSearchRoutes } from "./search";
 
-/** Routes of the features built on top of the core: files, search, comments, notifications, history, copies. */
+/** Routes of the features built on top of the core: files, search, comments, notifications, history, copies, link previews. */
 export function registerFeatures(app: Hono, deps: Deps): void {
   registerFileRoutes(app, deps);
   registerSearchRoutes(app, deps);
@@ -15,4 +16,5 @@ export function registerFeatures(app: Hono, deps: Deps): void {
   registerNotificationRoutes(app, deps);
   registerHistoryRoutes(app, deps);
   registerDuplicateRoutes(app, deps);
+  registerPreviewRoutes(app, deps);
 }

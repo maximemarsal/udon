@@ -1,6 +1,6 @@
 import type { FileRef } from "@app/shared";
 import { locale, t, translateRemote } from "../i18n";
-import { ApiError, NetworkError } from "./api";
+import { api, ApiError, NetworkError } from "./api";
 import { useStore } from "./store";
 
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -21,6 +21,14 @@ export async function uploadFile(file: File): Promise<FileRef> {
   const data = (await response.json().catch(() => null)) as { file?: FileRef; error?: string } | null;
   if (!response.ok || !data?.file) throw new ApiError(response.status, data?.error === undefined ? t("L'envoi du fichier a échoué.") : translateRemote(data.error));
   return data.file;
+}
+
+/** Brings the PDF found at an address onto the server, where a page can show it. */
+export async function importPdf(url: string): Promise<FileRef> {
+  const workspace = useStore.getState().workspace;
+  if (!workspace) throw new ApiError(401, t("Connexion requise."));
+  const { file } = await api<{ file: FileRef }>("POST", `/api/workspaces/${workspace.id}/files/import`, { url });
+  return file;
 }
 
 export function formatBytes(size: number): string {

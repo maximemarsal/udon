@@ -67,6 +67,13 @@ export interface SearchHit {
   excerpt: string | null;
 }
 
+/** What a linked page says of itself, read by the server for a bookmark. */
+export interface LinkPreview {
+  title: string | null;
+  description: string | null;
+  site: string | null;
+}
+
 /** A saved state of a page body, which the page can be brought back to. */
 export interface PageVersion {
   id: ID;

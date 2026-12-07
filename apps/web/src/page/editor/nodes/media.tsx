@@ -7,7 +7,7 @@ import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from 
 import { AudioLines, Download, FileText, Image as ImageIcon, Paperclip, Upload, Video, type LucideIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { t } from "../../../i18n";
-import { formatBytes, isImage, uploadFile } from "../../../lib/files";
+import { formatBytes, importPdf, isImage, uploadFile } from "../../../lib/files";
 import { notify } from "../../../lib/store";
 import { Button, Spinner } from "../../../ui";
 import { follow } from "../anchor";
@@ -102,6 +102,8 @@ export const Media = Node.create({
       /** Displayed width of an image in pixels, or null for its natural size. */
       width: dataAttr("width", { numeric: true }),
       caption: dataAttr("caption", { fallback: "" }),
+      /** The address a PDF was brought in from, kept so that one can tell where it came from. */
+      source: dataAttr("source"),
     };
   },
 
@@ -171,6 +173,20 @@ function Source({ kind, startOpen, onDone }: { kind: MediaKind; startOpen: boole
     );
   };
 
+  // A PDF of another site is brought onto this one, where it can be shown in the page; if it
+  // cannot be, it stays a link to open.
+  const link = (url: string) => {
+    if (kind !== "pdf") return onDone({ src: url });
+    setSending({ status: "sending", name: hostOf(url) || url });
+    importPdf(url).then(
+      (stored) => onDone({ ...fileAttrs(stored), source: url }),
+      (error: unknown) => {
+        notify(t("Le PDF n'a pas pu être affiché dans la page ({reason}) : il reste un lien.", { reason: error instanceof Error ? error.message : t("erreur inconnue") }));
+        onDone({ src: url });
+      },
+    );
+  };
+
   if (sending.status === "sending") {
     return (
       <div className="block-empty" role="status">
@@ -211,7 +227,7 @@ function Source({ kind, startOpen, onDone }: { kind: MediaKind; startOpen: boole
             event.target.value = "";
           }}
         />
-        <UrlForm className="min-w-56 flex-1" placeholder={meta.linkPlaceholder} submitLabel={t("Intégrer")} onSubmit={(url) => onDone({ src: url })} />
+        <UrlForm className="min-w-56 flex-1" placeholder={meta.linkPlaceholder} submitLabel={t("Intégrer")} onSubmit={link} />
       </div>
       <p className="text-xs text-faint">{t("50 Mo maximum par fichier.")}</p>
     </div>
