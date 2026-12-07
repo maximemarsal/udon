@@ -14,6 +14,8 @@ import { attachSync } from "./sync";
 export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "secret" | "migrationsDir" | "webDist"> & {
   /** `null` keeps the embedded database in memory. */
   dataDir: string | null;
+  /** Whether a reverse proxy in front of the server reports the address of the client. Off by default. */
+  trustProxy?: boolean;
 };
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -35,8 +37,8 @@ export async function startServer(options: ServerOptions) {
   const { db } = database;
   const auth = createAuth(db, options);
   const hub = new Hub();
-  const collab = createCollab({ db, auth });
-  const app = createApp({ db, auth, hub, config: options });
+  const collab = createCollab({ db, auth, hub });
+  const app = createApp({ db, auth, hub, collab, config: options });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -85,10 +87,14 @@ export async function startServer(options: ServerOptions) {
     db,
     databaseKind: database.kind,
     async close() {
-      await collab.flush();
-      for (const ws of [...syncWss.clients, ...collabWss.clients]) ws.terminate();
-      syncWss.close();
+      // Writers go first, so that nothing is typed while the pages are saved, then every page waiting
+      // to be saved is written, those their last reader just left included.
       collabWss.close();
+      for (const ws of collabWss.clients) ws.terminate();
+      await new Promise((resolve) => setImmediate(resolve));
+      await collab.flush();
+      for (const ws of syncWss.clients) ws.terminate();
+      syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));
       await database.close();
     },

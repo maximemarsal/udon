@@ -4,19 +4,27 @@ Un espace de travail documents + bases de données, collaboratif en temps réel,
 et déployable en une commande. Pensé pour les très petites entreprises : pas de version payante,
 pas de fonctions verrouillées.
 
-> État : socle fonctionnel (phase 0). Voir [docs/ROADMAP.md](docs/ROADMAP.md) pour ce qui est
-> fait et ce qui reste, et [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) pour les choix techniques.
+> État : l'éditeur, les bases de données, la collaboration et les permissions sont en place.
+> Voir [docs/ROADMAP.md](docs/ROADMAP.md) pour ce qui est fait, vérifié, et ce qui reste, et
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) pour les choix techniques.
 
 ## Ce qui marche aujourd'hui
 
-- Comptes e-mail + mot de passe, création de l'espace au premier lancement, invitations par lien
-- Pages imbriquées, icônes, corbeille avec restauration
-- Éditeur de blocs : titres, listes, tâches, citation, code, séparateur, liens, menu « / »,
-  raccourcis Markdown
-- Écriture à plusieurs en direct, avec curseurs nommés et présence
-- Bases de données en vue table : 14 types de propriétés, tri, colonnes redimensionnables,
-  navigation au clavier, chaque ligne est aussi une page
-- Modifications des tables diffusées en direct à tous les membres
+- **Pages** : imbriquées, icône et couverture, déplaçables dans la barre latérale, duplication, corbeille,
+  historique des versions, recherche plein texte
+- **Éditeur de blocs** : titres, listes, tâches, encadrés, blocs dépliants, colonnes, tableaux, code coloré,
+  équations, images et fichiers, signets, intégrations, sous-pages, table des matières, mentions,
+  blocs synchronisés entre pages ; menu « / », poignée de bloc, sélection de plusieurs blocs,
+  raccourcis Markdown et collage de Markdown
+- **Bases de données** : dans une page ou en pleine page ; vues table, tableau kanban et calendrier ;
+  22 types de propriétés dont relations, agrégations, formules, statut, personnes, fichiers, boutons ;
+  filtres, tris, groupement, calculs, import et export CSV ; vues liées (la même base affichée ailleurs
+  avec d'autres réglages) ; table fluide sur plusieurs milliers de lignes ; chaque ligne est aussi une page
+- **À plusieurs, en direct** : texte et cellules synchronisés, curseurs nommés, commentaires avec mentions,
+  notifications
+- **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
+- **Comptes** : e-mail + mot de passe, création de l'espace au premier lancement, invitations par lien
+- **Langues** : interface en français et en anglais, dates et nombres au format de la langue
 
 ## Lancer en local
 
@@ -63,8 +71,9 @@ Tous sont optionnels.
 | `DATABASE_URL` | Postgres à utiliser. Sans elle, une base embarquée est créée.     | base embarquée        |
 | `PORT`         | Port HTTP.                                                        | `3000`                |
 | `APP_URL`      | Adresse publique, derrière un nom de domaine.                     | déduite de la requête |
-| `DATA_DIR`     | Dossier des données (base embarquée, secret de session).          | `./data`              |
+| `DATA_DIR`     | Dossier des données (base embarquée, fichiers, secret de session). | `./data`              |
 | `APP_SECRET`   | Secret de session. Sans lui, il est généré dans `DATA_DIR/secret`. | généré                |
+| `TRUST_PROXY`  | `true` derrière un proxy qui renseigne `X-Forwarded-For`.         | désactivé             |
 
 Derrière un proxy (Caddy, Nginx, Traefik), laissez passer les WebSockets sur `/api/sync`
 et `/api/collab`.
@@ -84,9 +93,9 @@ deux utilisateurs. Pour les jouer sur un Postgres réel, définissez `TEST_DATAB
 
 | Dossier           | Contenu                                                                    |
 | ----------------- | -------------------------------------------------------------------------- |
-| `packages/shared` | Modèle de données, opérations, réducteur, moteur de vues (client + serveur) |
-| `apps/server`     | API, comptes, journal de changements, synchronisation, collaboration texte |
-| `apps/web`        | Interface : éditeur, bases de données, barre latérale                      |
+| `packages/shared` | Modèle de données, opérations, réducteur, vues, formules, règle d'accès    |
+| `apps/server`     | API, comptes, synchronisation, permissions, fichiers, recherche, historique |
+| `apps/web`        | Interface : éditeur, bases de données, partage, barre latérale             |
 
 ## Licence
 

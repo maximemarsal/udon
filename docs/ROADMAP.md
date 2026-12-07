@@ -22,63 +22,85 @@ le protocole de synchronisation et la structure du dépôt.
 - [x] Comptes e-mail + mot de passe, premier démarrage, invitations par lien
 - [x] Coquille de l'application : barre latérale, arbre de pages, corbeille avec restauration
 - [x] Éditeur de blocs de base : titres, listes, cases à cocher, citation, code, séparateur, menu « / »
-- [x] Base de données : vue table, 14 types de propriétés, tri, édition en temps réel
+- [x] Base de données : vue table, premiers types de propriétés, tri, édition en temps réel
 - [x] Base Postgres embarquée pour le développement (zéro configuration), Postgres externe par variable
 - [~] Docker : `Dockerfile` et `docker-compose.yml` écrits ; la disposition de l'image a été reproduite
       et lancée à la main, mais aucune image n'a encore été construite (pas de Docker sur le poste)
 
-Vérifié par : 10 tests du modèle partagé, 18 tests d'intégration du serveur (joués sur la base embarquée
-et sur Postgres 14), un essai à deux comptes dans le navigateur (texte et cellules en direct), et une
-revue de code indépendante dont les constats bloquants ont été corrigés (plantage sur requête
-malformée, écritures cloisonnées par espace, origine des requêtes, taille des entrées, modifications
-conservées hors ligne, options et réglages de vue modifiés à plusieurs).
-
-Reste à faire sur ce socle, repéré pendant l'essai :
-
-- [ ] Déplacer et réordonner les pages dans la barre latérale (l'opération existe, pas l'interface)
-- [ ] Interface des filtres (le moteur existe), masquage et réordonnancement des colonnes
-- [ ] Supprimer une option de sélection ne nettoie pas encore les lignes qui l'utilisaient
-- [ ] Changer le type d'une propriété ne convertit pas encore les valeurs existantes
-- [ ] Sélecteur de date maison (aujourd'hui : champ natif du navigateur)
-- [ ] Mode lecture seule complet pour le rôle invité (les écritures sont refusées, l'interface reste éditable)
-- [ ] Interface traduisible (les textes sont en français, en dur)
-- [ ] Découper le bundle du front (1,2 Mo aujourd'hui)
-- [ ] Tests du client (file d'envoi, annulation, reconnexion) : aujourd'hui seul le serveur est testé
-- [ ] Virtualiser la table et paginer les lignes (une base est chargée entière, plafond de 20 000 lignes)
-- [ ] Purge du journal `changes`
-- [ ] Invitations : révocation et usage unique (aujourd'hui valables 7 jours, réutilisables)
-- [ ] Limitation des tentatives de connexion par adresse IP derrière un proxy (en-tête à déclarer)
-- [ ] Annuler / rétablir sur les données structurées (l'éditeur de texte l'a déjà)
+Vérifié par : les tests du modèle partagé et du serveur, un essai à deux comptes dans le navigateur
+(texte et cellules en direct), et une revue de code indépendante dont les constats bloquants ont été corrigés.
 
 ## Phase 1 — Éditeur complet
 
-- [ ] Blocs : callout, toggle, colonnes, tableau simple, image, fichier, vidéo, audio, PDF
-- [ ] Blocs : bookmark, embed, équation (bloc et en ligne), code avec coloration, table des matières
-- [ ] Blocs : sous-page, lien vers une page, base de données intégrée, bloc synchronisé
-- [ ] Texte riche : couleurs, surlignage, mentions (personne, page, date), liens
-- [ ] Interactions : poignée de glisser-déposer, sélection multi-blocs, « transformer en », raccourcis Markdown
-- [ ] Téléversement de fichiers (disque local, S3 en option)
-- [~] Icône de page faite ; reste l'image de couverture
+- [x] Blocs : encadré (callout), bloc dépliant, colonnes (2 et 3), tableau simple, image, fichier, vidéo, audio, PDF
+- [x] Blocs : signet, intégration (YouTube, etc.), équation (bloc et en ligne), code avec coloration, table des matières
+- [x] Blocs : sous-page, lien vers une page, **base de données dans la page** (nouvelle ou existante, depuis « / »)
+- [x] Texte riche : couleurs, surlignage, liens avec fenêtre d'édition, mentions (personne, page, date)
+- [x] Interactions : poignée de bloc (glisser, menu, couleur, dupliquer), « transformer en », raccourcis Markdown,
+      menu « / » groupé avec recherche sans accents, coller ou déposer des fichiers
+- [x] Téléversement de fichiers sur le disque du serveur, servis avec contrôle d'accès
+- [x] Icône et image de couverture
+- [x] Bloc synchronisé : le même contenu à plusieurs endroits, modifiable de partout (« Copier et synchroniser »)
+- [x] Sélection de plusieurs blocs (Échap, Maj + flèches, glisser à la souris, tout sélectionner) pour les
+      supprimer, les copier, les dupliquer, les déplacer ou les transformer ensemble
+- [x] Coller du Markdown
+- [ ] Largeur des colonnes réglable, aperçu automatique des signets, PDF externe affiché dans la page
+- [ ] Stockage S3 en option pour les fichiers
 
 ## Phase 2 — Bases de données complètes
 
-- [ ] Propriétés : statut, personne, fichiers, identifiant unique, créé par, modifié par, bouton
-- [ ] Relations (bidirectionnelles) et rollups
-- [ ] Formules : langage typé, listes, fonctions, accès à travers les relations, recalcul incrémental
-- [ ] Filtres imbriqués, tris multiples, groupement, calculs de pied de colonne
-- [ ] Vue board (kanban) et vue calendrier
-- [~] Vues liées, modèles de lignes ; la page de ligne avec propriétés est faite
-- [ ] Virtualisation de la table, chargement paginé, plafond de lignes testé
-- [ ] Import et export CSV
+- [x] 22 types de propriétés : texte, nombre, sélection, sélection multiple, statut, date, personne, fichiers,
+      case, URL, e-mail, téléphone, relation, agrégation, formule, bouton, numéro, créé/modifié le, créé/modifié par
+- [x] Relations à double sens et agrégations (rollups)
+- [x] Formules : langage typé maison, listes, dates, accès à travers les relations, éditeur avec aperçu du résultat
+- [x] Filtres imbriqués avec dates relatives, tris multiples, recherche dans la vue, calculs de pied de colonne
+- [x] Vue tableau kanban (glisser-déposer, colonnes masquables) et vue calendrier (déplacer, créer sur un jour)
+- [x] Colonnes : masquer, réordonner, redimensionner ; lignes réordonnables à la main
+- [x] Changer le type d'une propriété convertit les valeurs ; supprimer une option nettoie les lignes
+- [x] Sélecteur de date maison (saisie au clavier, plage, heure)
+- [x] Ligne ouverte en panneau latéral, ou en pleine page
+- [x] Import et export CSV
+- [x] Groupement dans la vue table (sous-totaux par groupe, groupes repliables, glisser d'un groupe à l'autre)
+- [x] Vues liées : une même base affichée ailleurs avec ses propres vues, filtres et tris
+- [x] Table virtualisée : seules les lignes à l'écran sont dessinées (5 000 lignes s'ouvrent en un quart de seconde)
+- [ ] Modèles de lignes
+- [ ] Chargement paginé (une base est chargée entière, plafond de 20 000 lignes), colonnes virtualisées
+- [ ] Recalcul incrémental des formules (aujourd'hui recalculées à l'affichage)
 
 ## Phase 3 — Collaboration et permissions
 
-- [~] Présence : qui est sur la page et curseurs sont faits ; reste la cellule en cours d'édition
-- [ ] Commentaires (page et texte), mentions, boîte de notifications
-- [ ] Historique des pages et restauration
-- [ ] Permissions par page avec héritage, invités, lien public en lecture
-- [~] Corbeille avec restauration faite ; reste la suppression définitive
-- [ ] Recherche plein texte respectant les permissions (projection des blocs)
+- [x] Présence : qui est sur la page, curseurs nommés
+- [x] Commentaires sur la page et sur un passage de texte, réponses, résolution ; boîte de réception
+- [x] Historique des pages : versions, aperçu, restauration
+- [x] Permissions par page avec héritage, invités limités aux pages partagées, lien public en lecture seule
+- [x] Membres : rôles, retrait, invitations révocables et à usage unique
+- [x] Mode lecture seule complet (invité, lecteur, visiteur d'un lien public)
+- [x] Corbeille : restauration et suppression définitive
+- [x] Recherche plein texte (titres et contenu), sans accents ni casse, respectant les permissions
+- [x] Déplacer et réordonner les pages dans la barre latérale (glisser, ou « Déplacer vers… »)
+- [x] Mentions dans les commentaires, avec notification
+- [x] Auteurs de chaque version de l'historique, y compris quand plusieurs personnes écrivent en même temps
+- [x] Dupliquer une page, avec ses sous-pages, ses bases et leurs lignes
+- [ ] Cellule en cours d'édition visible par les autres
+
+Vérifié par : 53 tests du modèle partagé (formules, relations, agrégations, conversions, filtres, tris, accès,
+CSV), 105 tests d'intégration du serveur (synchronisation, permissions, commentaires, historique, recherche,
+fichiers, duplication, blocs synchronisés, montée en charge) et 6 tests de traduction, joués sur la base
+embarquée et sur Postgres 14 ; essais dans le navigateur à deux comptes plus un invité et un visiteur sans
+compte, en français et en anglais.
+
+Pas vérifié à la main : le glisser-déposer des blocs à la souris et au doigt (l'outil d'essai ne sait pas
+glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test).
+
+## Reste à faire sur le socle
+
+- [x] Interface traduisible : français et anglais, dates et nombres compris
+- [ ] Avertir avant de publier une page qui garde le contenu de blocs synchronisés retirés de la page
+- [ ] Tests du client (file d'envoi, annulation, reconnexion) : aujourd'hui seuls le modèle et le serveur sont testés
+- [ ] Purge du journal `changes`
+- [ ] Annuler / rétablir sur les données structurées (l'éditeur de texte l'a déjà)
+- [~] Bundle du front découpé : l'éditeur, les bases, KaTeX et la coloration du code sont chargés à la
+      demande ; le premier écran pèse encore 655 Ko avant compression (210 Ko compressés)
 
 ## Phase 4 — Déploiement et ouverture
 

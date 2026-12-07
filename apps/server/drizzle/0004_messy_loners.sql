@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "pages_public_token_idx" ON "pages" USING btree (("access"->>'publicToken')) WHERE ("pages"."access"->>'publicToken') is not null;

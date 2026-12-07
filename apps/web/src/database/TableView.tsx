@@ -1,81 +1,184 @@
+import { calculate, calculationsFor, canGroupBy, type Calculation, type ID, type Page, type Property, type PropertyConfig, type PropertyType, type RowGroup, type SortDirection, type ValueContext, type ViewPropertySetting } from "@app/shared";
 import {
-  newId,
-  positionBetween,
-  queryView,
-  viewColumns,
-  type ID,
-  type NumberFormat,
-  type Page,
-  type Property,
-  type PropertyType,
-  type SortDirection,
-  type View,
-} from "@app/shared";
-import { useNavigate } from "@tanstack/react-router";
-import { ArrowDown, ArrowUp, ChevronRight, Maximize2, MoreHorizontal, Plus, Trash2, X } from "lucide-react";
+  closestCenter,
+  DndContext,
+  DragOverlay,
+  pointerWithin,
+  useDraggable,
+  useDroppable,
+  type CollisionDetection,
+  type DragMoveEvent,
+  type Modifier,
+} from "@dnd-kit/core";
+import { ArrowDown, ArrowUp, ChevronRight, Copy, EyeOff, FileText, GripVertical, Maximize2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { LoadedDatabase } from "../lib/hooks";
-import { mutate, useStore } from "../lib/store";
-import { cx, IconButton, menuItem, menuLabel, panel, TextInput } from "../ui";
-import { PropertyValue, startsOnTyping } from "./cells";
-import { creatableTypes, isComputed, propertyMeta, uniqueName, writeValue } from "./meta";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { plural, t } from "../i18n";
+import { useLocalStorage } from "../lib/hooks";
+import { duplicatePage } from "../collab/duplicate";
+import { mutate, notify } from "../lib/store";
+import { cx, IconButton, menuItem, panel } from "../ui";
+import { opensEditor, PropertyValue, startsOnTyping } from "./cells";
+import { useHandleSensors } from "./drag";
+import { dropOps, groupDefaults, GroupLabel, namedGroups, shownGroups } from "./grouping";
+import { calculationLabels, formatDay, newPropertyOp, propertyMeta, writeValue } from "./meta";
+import { PropertyMenu, TypeList, type ViewActions } from "./PropertyMenu";
+import { useVisibleSpan } from "./window";
+import type { ViewProps } from "./DatabaseView";
 
 const GUTTER = 32;
 const MIN_WIDTH = 80;
+/** Every line has the same height, so where a line sits is arithmetic: only those on screen are drawn. */
+const ROW_HEIGHT = 34;
+const GROUP_HEIGHT = 42;
+/** Lines are drawn this far beyond the screen, so that scrolling never shows a blank. */
+const MARGIN = 500;
+
+/** A row being moved only goes up or down. */
+const vertical: Modifier = ({ transform }) => ({ ...transform, x: 0 });
+/** The line under the pointer when there is one, the nearest otherwise (the pointer left the table sideways). */
+const collisions: CollisionDetection = (args) => {
+  const hits = pointerWithin(args);
+  return hits.length > 0 ? hits : closestCenter(args);
+};
 const defaultWidth = (property: Property) => (property.type === "title" ? 300 : property.type === "checkbox" ? 120 : 190);
 
+type Column = ViewPropertySetting & { property: Property };
+
+/** One line of the table body. A row grouped by a property that holds several values has one line per group. */
+interface RowItem {
+  kind: "row";
+  id: string;
+  top: number;
+  row: Page;
+  group: RowGroup | null;
+  index: number;
+}
+interface GroupItem {
+  kind: "group";
+  id: string;
+  top: number;
+  group: RowGroup;
+  open: boolean;
+}
+interface AddItem {
+  kind: "add";
+  id: string;
+  top: number;
+  group: RowGroup | null;
+}
+type Item = RowItem | GroupItem | AddItem;
+
+const heightOf = (item: Item) => (item.kind === "group" ? GROUP_HEIGHT : ROW_HEIGHT);
+
+/** Stacks the lines of the body: rows, then the line that adds one; or the same under the name of each group. */
+function layOut(rows: Page[], groups: RowGroup[] | null, collapsed: ReadonlySet<string>, canAdd: boolean): { items: Item[]; height: number } {
+  const items: Item[] = [];
+  let top = 0;
+  let index = 0;
+  const stack = (list: Page[], group: RowGroup | null, addable: boolean) => {
+    for (const row of list) {
+      items.push({ kind: "row", id: group ? `${row.id}|${group.key}` : row.id, top, row, group, index: index++ });
+      top += ROW_HEIGHT;
+    }
+    if (!addable) return;
+    items.push({ kind: "add", id: `add|${group?.key ?? ""}`, top, group });
+    top += ROW_HEIGHT;
+  };
+  if (!groups) stack(rows, null, canAdd);
+  for (const group of groups ?? []) {
+    const open = !collapsed.has(group.key);
+    items.push({ kind: "group", id: `group|${group.key}`, top, group, open });
+    top += GROUP_HEIGHT;
+    // A computed group cannot receive a row, whether new or dropped.
+    if (open) stack(group.rows, group, canAdd && group.value !== undefined);
+  }
+  return { items, height: top };
+}
+
+/** The calculation a column shows, when the one chosen still suits its type. */
+function calculationOf(property: Property, chosen: Record<ID, Calculation>): Calculation | null {
+  const calculation = chosen[property.id];
+  return calculation && calculationsFor(property).includes(calculation) ? calculation : null;
+}
+
+function calculated(rows: Page[], property: Property, calculation: Calculation, values: ValueContext): string {
+  const result = calculate(rows, property, calculation, values);
+  return calculation === "earliest" || calculation === "latest" ? formatDay(result) : result;
+}
+
 interface CellRef {
-  row: ID;
+  /** The line: a row may have several, one per group it is in. */
+  id: string;
   prop: ID;
 }
 
-export function TableView({ database, view, db }: { database: Page; view: View; db: LoadedDatabase }) {
-  const navigate = useNavigate();
-  const members = useStore((state) => state.members);
-  const allColumns = useMemo(() => viewColumns(view, db.properties), [view, db.properties]);
-  const columns = useMemo(() => allColumns.filter((column) => column.visible), [allColumns]);
-  const rows = useMemo(() => queryView(db.rows, view, db.propertiesById, { members }), [db.rows, view, db.propertiesById, members]);
+/** Where a dragged row would land. */
+interface Target {
+  group: RowGroup | null;
+  /** The row it lands before, or null for the end. */
+  before: ID | null;
+  /** Where to draw the line that shows the place, or null when only the group matters. */
+  line: number | null;
+}
 
+/** What a line asks of the table. The object never changes, so a line is only drawn again when it has to. */
+interface RowActions {
+  edit(id: string, prop: ID, editing: boolean): void;
+  tab(id: string, prop: ID, backwards: boolean): void;
+  open(rowId: ID): void;
+  trash(rowId: ID): void;
+}
+
+export function TableView({ database, view, db, rows, columns: allColumns, values, canEdit, embedded, update, openRow, addRow, fresh, onFreshHandled, onFilter }: ViewProps) {
+  const columns = useMemo(() => allColumns.filter((column) => column.visible), [allColumns]);
   const [active, setActive] = useState<CellRef | null>(null);
   const [editing, setEditing] = useState<{ seed: string | null } | null>(null);
   const [dragWidth, setDragWidth] = useState<{ id: ID; width: number } | null>(null);
-  const grid = useRef<HTMLDivElement>(null);
+  const body = useRef<HTMLDivElement>(null);
 
-  const widthOf = (column: (typeof columns)[number]) =>
-    dragWidth?.id === column.id ? dragWidth.width : (column.width ?? defaultWidth(column.property));
-  const totalWidth = GUTTER + columns.reduce((sum, column) => sum + widthOf(column), 0) + 44;
+  const widths = useMemo(() => columns.map((column) => (dragWidth?.id === column.id ? dragWidth.width : (column.width ?? defaultWidth(column.property)))), [columns, dragWidth]);
+  const totalWidth = GUTTER + widths.reduce((sum, width) => sum + width, 0) + 44;
 
-  // Keyboard focus follows the selected cell whenever no editor has it.
+  const sorts = view.config.sorts ?? [];
+  const sorted = sorts.length > 0;
+  const chosen = view.config.groupBy ? db.propertiesById[view.config.groupBy] : undefined;
+  const grouping = chosen && canGroupBy(chosen) ? chosen : undefined;
+  const groups = useMemo(() => (grouping ? shownGroups(view, grouping, namedGroups(rows, grouping, values)) : null), [view, grouping, rows, values]);
+  // Folding a group is a way of reading, not a setting of the view: each person keeps their own.
+  const [collapsed, setCollapsed] = useLocalStorage<string[]>(`collapsed.${view.id}`, []);
+  const { items, height } = useMemo(() => layOut(rows, groups, new Set(collapsed), canEdit), [rows, groups, collapsed, canEdit]);
+  const lines = useMemo(() => items.filter((item) => item.kind === "row"), [items]);
+  const byId = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
+
+  const [dragging, setDragging] = useState<RowItem | null>(null);
+  const [target, setTarget] = useState<Target | null>(null);
+  const span = useVisibleSpan(body, MARGIN);
+  // The selected line and the one being dragged stay drawn wherever the page is scrolled to: one holds the focus, the other the drag.
+  const drawn = useMemo(
+    () => items.filter((item) => (item.top + heightOf(item) > span.top && item.top < span.bottom) || item.id === active?.id || item.id === dragging?.id),
+    [items, span, active?.id, dragging?.id],
+  );
+
+  // A row added a moment ago is named right away, where it appeared.
   useEffect(() => {
-    if (!active || editing) return;
-    grid.current?.querySelector<HTMLElement>(`[data-cell="${active.row}:${active.prop}"]`)?.focus({ preventScroll: false });
-  }, [active, editing]);
-
-  // Only the keys that change are sent: the server merges them, so a resize does not undo someone's sort.
-  const updateView = (config: Partial<View["config"]>) => mutate([{ type: "view.update", id: view.id, patch: { config } }]);
-
-  const setSort = (propertyId: ID, direction: SortDirection | null) =>
-    updateView({ sorts: direction ? [{ propertyId, direction }] : [] });
-
-  const saveWidth = (id: ID, width: number) =>
-    updateView({
-      properties: allColumns.map((column) => {
-        const next = column.id === id ? width : column.width;
-        return next === undefined ? { id: column.id, visible: column.visible } : { id: column.id, visible: column.visible, width: next };
-      }),
-    });
-
-  const addRow = () => {
+    if (!fresh) return;
     const title = db.properties.find((property) => property.type === "title");
-    const last = db.rows.reduce<string | null>((max, row) => (max === null || row.position > max ? row.position : max), null);
-    const id = newId();
-    if (!mutate([{ type: "page.create", id, parentId: database.id, kind: "page", position: positionBetween(last, null) }])) return;
-    if (title) {
-      setActive({ row: id, prop: title.id });
+    const line = lines.find((item) => item.row.id === fresh);
+    if (title && line) {
+      setActive({ id: line.id, prop: title.id });
       setEditing({ seed: null });
     }
-  };
+    onFreshHandled();
+  }, [fresh, lines, db.properties, onFreshHandled]);
+
+  const saveColumns = (change: (column: Column) => { visible?: boolean; width?: number }) =>
+    update({
+      properties: allColumns.map((column) => {
+        const next = { visible: column.visible, width: column.width, ...change(column) };
+        return next.width === undefined ? { id: column.id, visible: next.visible } : { id: column.id, visible: next.visible, width: next.width };
+      }),
+    });
 
   // A new property opens its menu right away, so it can be named without another click.
   const [justAdded, setJustAdded] = useState<ID | null>(null);
@@ -87,40 +190,51 @@ export function TableView({ database, view, db }: { database: Page; view: View; 
     setJustAdded(null);
   }, [justAdded, db.propertiesById]);
 
-  const addProperty = (type: PropertyType) => {
-    const id = newId();
-    setJustAdded(id);
-    mutate([
-      {
-        type: "property.create",
-        id,
-        databaseId: database.id,
-        name: uniqueName(propertyMeta[type]?.label ?? "Propriété", db.properties.map((property) => property.name)),
-        propertyType: type,
-        position: positionBetween(db.properties.at(-1)?.position, null),
-      },
-    ]);
+  const addProperty = (type: PropertyType, config?: PropertyConfig) => {
+    const op = newPropertyOp(database.id, db.properties, type, config);
+    setJustAdded(op.id);
+    mutate([op]);
   };
 
-  const move = (from: CellRef, dRow: number, dCol: number, wrap = false) => {
-    let rowIndex = rows.findIndex((row) => row.id === from.row);
+  // What the lines call back into. Read through a ref, so the callbacks themselves never change.
+  const live = useRef({ lines, columns, openRow });
+  useLayoutEffect(() => {
+    live.current = { lines, columns, openRow };
+  });
+
+  const move = useCallback((from: CellRef, dRow: number, dCol: number, wrap = false) => {
+    const { lines, columns } = live.current;
+    let rowIndex = lines.findIndex((line) => line.id === from.id);
     let colIndex = columns.findIndex((column) => column.id === from.prop);
     if (rowIndex === -1 || colIndex === -1) return;
     colIndex += dCol;
     if (wrap && colIndex >= columns.length) (colIndex = 0), (rowIndex += 1);
     if (wrap && colIndex < 0) (colIndex = columns.length - 1), (rowIndex -= 1);
     rowIndex += dRow;
-    const row = rows[Math.max(0, Math.min(rows.length - 1, rowIndex))];
+    const line = lines[Math.max(0, Math.min(lines.length - 1, rowIndex))];
     const column = columns[Math.max(0, Math.min(columns.length - 1, colIndex))];
-    if (row && column) setActive({ row: row.id, prop: column.id });
-  };
+    if (line && column) setActive({ id: line.id, prop: column.id });
+  }, []);
+
+  const actions = useMemo<RowActions>(
+    () => ({
+      edit(id, prop, next) {
+        setActive({ id, prop });
+        setEditing(next ? { seed: null } : null);
+      },
+      tab: (id, prop, backwards) => move({ id, prop }, 0, backwards ? -1 : 1, true),
+      open: (rowId) => live.current.openRow(rowId),
+      trash: (rowId) => void mutate([{ type: "page.trash", id: rowId }]),
+    }),
+    [move],
+  );
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (!active || editing || event.metaKey || event.ctrlKey || event.altKey) return;
-    const row = rows.find((item) => item.id === active.row);
+    const row = lines.find((line) => line.id === active.id)?.row;
     const property = db.propertiesById[active.prop];
     if (!row || !property) return;
-    const editable = !isComputed(property);
+    const editable = canEdit && (property.type === "checkbox" || opensEditor(property));
     switch (event.key) {
       case "ArrowUp": move(active, -1, 0); break;
       case "ArrowDown": move(active, 1, 0); break;
@@ -147,388 +261,561 @@ export function TableView({ database, view, db }: { database: Page; view: View; 
     event.preventDefault();
   };
 
-  const sort = view.config.sorts?.[0];
-  const sortProperty = sort ? db.propertiesById[sort.propertyId] : undefined;
+  const calculations = view.config.calculations ?? {};
+  const setCalculation = (propertyId: ID, calculation: Calculation | null) => {
+    const { [propertyId]: _removed, ...rest } = calculations;
+    update({ calculations: calculation ? { ...rest, [propertyId]: calculation } : rest });
+  };
+  // The footer speaks of the rows the table shows: once each, even when a row sits in several groups.
+  const counted = useMemo(() => (groups ? [...new Set(groups.flatMap((group) => group.rows))] : rows), [groups, rows]);
+  const totals = useMemo(
+    () =>
+      columns.map((column) => {
+        const calculation = calculationOf(column.property, view.config.calculations ?? {});
+        return calculation ? { calculation, text: calculated(counted, column.property, calculation, values) } : null;
+      }),
+    [columns, view.config.calculations, counted, values],
+  );
+
+  // Rows are arranged by hand only when no sort decides their order; from one group to another, they always move.
+  const movable = canEdit && (!sorted || groups !== null);
+  const sensors = useHandleSensors();
+
+  const targetOf = ({ active: moved, over, delta }: DragMoveEvent): Target | null => {
+    const item = over ? byId.get(String(over.id)) : undefined;
+    if (!over || !item || !dragging || (item.kind === "row" && item.row.id === dragging.row.id)) return null;
+    const others = (item.group?.rows ?? rows).filter((row) => row.id !== dragging.row.id);
+    if (item.kind === "add") return { group: item.group, before: null, line: sorted ? null : item.top };
+    // Onto the name of a group: its first place when it is open, its last when its rows are folded away.
+    if (item.kind === "group") return { group: item.group, before: item.open ? (others[0]?.id ?? null) : null, line: item.open && !sorted ? item.top + GROUP_HEIGHT : null };
+    // Over the lower half of a line means after it: before the next one.
+    const start = moved.rect.current.initial;
+    const after = start !== null && start.top + delta.y + start.height / 2 > over.rect.top + over.rect.height / 2;
+    const at = others.findIndex((row) => row.id === item.row.id);
+    return { group: item.group, before: after ? (others[at + 1]?.id ?? null) : item.row.id, line: sorted ? null : item.top + (after ? ROW_HEIGHT : 0) };
+  };
+
+  // On every move rather than on every line entered: the two halves of one line are two different places.
+  const onDragMove = (event: DragMoveEvent) => {
+    const next = targetOf(event);
+    setTarget((current) => (current?.group?.key === next?.group?.key && current?.before === next?.before && current?.line === next?.line && (current === null) === (next === null) ? current : next));
+  };
+
+  const onDragEnd = () => {
+    const moved = dragging;
+    const drop = target;
+    setDragging(null);
+    setTarget(null);
+    if (!moved || !drop) return;
+    const ops = dropOps({
+      databaseId: database.id,
+      row: moved.row,
+      siblings: drop.group?.rows ?? rows,
+      before: drop.before,
+      ordered: !sorted,
+      ...(grouping && moved.group && drop.group ? { grouping: { property: grouping, from: moved.group.key, to: drop.group } } : {}),
+    });
+    if (ops === null) return notify(t("Ce groupe est calculé : une ligne ne peut pas y être déposée."));
+    if (ops.length > 0) mutate(ops);
+  };
+
+  const toggleGroup = (key: string) => setCollapsed(collapsed.includes(key) ? collapsed.filter((item) => item !== key) : [...collapsed, key]);
 
   return (
-    <div>
-      <div className="flex h-10 items-center gap-2">
-        {sort && sortProperty && (
-          <span className="flex h-6 items-center gap-1 rounded-full bg-accent-soft pl-2 pr-1 text-xs font-medium text-accent">
-            {sort.direction === "asc" ? <ArrowUp className="size-3" /> : <ArrowDown className="size-3" />}
-            {sortProperty.name}
-            <button type="button" aria-label="Retirer le tri" className="flex size-4 items-center justify-center rounded-full hover:bg-accent/15" onClick={() => setSort(sort.propertyId, null)}>
-              <X className="size-3" />
-            </button>
-          </span>
-        )}
-        <span className="flex-1" />
-        <button type="button" className="flex h-7 items-center gap-1 rounded-md bg-accent px-2.5 text-sm font-medium text-accent-ink hover:brightness-110" onClick={addRow}>
-          <Plus className="size-4" /> Nouveau
-        </button>
-      </div>
-
-      <div ref={scroller} className="-mx-6 overflow-x-auto px-6 md:-mx-16 md:px-16">
+    <div ref={scroller} className={cx("overflow-x-auto", !embedded && "-mx-6 px-6 md:-mx-16 md:px-16")}>
+      <DndContext
+        sensors={sensors}
+        collisionDetection={collisions}
+        modifiers={[vertical]}
+        // Only up and down: the handle sits at the left edge, where a sideways scroll would start at once.
+        autoScroll={{ threshold: { x: 0, y: 0.2 } }}
+        onDragStart={({ active: moved }) => {
+          const item = byId.get(String(moved.id));
+          if (item?.kind === "row") setDragging(item);
+        }}
+        onDragMove={onDragMove}
+        onDragEnd={onDragEnd}
+        onDragCancel={() => (setDragging(null), setTarget(null))}
+      >
         <div
-          ref={grid}
           role="grid"
-          aria-label={database.title || "Base de données"}
-          aria-rowcount={rows.length + 1}
+          aria-label={database.title || t("Base de données")}
+          aria-rowcount={lines.length + 1}
           style={{ width: totalWidth, minWidth: "100%" }}
           onKeyDown={onKeyDown}
           onBlur={(event) => {
             if (!editing && !event.currentTarget.contains(event.relatedTarget as Node | null)) setActive(null);
           }}
         >
-          <div role="row" className="flex border-y border-line text-muted">
+          <div role="row" className="flex border-b border-line text-muted">
             <div style={{ width: GUTTER }} className="flex-none" />
-            {columns.map((column) => (
-              <HeaderCell
-                key={column.id}
-                property={column.property}
-                initiallyOpen={column.id === justAdded}
-                width={widthOf(column)}
-                sort={sort?.propertyId === column.id ? sort.direction : null}
-                onSort={(direction) => setSort(column.id, direction)}
-                onResize={(width) => setDragWidth({ id: column.id, width })}
-                onResizeEnd={(width) => {
-                  saveWidth(column.id, width);
-                  setDragWidth(null);
-                }}
-              />
-            ))}
-            <AddProperty onAdd={addProperty} />
+            {columns.map((column, index) => {
+              const sort = sorts.find((item) => item.propertyId === column.id)?.direction ?? null;
+              return (
+                <HeaderCell
+                  key={column.id}
+                  property={column.property}
+                  properties={db.properties}
+                  canEdit={canEdit}
+                  initiallyOpen={column.id === justAdded}
+                  width={widths[index]!}
+                  actions={{
+                    sort,
+                    onSort: (direction) => update({ sorts: direction ? [{ propertyId: column.id, direction }] : sorts.filter((item) => item.propertyId !== column.id) }),
+                    onFilter: () => onFilter(column.property),
+                    onHide: () => saveColumns((item) => (item.id === column.id ? { visible: false } : {})),
+                  }}
+                  onResize={(width) => setDragWidth({ id: column.id, width })}
+                  onResizeEnd={(width) => {
+                    saveColumns((item) => (item.id === column.id ? { width } : {}));
+                    setDragWidth(null);
+                  }}
+                />
+              );
+            })}
+            {canEdit && <AddProperty onAdd={addProperty} />}
           </div>
 
-          {rows.map((row, rowIndex) => (
-            <div key={row.id} role="row" aria-rowindex={rowIndex + 2} className="group/row flex border-b border-line">
-              <div style={{ width: GUTTER }} className="flex flex-none items-center justify-center opacity-0 focus-within:opacity-100 group-hover/row:opacity-100 has-[[data-state=open]]:opacity-100">
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild>
-                    <IconButton label="Actions sur la ligne">
-                      <MoreHorizontal className="size-4" />
-                    </IconButton>
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content align="start" sideOffset={4} className={cx(panel, "w-52 p-1")}>
-                      <DropdownMenu.Item className={menuItem} onSelect={() => void navigate({ to: "/p/$pageId", params: { pageId: row.id } })}>
-                        <Maximize2 className="size-4 text-muted" /> Ouvrir la page
-                      </DropdownMenu.Item>
-                      <DropdownMenu.Item className={menuItem} onSelect={() => mutate([{ type: "page.trash", id: row.id }])}>
-                        <Trash2 className="size-4 text-muted" /> Supprimer
-                      </DropdownMenu.Item>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              </div>
-              {columns.map((column) => {
-                const property = column.property;
-                const isActive = active?.row === row.id && active.prop === column.id;
-                const isEditing = isActive && editing !== null;
-                const computed = isComputed(property);
-                return (
-                  <div
-                    key={column.id}
-                    role="gridcell"
-                    tabIndex={-1}
-                    data-cell={`${row.id}:${column.id}`}
-                    aria-selected={isActive}
-                    style={{ width: widthOf(column) }}
-                    className={cx(
-                      "relative flex-none cursor-default border-r border-line outline-none",
-                      isActive && !isEditing && "z-10 ring-2 ring-inset ring-accent/70",
-                    )}
-                    onClick={() => {
-                      if (isEditing) return;
-                      setActive({ row: row.id, prop: column.id });
-                      setEditing(computed || property.type === "checkbox" ? null : { seed: null });
-                    }}
-                  >
-                    <PropertyValue
-                      page={row}
-                      property={property}
-                      variant="cell"
-                      editing={isEditing}
-                      seed={isEditing ? editing.seed : null}
-                      onEditing={(next) => {
-                        setActive({ row: row.id, prop: column.id });
-                        setEditing(next ? { seed: null } : null);
-                      }}
-                      onTab={(backwards) => move({ row: row.id, prop: column.id }, 0, backwards ? -1 : 1, true)}
-                    />
-                    {property.type === "title" && !isEditing && (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        className="absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center gap-1 rounded bg-raised px-1.5 text-xs font-medium text-muted opacity-0 shadow-pop hover:text-ink group-hover/row:opacity-100"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void navigate({ to: "/p/$pageId", params: { pageId: row.id } });
-                        }}
-                      >
-                        <Maximize2 className="size-3" /> Ouvrir
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          ))}
+          <div ref={body} role="rowgroup" className="relative" style={{ height }}>
+            {drawn.map((item) =>
+              item.kind === "row" ? (
+                <TableRow
+                  key={item.id}
+                  item={item}
+                  columns={columns}
+                  widths={widths}
+                  values={values}
+                  canEdit={canEdit}
+                  movable={movable}
+                  activeProp={active?.id === item.id ? active.prop : null}
+                  editing={active?.id === item.id ? editing : null}
+                  faded={dragging?.row.id === item.row.id}
+                  actions={actions}
+                />
+              ) : item.kind === "group" ? (
+                <GroupHeader
+                  key={item.id}
+                  item={item}
+                  property={grouping!}
+                  columns={columns}
+                  widths={widths}
+                  calculations={calculations}
+                  values={values}
+                  canEdit={canEdit}
+                  targeted={target?.line === null && target.group?.key === item.group.key}
+                  onToggle={() => toggleGroup(item.group.key)}
+                  onHide={() => update({ hiddenGroups: [...(view.config.hiddenGroups ?? []), item.group.key] })}
+                  onAdd={() => {
+                    if (!item.open) toggleGroup(item.group.key);
+                    addRow(groupDefaults(grouping!, item.group));
+                  }}
+                />
+              ) : (
+                <AddLine key={item.id} item={item} onAdd={() => addRow(item.group && grouping ? groupDefaults(grouping, item.group) : {})} />
+              ),
+            )}
+            {target && target.line !== null && <div className="pointer-events-none absolute inset-x-0 z-30 -mt-px h-0.5 bg-accent" style={{ top: target.line }} />}
+          </div>
+          {groups?.length === 0 && <p className="border-b border-line py-6 text-center text-sm text-muted">{t("Tous les groupes sont masqués : affichez-les depuis « Grouper ».")}</p>}
 
-          <button type="button" className="flex h-[34px] w-full items-center gap-1.5 border-b border-line text-left text-faint hover:bg-hover hover:text-muted" style={{ paddingLeft: GUTTER + 8 }} onClick={addRow}>
-            <Plus className="size-4" /> Nouvelle ligne
-          </button>
-          <div className="h-9 pt-2 text-xs text-faint" style={{ paddingLeft: GUTTER + 8 }}>
-            {rows.length} {rows.length > 1 ? "lignes" : "ligne"}
+          <div role="row" className="flex text-xs text-muted">
+            <div style={{ width: GUTTER }} className="flex-none" />
+            {columns.map((column, index) => {
+              const total = totals[index];
+              const choices = calculationsFor(column.property);
+              return (
+                <div key={column.id} style={{ width: widths[index] }} className="group/calc flex-none">
+                  <DropdownMenu.Root>
+                    <DropdownMenu.Trigger asChild disabled={!canEdit || choices.length === 0}>
+                      <button type="button" className="flex h-8 w-full items-center justify-end gap-1.5 px-2 hover:bg-hover data-[state=open]:bg-hover disabled:hover:bg-transparent">
+                        {total ? (
+                          <>
+                            <span className="truncate text-faint">{calculationLabels[total.calculation]}</span>
+                            <span className="flex-none text-sm tabular-nums text-ink">{total.text || "–"}</span>
+                          </>
+                        ) : column.property.type === "title" ? (
+                          <span className="mr-auto text-faint">
+                            {plural(counted.length, "{count} ligne", "{count} lignes")}
+                          </span>
+                        ) : (
+                          canEdit && choices.length > 0 && <span className="text-faint opacity-0 group-hover/calc:opacity-100 group-has-[[data-state=open]]/calc:opacity-100 pointer-coarse:opacity-100">{t("Calculer")}</span>
+                        )}
+                      </button>
+                    </DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                      <DropdownMenu.Content align="end" sideOffset={2} collisionPadding={8} className={cx(panel, "max-h-80 w-52 overflow-y-auto p-1")}>
+                        <DropdownMenu.Item className={menuItem} onSelect={() => setCalculation(column.id, null)}>
+                          {t("Aucun calcul")}
+                        </DropdownMenu.Item>
+                        {choices.map((calculation) => (
+                          <DropdownMenu.Item key={calculation} className={menuItem} onSelect={() => setCalculation(column.id, calculation)}>
+                            <span className="flex-1">{calculationLabels[calculation]}</span>
+                            {calculation === total?.calculation && <span className="text-xs text-faint">{t("actif")}</span>}
+                          </DropdownMenu.Item>
+                        ))}
+                      </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                  </DropdownMenu.Root>
+                </div>
+              );
+            })}
           </div>
         </div>
+        <DragOverlay dropAnimation={null}>
+          {dragging && (
+            <div className="flex h-[34px] w-72 cursor-grabbing items-center gap-1.5 rounded-md border border-line bg-raised px-2 text-sm font-medium shadow-pop">
+              {dragging.row.icon ? <span>{dragging.row.icon}</span> : <FileText className="size-4 flex-none text-faint" strokeWidth={1.75} />}
+              <span className={cx("truncate", !dragging.row.title && "text-faint")}>{dragging.row.title || t("Sans titre")}</span>
+            </div>
+          )}
+        </DragOverlay>
+      </DndContext>
+    </div>
+  );
+}
+
+/**
+ * One line of the table. Its handle opens the actions on a click and moves the line when dragged.
+ * Drawn again only when its own row, its columns or its selection change: a table shows dozens.
+ */
+const TableRow = memo(function TableRow({
+  item,
+  columns,
+  widths,
+  values,
+  canEdit,
+  movable,
+  activeProp,
+  editing,
+  faded,
+  actions,
+}: {
+  item: RowItem;
+  columns: Column[];
+  widths: number[];
+  values: ValueContext;
+  canEdit: boolean;
+  movable: boolean;
+  /** The selected cell of this line, if it has one, and the edit in progress there. */
+  activeProp: ID | null;
+  editing: { seed: string | null } | null;
+  faded: boolean;
+  actions: RowActions;
+}) {
+  const { row } = item;
+  const draggable = useDraggable({ id: item.id, disabled: !movable });
+  const droppable = useDroppable({ id: item.id, disabled: !movable });
+  const root = useRef<HTMLDivElement | null>(null);
+  // The menu of a line exists from the first time it is asked for: a table draws dozens of lines and opens few menus.
+  const [menu, setMenu] = useState<boolean | null>(null);
+  const wasOpen = useRef(false);
+
+  // Keyboard focus follows the selected cell whenever no editor has it.
+  useEffect(() => {
+    if (activeProp && !editing) root.current?.querySelector<HTMLElement>(`[data-prop="${activeProp}"]`)?.focus();
+  }, [activeProp, editing]);
+
+  const handle = movable ? (
+    <IconButton
+      label={t("Glisser pour déplacer, cliquer pour les actions")}
+      className="cursor-grab touch-none active:cursor-grabbing"
+      {...draggable.attributes}
+      {...draggable.listeners}
+      // The press may be the start of a drag: the menu waits for the click.
+      onPointerDown={(event) => {
+        wasOpen.current = menu === true;
+        draggable.listeners?.onPointerDown?.(event);
+        event.preventDefault();
+      }}
+      onClick={() => {
+        if (!wasOpen.current) setMenu(true);
+      }}
+    >
+      <GripVertical className="size-4" />
+    </IconButton>
+  ) : (
+    <IconButton label={t("Actions sur la ligne")} onClick={menu === null ? () => setMenu(true) : undefined}>
+      <MoreHorizontal className="size-4" />
+    </IconButton>
+  );
+
+  return (
+    <div
+      ref={(node) => {
+        root.current = node;
+        draggable.setNodeRef(node);
+        droppable.setNodeRef(node);
+      }}
+      role="row"
+      aria-rowindex={item.index + 2}
+      style={{ top: item.top, height: ROW_HEIGHT }}
+      className={cx("group/row absolute inset-x-0 flex border-b border-line", faded && "opacity-40")}
+    >
+      <div style={{ width: GUTTER }} className="flex flex-none items-center justify-center opacity-0 focus-within:opacity-100 group-hover/row:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100">
+        {menu === null ? (
+          handle
+        ) : (
+          <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
+            <DropdownMenu.Trigger asChild>{handle}</DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content align="start" sideOffset={4} className={cx(panel, "w-52 p-1")}>
+                <DropdownMenu.Item className={menuItem} onSelect={() => actions.open(row.id)}>
+                  <Maximize2 className="size-4 text-muted" /> {t("Ouvrir la page")}
+                </DropdownMenu.Item>
+                {canEdit && (
+                  <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(row)}>
+                    <Copy className="size-4 text-muted" /> {t("Dupliquer")}
+                  </DropdownMenu.Item>
+                )}
+                {canEdit && (
+                  <DropdownMenu.Item className={menuItem} onSelect={() => actions.trash(row.id)}>
+                    <Trash2 className="size-4 text-muted" /> {t("Supprimer")}
+                  </DropdownMenu.Item>
+                )}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        )}
       </div>
+      {columns.map((column, index) => {
+        const property = column.property;
+        const isActive = activeProp === column.id;
+        const isEditing = isActive && editing !== null;
+        return (
+          <div
+            key={column.id}
+            role="gridcell"
+            tabIndex={-1}
+            data-prop={column.id}
+            data-cell={`${row.id}:${column.id}`}
+            aria-selected={isActive}
+            style={{ width: widths[index] }}
+            className={cx("relative flex-none cursor-default overflow-hidden border-r border-line outline-none", isActive && !isEditing && "z-10 ring-2 ring-inset ring-accent/70")}
+            onClick={() => {
+              if (!isEditing) actions.edit(item.id, column.id, canEdit && opensEditor(property));
+            }}
+          >
+            <PropertyValue
+              page={row}
+              property={property}
+              values={values}
+              variant="cell"
+              readOnly={!canEdit}
+              editing={isEditing}
+              seed={isEditing ? editing.seed : null}
+              onEditing={(next) => actions.edit(item.id, column.id, next)}
+              onTab={(backwards) => actions.tab(item.id, column.id, backwards)}
+            />
+            {property.type === "title" && !isEditing && (
+              <button
+                type="button"
+                tabIndex={-1}
+                className="absolute right-1.5 top-1/2 flex h-6 -translate-y-1/2 items-center gap-1 rounded bg-raised px-1.5 text-xs font-medium text-muted opacity-0 shadow-pop hover:text-ink group-hover/row:opacity-100"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  actions.open(row.id);
+                }}
+              >
+                <Maximize2 className="size-3" /> {t("Ouvrir")}
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/** The name of a group, its number of rows, and what each column calculates for it. */
+const GroupHeader = memo(function GroupHeader({
+  item,
+  property,
+  columns,
+  widths,
+  calculations,
+  values,
+  canEdit,
+  targeted,
+  onToggle,
+  onHide,
+  onAdd,
+}: {
+  item: GroupItem;
+  property: Property;
+  columns: Column[];
+  widths: number[];
+  calculations: Record<ID, Calculation>;
+  values: ValueContext;
+  canEdit: boolean;
+  /** A dragged row is about to land in this group, at no particular place. */
+  targeted: boolean;
+  onToggle(): void;
+  onHide(): void;
+  onAdd(): void;
+}) {
+  const { setNodeRef } = useDroppable({ id: item.id });
+  const { group } = item;
+  return (
+    <div ref={setNodeRef} role="row" style={{ top: item.top, height: GROUP_HEIGHT }} className={cx("group/head absolute inset-x-0 flex items-end border-b border-line", targeted && "bg-accent-soft")}>
+      <div role="rowheader" style={{ width: GUTTER + (widths[0] ?? 0) }} className={cx("sticky left-0 z-[1] flex h-[34px] flex-none items-center gap-2 pl-1 pr-2", targeted ? "bg-accent-soft" : "bg-bg")}>
+        <IconButton label={item.open ? t("Replier le groupe") : t("Déplier le groupe")} aria-expanded={item.open} onClick={onToggle}>
+          <ChevronRight className={cx("size-4 transition-transform", item.open && "rotate-90")} />
+        </IconButton>
+        <GroupLabel group={group} property={property} />
+        <span className="text-xs tabular-nums text-faint">{group.rows.length}</span>
+        {canEdit && (
+          <div className="flex items-center opacity-0 focus-within:opacity-100 group-hover/head:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100">
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <IconButton label={t("Actions sur le groupe")}>
+                  <MoreHorizontal className="size-4" />
+                </IconButton>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content align="start" sideOffset={4} className={cx(panel, "w-52 p-1")}>
+                  <DropdownMenu.Item className={menuItem} onSelect={onHide}>
+                    <EyeOff className="size-4 text-muted" /> {t("Masquer le groupe")}
+                  </DropdownMenu.Item>
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+            {group.value !== undefined && (
+              <IconButton label={t("Ajouter une ligne à ce groupe")} onClick={onAdd}>
+                <Plus className="size-4" />
+              </IconButton>
+            )}
+          </div>
+        )}
+      </div>
+      {columns.slice(1).map((column, index) => {
+        const calculation = calculationOf(column.property, calculations);
+        return (
+          <div key={column.id} style={{ width: widths[index + 1] }} className="flex h-[34px] flex-none items-center justify-end px-2 text-xs tabular-nums text-muted">
+            {calculation && <span className="truncate">{calculated(group.rows, column.property, calculation, values)}</span>}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+/** The line that adds a row: at the end of the table, or at the end of each group. */
+function AddLine({ item, onAdd }: { item: AddItem; onAdd(): void }) {
+  const { setNodeRef } = useDroppable({ id: item.id });
+  return (
+    <div ref={setNodeRef} role="row" style={{ top: item.top, height: ROW_HEIGHT }} className="absolute inset-x-0 border-b border-line">
+      <button type="button" className="flex h-full w-full items-center gap-1.5 text-left text-faint hover:bg-hover hover:text-muted" style={{ paddingLeft: GUTTER + 8 }} onClick={onAdd}>
+        <Plus className="size-4" /> {t("Nouvelle ligne")}
+      </button>
     </div>
   );
 }
 
 function HeaderCell({
   property,
+  properties,
+  canEdit,
   initiallyOpen,
   width,
-  sort,
-  onSort,
+  actions,
   onResize,
   onResizeEnd,
 }: {
   property: Property;
+  properties: Property[];
+  canEdit: boolean;
   initiallyOpen: boolean;
   width: number;
-  sort: SortDirection | null;
-  onSort(direction: SortDirection | null): void;
+  actions: ViewActions;
   onResize(width: number): void;
   onResizeEnd(width: number): void;
 }) {
   const [open, setOpen] = useState(initiallyOpen);
-  const Icon = propertyMeta[property.type]?.icon;
+  const Icon = propertyMeta[property.type].icon;
   const drag = useRef<{ startX: number; startWidth: number; width: number } | null>(null);
+  const sort: SortDirection | null = actions.sort;
+  const endResize = () => {
+    if (!drag.current) return;
+    const { width: final, startWidth } = drag.current;
+    drag.current = null;
+    if (final !== startWidth) onResizeEnd(final);
+  };
 
   return (
     <div role="columnheader" style={{ width }} className="relative flex-none border-r border-line">
-      <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Root open={open && canEdit} onOpenChange={setOpen}>
         <Popover.Trigger asChild>
-          <button type="button" className="flex h-[34px] w-full items-center gap-1.5 px-2 text-left text-sm hover:bg-hover data-[state=open]:bg-hover">
-            {Icon && <Icon className="size-4 flex-none" strokeWidth={1.75} />}
+          <button type="button" className={cx("flex h-[34px] w-full items-center gap-1.5 px-2 text-left text-sm data-[state=open]:bg-hover", canEdit ? "hover:bg-hover" : "cursor-default")}>
+            <Icon className="size-4 flex-none" strokeWidth={1.75} />
             <span className="min-w-0 flex-1 truncate">{property.name}</span>
             {sort && (sort === "asc" ? <ArrowUp className="size-3.5 flex-none" /> : <ArrowDown className="size-3.5 flex-none" />)}
           </button>
         </Popover.Trigger>
         <Popover.Portal>
-          <Popover.Content align="start" sideOffset={2} collisionPadding={8} className={cx(panel, "w-64 p-1")}>
-            <PropertyMenu property={property} sort={sort} onSort={onSort} onClose={() => setOpen(false)} />
+          <Popover.Content align="start" sideOffset={2} collisionPadding={8} className={cx(panel, "w-72 p-1")}>
+            <PropertyMenu property={property} properties={properties} view={actions} onClose={() => setOpen(false)} />
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={`Redimensionner ${property.name}`}
-        className="absolute -right-[3px] top-0 z-20 h-full w-[5px] cursor-col-resize hover:bg-accent/50 active:bg-accent"
-        onPointerDown={(event) => {
-          event.preventDefault();
-          event.currentTarget.setPointerCapture(event.pointerId);
-          drag.current = { startX: event.clientX, startWidth: width, width };
-        }}
-        onPointerMove={(event) => {
-          if (!drag.current) return;
-          drag.current.width = Math.max(MIN_WIDTH, Math.round(drag.current.startWidth + event.clientX - drag.current.startX));
-          onResize(drag.current.width);
-        }}
-        onPointerUp={() => {
-          if (!drag.current) return;
-          const { width: final, startWidth } = drag.current;
-          drag.current = null;
-          if (final !== startWidth) onResizeEnd(final);
-        }}
-      />
-    </div>
-  );
-}
-
-const numberFormats: { id: NumberFormat; label: string }[] = [
-  { id: "number", label: "Nombre" },
-  { id: "integer", label: "Entier" },
-  { id: "percent", label: "Pourcentage" },
-  { id: "euro", label: "Euro" },
-  { id: "dollar", label: "Dollar" },
-];
-
-function PropertyMenu({
-  property,
-  sort,
-  onSort,
-  onClose,
-}: {
-  property: Property;
-  sort: SortDirection | null;
-  onSort(direction: SortDirection | null): void;
-  onClose(): void;
-}) {
-  const [name, setName] = useState(property.name);
-  const [section, setSection] = useState<"main" | "type" | "format">("main");
-  const isTitle = property.type === "title";
-  const latestName = useRef(name);
-  latestName.current = name;
-
-  const rename = () => {
-    const next = latestName.current.trim();
-    if (next && next !== property.name) mutate([{ type: "property.update", id: property.id, patch: { name: next } }]);
-  };
-  // Closing the menu by clicking elsewhere keeps the typed name.
-  useEffect(() => rename, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  if (section === "type") {
-    return (
-      <div>
-        <div className={menuLabel}>Type de propriété</div>
-        {creatableTypes.map((type) => {
-          const meta = propertyMeta[type]!;
-          return (
-            <button
-              key={type}
-              type="button"
-              className={menuItem}
-              onClick={() => {
-                if (type !== property.type) mutate([{ type: "property.update", id: property.id, patch: { propertyType: type } }]);
-                onClose();
-              }}
-            >
-              <meta.icon className="size-4 text-muted" strokeWidth={1.75} />
-              <span className="flex-1">{meta.label}</span>
-              {type === property.type && <span className="text-xs text-faint">actuel</span>}
-            </button>
-          );
-        })}
-      </div>
-    );
-  }
-
-  if (section === "format") {
-    return (
-      <div>
-        <div className={menuLabel}>Format du nombre</div>
-        {numberFormats.map((format) => (
-          <button
-            key={format.id}
-            type="button"
-            className={menuItem}
-            onClick={() => {
-              mutate([{ type: "property.update", id: property.id, patch: { config: { numberFormat: format.id } } }]);
-              onClose();
-            }}
-          >
-            <span className="flex-1">{format.label}</span>
-            {(property.config.numberFormat ?? "number") === format.id && <span className="text-xs text-faint">actuel</span>}
-          </button>
-        ))}
-      </div>
-    );
-  }
-
-  return (
-    <div>
-      <div className="p-1">
-        <TextInput
-          autoFocus
-          value={name}
-          aria-label="Nom de la propriété"
-          onFocus={(event) => event.target.select()}
-          className="h-8"
-          onChange={(event) => setName(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") onClose();
+      {canEdit && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("Redimensionner {name}", { name: property.name })}
+          // Wider under a finger, and never the start of a scroll: the table would slide away instead of the column growing.
+          className="absolute -right-[3px] top-0 z-20 h-full w-[5px] cursor-col-resize touch-none hover:bg-accent/50 active:bg-accent pointer-coarse:-right-2 pointer-coarse:w-4"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            drag.current = { startX: event.clientX, startWidth: width, width };
           }}
+          onPointerMove={(event) => {
+            if (!drag.current) return;
+            drag.current.width = Math.max(MIN_WIDTH, Math.round(drag.current.startWidth + event.clientX - drag.current.startX));
+            onResize(drag.current.width);
+          }}
+          onPointerUp={endResize}
+          // A touch the browser takes back (a gesture of its own) ends the resize where it stands.
+          onPointerCancel={endResize}
         />
-      </div>
-      {!isTitle && (
-        <button type="button" className={menuItem} onClick={() => setSection("type")}>
-          <span className="flex-1">Type</span>
-          <span className="text-muted">{propertyMeta[property.type]?.label}</span>
-          <ChevronRight className="size-3.5 text-faint" />
-        </button>
-      )}
-      {property.type === "number" && (
-        <button type="button" className={menuItem} onClick={() => setSection("format")}>
-          <span className="flex-1">Format</span>
-          <span className="text-muted">{numberFormats.find((format) => format.id === (property.config.numberFormat ?? "number"))?.label}</span>
-          <ChevronRight className="size-3.5 text-faint" />
-        </button>
-      )}
-      <div className="my-1 h-px bg-line" />
-      <button type="button" className={menuItem} onClick={() => (onSort(sort === "asc" ? null : "asc"), onClose())}>
-        <ArrowUp className="size-4 text-muted" /> <span className="flex-1">Tri croissant</span>
-        {sort === "asc" && <span className="text-xs text-faint">actif</span>}
-      </button>
-      <button type="button" className={menuItem} onClick={() => (onSort(sort === "desc" ? null : "desc"), onClose())}>
-        <ArrowDown className="size-4 text-muted" /> <span className="flex-1">Tri décroissant</span>
-        {sort === "desc" && <span className="text-xs text-faint">actif</span>}
-      </button>
-      {!isTitle && (
-        <>
-          <div className="my-1 h-px bg-line" />
-          <button
-            type="button"
-            className={menuItem}
-            onClick={() => {
-              latestName.current = property.name;
-              mutate([{ type: "property.delete", id: property.id }]);
-              onClose();
-            }}
-          >
-            <Trash2 className="size-4 text-muted" /> Supprimer la propriété
-          </button>
-        </>
       )}
     </div>
   );
 }
 
-function AddProperty({ onAdd }: { onAdd(type: PropertyType): void }) {
+/** The "+" that adds a property: at the end of a table header, or under the properties of a row. */
+export function AddProperty({ onAdd, children }: { onAdd(type: PropertyType, config?: PropertyConfig): void; children?: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   const added = useRef(false);
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
-        <button type="button" aria-label="Ajouter une propriété" title="Ajouter une propriété" className="flex h-[34px] w-11 flex-none items-center justify-center hover:bg-hover data-[state=open]:bg-hover">
-          <Plus className="size-4" />
-        </button>
+        {children ?? (
+          <button type="button" aria-label={t("Ajouter une propriété")} title={t("Ajouter une propriété")} className="flex h-[34px] w-11 flex-none items-center justify-center hover:bg-hover data-[state=open]:bg-hover">
+            <Plus className="size-4" />
+          </button>
+        )}
       </Popover.Trigger>
       <Popover.Portal>
         <Popover.Content
           align="start"
           sideOffset={2}
           collisionPadding={8}
-          className={cx(panel, "w-60 p-1")}
+          className={cx(panel, "w-64 p-1")}
           // After a creation, focus goes to the menu of the new property, not back to this button.
           onCloseAutoFocus={(event) => {
             if (added.current) event.preventDefault();
             added.current = false;
           }}
         >
-          <div className={menuLabel}>Nouvelle propriété</div>
-          {creatableTypes.map((type) => {
-            const meta = propertyMeta[type]!;
-            return (
-              <button
-                key={type}
-                type="button"
-                className={menuItem}
-                onClick={() => {
-                  added.current = true;
-                  onAdd(type);
-                  setOpen(false);
-                }}
-              >
-                <meta.icon className="size-4 text-muted" strokeWidth={1.75} />
-                {meta.label}
-              </button>
-            );
-          })}
+          <TypeList
+            key={String(open)}
+            onPick={(type, config) => {
+              added.current = true;
+              onAdd(type, config);
+              setOpen(false);
+            }}
+          />
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

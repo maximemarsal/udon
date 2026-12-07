@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyChange,
+  applyChanges,
   applyOps,
   createDatabaseOps,
   emptyRecords,
@@ -13,6 +14,7 @@ import {
   type Change,
   type Op,
   type OpContext,
+  type Page,
   type Records,
 } from "../src";
 
@@ -94,6 +96,28 @@ describe("reducer", () => {
       ctx,
     );
     expect(() => applyOps(records, [{ type: "page.move", id: a, parentId: b, position: "a0" }], ctx)).toThrow(/inside itself/);
+  });
+
+  it("drops the sharing settings of a page that becomes a row: a row is shared through its database", () => {
+    const { db, records } = setup();
+    const id = newId();
+    const access = { restricted: true, grants: { "user-1": "write" as const }, publicToken: "t".repeat(40) };
+    const shared = applyOps(
+      records,
+      [
+        { type: "page.create", id, parentId: null, kind: "page", position: "a0" },
+        { type: "page.setAccess", id, access },
+      ],
+      ctx,
+    );
+    expect(shared.pages[id]?.access).toEqual(access);
+    // Moved around the tree, the page keeps its settings.
+    const elsewhere = applyOps(shared, [{ type: "page.move", id, parentId: null, position: "a1" }], ctx);
+    expect(elsewhere.pages[id]?.access).toEqual(access);
+
+    const row = applyOps(shared, [{ type: "page.move", id, parentId: db.databaseId, position: "a0" }], ctx).pages[id]!;
+    expect(row.databaseId).toBe(db.databaseId);
+    expect(row.access).toBeNull();
   });
 
   it("protects the title property and the last view", () => {
@@ -204,5 +228,53 @@ describe("applyChange", () => {
     expect(r.pages[page.id]).toBeUndefined();
     r = applyChange(r, change(6, "late"), tombstones);
     expect(r.pages[page.id]).toBeUndefined();
+  });
+});
+
+describe("batches", () => {
+  const create = (id: string, position: string): Op => ({ type: "page.create", id, parentId: null, kind: "page", title: id, position });
+
+  it("applies a batch without touching the records it started from", () => {
+    const [a, b, c] = [newId(), newId(), newId()];
+    const before = applyOps(emptyRecords(), [create(a, "a1")], ctx);
+    const frozen = { ...before.pages };
+    const after = applyOps(before, [create(b, "a2"), create(c, "a3"), { type: "page.update", id: a, patch: { title: "renamed" } }], ctx);
+    expect(before.pages).toEqual(frozen);
+    expect(Object.keys(after.pages)).toHaveLength(3);
+    expect(after.pages[a]!.title).toBe("renamed");
+  });
+
+  it("leaves no trace of a batch that fails halfway", () => {
+    const a = newId();
+    const before = applyOps(emptyRecords(), [create(a, "a1")], ctx);
+    expect(() => applyOps(before, [create(newId(), "a2"), create(a, "a3")], ctx)).toThrow();
+    expect(Object.keys(before.pages)).toEqual([a]);
+    // The next batch starts from collections of its own, not from the ones the failed batch wrote into.
+    const after = applyOps(before, [create(newId(), "a4")], ctx);
+    expect(Object.keys(after.pages)).toHaveLength(2);
+    expect(Object.keys(before.pages)).toEqual([a]);
+  });
+
+  it("applies confirmed changes in one pass, leaving the starting records alone", () => {
+    const page = applyOps(emptyRecords(), [create(newId(), "a1")], ctx);
+    const record = Object.values(page.pages)[0]!;
+    const other = { ...record, id: newId() };
+    const base = emptyRecords();
+    const upsert = (seq: number, page: Page): Change => ({
+      seq,
+      workspaceId: ctx.workspaceId,
+      channel: "tree",
+      id: page.id,
+      txId: null,
+      actorId: ctx.userId,
+      entity: "page",
+      op: "upsert",
+      record: page,
+    });
+    const changes = [upsert(1, record), upsert(2, other), upsert(3, { ...record, title: "later" })];
+    const next = applyChanges(base, changes, new Map());
+    expect(base.pages).toEqual({});
+    expect(next.pages[record.id]).toMatchObject({ title: "later", seq: 3 });
+    expect(next.pages[other.id]!.seq).toBe(2);
   });
 });

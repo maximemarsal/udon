@@ -1,3 +1,4 @@
+import { removePageTree } from "./reducer";
 import type { ID, Member, Page, Property, Records, View } from "./types";
 
 export type EntityName = "page" | "property" | "view";
@@ -41,6 +42,11 @@ export type ServerMessage =
   /** The client is too far behind on these channels and must reload their snapshot. */
   | { t: "resync"; channels: string[] }
   | { t: "subscribed"; channels: string[] }
+  /**
+   * Something outside the record journal changed (comments, notifications…). It carries no content:
+   * the client asks the server for it, which checks access again.
+   */
+  | { t: "event"; name: string; payload: Record<string, unknown> }
   | { t: "pong" }
   | { t: "error"; message: string };
 
@@ -65,7 +71,7 @@ const collections = { page: "pages", property: "properties", view: "views" } as 
  * A change is ignored when the record already carries an equal or newer sequence,
  * which makes application idempotent and independent of delivery order.
  */
-export function applyChange(records: Records, change: Change, tombstones: Map<ID, number>): Records {
+export function applyChange(records: Records, change: Change, tombstones: Map<ID, number>, own?: WeakSet<object>): Records {
   const key = collections[change.entity];
   const collection = records[key] as Record<ID, { seq: number }>;
   const knownSeq = Math.max(collection[change.id]?.seq ?? 0, tombstones.get(change.id) ?? 0);
@@ -73,9 +79,27 @@ export function applyChange(records: Records, change: Change, tombstones: Map<ID
 
   if (change.op === "delete") {
     tombstones.set(change.id, change.seq);
+    // A page leaves with everything inside it.
+    if (change.entity === "page") return removePageTree(records, change.id);
     if (!(change.id in collection)) return records;
     const { [change.id]: _removed, ...rest } = collection;
     return { ...records, [key]: rest };
   }
-  return { ...records, [key]: { ...collection, [change.id]: { ...change.record, seq: change.seq } } };
+  const record = { ...change.record, seq: change.seq };
+  if (own?.has(collection)) {
+    collection[change.id] = record;
+    return records;
+  }
+  const next = { ...collection, [change.id]: record };
+  own?.add(next);
+  return { ...records, [key]: next };
+}
+
+/**
+ * Applies confirmed changes in order. Each collection is copied once, however many changes touch it:
+ * the answer to a large import would otherwise copy every record once per row.
+ */
+export function applyChanges(records: Records, changes: Change[], tombstones: Map<ID, number>): Records {
+  const own = new WeakSet<object>();
+  return changes.reduce((current, change) => applyChange(current, change, tombstones, own), records);
 }

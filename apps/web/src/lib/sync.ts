@@ -1,5 +1,6 @@
 import type { Change, ClientMessage, ServerMessage } from "@app/shared";
 import { wsUrl } from "./api";
+import { dispatchServerEvent } from "./events";
 
 interface Handlers {
   onChanges(changes: Change[]): void;
@@ -66,6 +67,7 @@ export function createSyncClient(handlers: Handlers) {
         }
         handlers.onChanges(message.changes);
       } else if (message.t === "resync") handlers.onResync(message.channels);
+      else if (message.t === "event") dispatchServerEvent(message.name, message.payload);
     };
 
     ws.onclose = () => {
@@ -98,6 +100,10 @@ export function createSyncClient(handlers: Handlers) {
     subscribe(channel: string, since: number) {
       cursors.set(channel, since);
       send({ t: "sub", channels: [channel], since });
+    },
+    /** Stops following a channel, for good: it is not asked for again after a reconnection. */
+    unsubscribe(channel: string) {
+      if (cursors.delete(channel)) send({ t: "unsub", channels: [channel] });
     },
   };
 }

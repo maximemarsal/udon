@@ -7,8 +7,10 @@ Il s'appuie sur Postgres et un dossier de données. Tout est en TypeScript.
 
 ```
 apps/web        React + Vite. Éditeur Tiptap, vues de bases, cache local.
-apps/server     Hono. Comptes, API, synchro des données, collaboration texte.
-packages/shared Types, opérations, réducteur, registre des propriétés, moteur de vues.
+apps/server     Hono. Comptes, API, synchro des données, collaboration texte, permissions,
+                fichiers, recherche, commentaires, historique.
+packages/shared Types, opérations, réducteur, registre des propriétés, moteur de vues,
+                langage de formules, règle d'accès.
 ```
 
 ## Deux canaux temps réel
@@ -27,7 +29,7 @@ Une ligne de base de données est une page. Tout vit dans la table `pages` :
 
 - `kind = 'page'` : une page ordinaire, ou une ligne si `database_id` est renseigné.
 - `kind = 'database'` : une base. Son schéma est dans `properties`, ses vues dans `views`.
-- `parent_id` porte l'arbre (et portera l'héritage des permissions).
+- `parent_id` porte l'arbre et l'héritage des permissions ; `access` (JSONB) porte le partage propre à une page.
 - `props` (JSONB) contient les valeurs des propriétés d'une ligne, indexées par identifiant de propriété.
 - `page_docs` contient l'état Yjs du corps de chaque page.
 
@@ -65,8 +67,12 @@ Le journal `changes` servira aussi à l'historique, aux webhooks et au futur mod
 Un type de propriété, un type de bloc ou un type de vue est un module qui se déclare :
 
 - `packages/shared/src/properties.ts` : validation, valeur vide, comparaison, texte affichable.
-- `apps/web/src/database/meta.ts` et `cells.tsx` : libellé, icône, affichage et édition d'une cellule.
-- `apps/web/src/page/slash.tsx` et `Editor.tsx` : blocs proposés et extensions Tiptap.
+- `packages/shared/src/views.ts` : filtres (groupes imbriqués, dates relatives), tris, groupement, calculs.
+- `apps/web/src/database/meta.ts`, `cells.tsx` et `editors.tsx` : libellé, icône, affichage et édition d'une valeur.
+- `apps/web/src/database/{TableView,BoardView,CalendarView}.tsx` : une vue reçoit les lignes déjà filtrées
+  et triées (`ViewProps`) et ne s'occupe que de les montrer. `grouping.tsx` porte le groupement commun
+  à la table et au tableau kanban.
+- `apps/web/src/page/slash.tsx` et `page/editor/` : blocs proposés et extensions Tiptap.
 
 Ajouter un type dont la valeur est un texte, un nombre, un booléen, une liste ou une date ne touche
 ni le protocole ni le schéma SQL. Un type à valeur nouvelle (relation, fichier) étend l'union
@@ -82,15 +88,79 @@ ni le protocole ni le schéma SQL. Un type à valeur nouvelle (relation, fichier
   fusionne. À l'intérieur d'une clé (la liste des colonnes d'une vue), la dernière écriture l'emporte.
 - Corps de page : CRDT, aucune perte.
 
+## Valeurs calculées : relations, agrégations, formules
+
+Une valeur calculée n'est jamais stockée : elle est lue à l'affichage par `readValue(page, propriété, contexte)`
+(`packages/shared/src/properties.ts`), à partir des enregistrements que le client a déjà en mémoire.
+
+- **Relation** : la propriété « aller » stocke la liste des lignes liées. La propriété miroir de l'autre base
+  (`config.reverseOf`) ne stocke rien : elle se lit en cherchant les lignes qui pointent vers elle, et s'écrit
+  en modifiant la propriété « aller ». Il n'y a donc qu'une seule source de vérité et rien à garder cohérent.
+- **Agrégation (rollup)** : suit une relation et résume une propriété des lignes liées (somme, moyenne, etc.).
+- **Formule** : petit langage typé maison (`packages/shared/src/formula.ts`) — analyse en arbre puis parcours,
+  rien n'est exécuté. Budget de calcul et profondeur bornés, cycles détectés, messages d'erreur en français.
+  Le résultat d'une formule lue par d'autres est gardé pour tout l'affichage, avec ce qu'il a coûté :
+  relu depuis une autre ligne, il est compté une fois dans le budget du lecteur, si bien qu'une formule
+  ne dépasse pas le budget selon l'ordre dans lequel les lignes ont été calculées.
+- Le client charge les bases liées (deux sauts) dès qu'une vue en a besoin (`useRelatedDatabases`).
+
+Conséquence assumée : filtrer ou trier sur une valeur calculée se fait dans le navigateur, pas en SQL.
+
+## Opérations en cascade
+
+Deux opérations touchent toutes les lignes d'une base : supprimer une option (les lignes qui l'utilisaient
+sont nettoyées) et changer le type d'une propriété (les valeurs sont converties, `packages/shared/src/convert.ts`).
+Le serveur charge alors les lignes concernées avant d'appliquer le réducteur ; le client applique la même
+conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de ses arguments (ni langue, ni horloge).
+
+## Grandes bases
+
+- La table ne dessine que les lignes à l'écran (`apps/web/src/database/window.ts`) : hauteur de ligne fixe,
+  fenêtre calculée par rapport à la fenêtre du navigateur, déplacée par paliers pour ne pas redessiner à chaque
+  image. Les groupes repliés ou hors écran ne coûtent rien. Les colonnes, elles, sont toutes dessinées.
+- Le tableau kanban montre 50 cartes par colonne puis « Afficher 50 de plus » ; le calendrier, 6 entrées par jour.
+- Un lot d'opérations (import CSV, conversion d'un type) est appliqué sans recopier les collections à chaque
+  opération (`applyOps`, `applyChanges`) : le coût est proportionnel au lot, pas au lot × la base.
+- Côté serveur, un lot est écrit par paquets de 1 000 lignes (journal compris) : quelques dizaines de requêtes
+  pour 3 000 lignes, pas une par ligne.
+- Une base ne peut pas dépasser 20 000 lignes, corbeille comprise : une transaction qui ferait dépasser ce
+  plafond est refusée en entier, jamais appliquée à une partie des lignes.
+- Le client indexe les lignes et les propriétés par base, et ne recalcule une vue que si sa base, ou une base
+  que ses relations atteignent, a changé. Un tri lit chaque valeur une fois par ligne, pas à chaque comparaison.
+
+## Vues liées et blocs synchronisés
+
+Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce contenu.
+
+- **Vue liée** : un bloc « base de données » porte l'identifiant de la base et un `linkId`. Les vues créées
+  dans ce bloc portent ce `linkId` (`views.link_id`) : la même base peut donc être affichée à plusieurs
+  endroits avec des filtres, des tris et un groupement propres à chaque endroit. Les lignes et les propriétés
+  restent celles de la base.
+- **Bloc synchronisé** : son contenu est un fragment (`sync.<identifiant du bloc>`) du document Yjs de la page
+  où il a été créé. Le bloc ne stocke que « quelle page, quel fragment ». Une copie collée ailleurs ouvre le
+  document de la page d'origine (`borrowPageDoc`, une seule connexion par page d'origine, fermée quand le
+  dernier bloc qui s'en sert disparaît). Lire ou écrire le contenu, c'est donc lire ou écrire la page d'origine :
+  les permissions sont celles de cette page, sans règle supplémentaire. Qui ne peut pas la lire voit un message,
+  jamais le contenu ; qui ne peut que la lire ne peut pas écrire dans le bloc.
+- La recherche, l'historique et la duplication lisent le texte des blocs synchronisés à travers la même
+  projection (`apps/server/src/features/text.ts`). Dupliquer une page copie aussi le contenu des blocs
+  synchronisés qu'elle garde : la copie a les siens, qui ne suivent plus l'original.
+
 ## Limites connues du modèle
 
-- Le réducteur ne voit que les enregistrements chargés pour la transaction. Les opérations à effet
-  en cascade (nettoyer les valeurs d'une option supprimée, convertir les valeurs au changement de
-  type, relations à double sens, formules) demanderont un chargement élargi ou un traitement côté
-  serveur ; elles ne sont pas faites.
-- Le client garde une base entière en mémoire et la table n'est pas virtualisée : confortable jusqu'à
-  quelques milliers de lignes, pas au-delà.
+- Le client garde une base entière en mémoire (plafond de 20 000 lignes par base). La table est virtualisée
+  en lignes, pas en colonnes.
+- Les valeurs calculées ne sont pas indexées côté serveur (voir ci-dessus).
 - Le journal `changes` garde chaque version de chaque enregistrement, sans purge.
+- Un fichier téléversé est rattaché à l'espace de travail, pas à une page : tout membre ou invité de l'espace
+  qui en connaît l'adresse (un identifiant aléatoire) peut le lire, même s'il n'a plus accès à la page qui
+  le contenait. Le rattacher à une page demande de décider ce que devient un fichier cité par une page dupliquée.
+- Retirer un bloc synchronisé de sa page d'origine laisse son contenu dans le document de cette page : les
+  copies collées ailleurs continuent d'y écrire. Ce contenu n'est plus visible dans la page d'origine, mais il
+  est envoyé à quiconque l'ouvre, y compris par un lien public. Le vider détruirait le texte d'un bloc
+  simplement déplacé (couper, coller) ; avertir avant de publier reste à faire.
+- Restaurer une ancienne version d'une page ne restaure pas le contenu de ses blocs synchronisés.
+- L'ordre manuel des lignes est celui de la base : il est commun à toutes ses vues.
 
 ## Sécurité
 
@@ -99,14 +169,56 @@ ni le protocole ni le schéma SQL. Un type à valeur nouvelle (relation, fichier
 - Une transaction n'écrit que dans son espace de travail ; un identifiant déjà pris ailleurs est refusé.
 - Corps de requête limité à 2 Mo, configurations à 256 Ko, filtres à cinq niveaux.
 - Une poignée de main ou une trame WebSocket malformée ferme la connexion, pas le processus.
+- La présence (qui lit la page, curseurs nommés) est réécrite par le serveur avec l'identité de la
+  connexion (`beforeHandleAwareness`) : personne ne peut apparaître sous le nom d'un autre.
+- Quelqu'un qui n'est pas membre d'un espace est refusé avant de prendre le verrou de ses écritures.
 
 ## Permissions
 
 Toutes les décisions de lecture et d'écriture sont prises dans `apps/server/src/permissions.ts`.
-Aujourd'hui : rôle dans l'espace de travail (propriétaire, administrateur, membre, invité), vérifié
-une fois par transaction. Les permissions par page demanderont plus que ce module : le canal
-`tree:<espace>` et l'instantané de l'espace diffusent aujourd'hui toutes les pages à tous les membres,
-et devront être découpés.
+La règle elle-même (`resolveAccess`, `packages/shared/src/access.ts`) est partagée avec le navigateur,
+qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
+
+- Un rôle par espace : propriétaire, administrateur, membre, invité. Propriétaires et administrateurs
+  ont toujours tous les droits.
+- Chaque page peut restreindre ou élargir ce que donne le rôle (`pages.access`) : niveau pour les membres,
+  personnes nommées, lien public en lecture. Une page sans réglage hérite de son parent.
+- Un invité ne voit que les pages partagées avec lui, et ce qu'elles contiennent. Il ne peut pas changer
+  un partage, ni directement ni en déplaçant dans une base une page qui a ses propres réglages (une ligne
+  n'en a pas : elle est partagée par sa base).
+- Rien n'est mis en cache : chaque décision relit la chaîne des parents dans la transaction en cours.
+  Déplacer une page ou changer son partage prend donc effet immédiatement.
+- L'instantané de l'espace, les canaux temps réel, la recherche, les commentaires, les notifications,
+  l'historique et les fichiers filtrent tous par ce module. Quand un partage change, les connexions
+  concernées sont réévaluées (`hub.accessChanged`) sans faire attendre la personne qui a fait le changement :
+  les réévaluations d'un espace passent l'une après l'autre, celles qui attendent sont fusionnées, et seules
+  les personnes que le changement peut toucher rechargent leur arbre (`AccessScope`). Une page mise à la
+  corbeille ou supprimée coupe aussi les lecteurs de ses liens publics et de son corps ; une page déplacée
+  (peut-être sous une page de la corbeille) fait revérifier ses liens publics.
+- Lien public : jeton d'au moins 32 caractères, unique et indexé (`pages_public_token_idx`), lecture seule,
+  sans compte ; la page est servie par `GET /api/public/:token`.
+- Invitations : par rôle, ou limitées à une page (invité) ; révocables, à usage unique en option, valables 7 jours.
+
+## Fonctions autour des pages
+
+`apps/server/src/features/` regroupe ce qui n'est pas une opération du réducteur :
+
+- `files.ts` : téléversement sur disque (`DATA_DIR/files`), service des fichiers avec contrôle d'accès.
+- `search.ts` : recherche dans les titres et le texte des pages (projection du texte des documents Yjs),
+  insensible à la casse et aux accents, filtrée par les permissions. Les candidats sont lus par paquets dans
+  un ordre fixe (titres d'abord) jusqu'à avoir assez de pages lisibles : un invité trouve ses pages même
+  au milieu de centaines d'autres. Seul l'extrait autour du mot trouvé quitte la base, pas le texte des
+  pages parcourues. La corbeille est lue de la même façon.
+- `comments.ts`, `notifications.ts` : fils de discussion par page ou par passage de texte, réponses,
+  résolution ; boîte de réception. Les événements temps réel ne transportent aucun contenu : le client recharge.
+  Un commentaire peut mentionner une personne (`comments.mentions`) : elle reçoit une notification, à condition
+  de pouvoir lire la page. Supprimer un commentaire retire les notifications qu'il avait envoyées.
+- `history.ts` : versions d'une page (état Yjs), aperçu et restauration ; une sauvegarde est prise avant de restaurer.
+  Chaque version garde la liste des personnes qui ont écrit depuis la précédente.
+- `duplicate.ts` : copie d'une page avec ses sous-pages, ses bases, leurs lignes et les corps de page, en une
+  transaction. Tout ce qui nomme un enregistrement copié (relations, liens, blocs) pointe vers sa copie ; ce qui
+  nomme l'extérieur continue d'y mener. Seul ce que la personne peut lire est copié. Une page restreinte reste
+  privée à qui la copie ; les autres héritent de l'endroit où la copie arrive ; un lien public n'est jamais copié.
 
 ## Base de données et déploiement
 
@@ -117,7 +229,20 @@ et devront être découpés.
   (Choix fait à la place d'une image contenant elle-même Postgres : pas de superviseur de processus maison à maintenir.)
 - Une écriture rejouée avec le même identifiant de transaction n'est appliquée qu'une fois : le client peut
   renvoyer sans risque après une coupure réseau.
+- Le front est découpé : l'éditeur (avec Yjs), les vues de base, KaTeX et la coloration du code sont chargés
+  à la demande. Le premier écran pèse environ 655 Ko avant compression (210 Ko compressés), dictionnaire
+  anglais compris.
+- Interface en français et en anglais (`apps/web/src/i18n`). La phrase française sert de clé ; `en.ts` en donne
+  la traduction. La langue est choisie au chargement (réglage de l'appareil, sinon langue du navigateur) et
+  règle aussi les dates et les nombres. Les messages du serveur restent en français et sont traduits par le
+  client, ceux qui portent une valeur grâce à des modèles (`remoteTemplates`). Un test vérifie que chaque texte
+  de l'interface et chaque message du serveur a sa traduction, et qu'aucune traduction ne sert plus à rien.
+- Dans l'éditeur, les extensions qui dérivent quelque chose des blocs (coloration du code, textes grisés) ne
+  recalculent que les blocs touchés par une modification (`changedRanges`) : une frappe ne reparcourt pas la
+  page. Chaque bloc est dessiné derrière une barrière d'erreur : un bloc qui ne peut pas s'afficher ne fait
+  pas tomber la page.
 - Chaque page ouverte a sa propre connexion de collaboration (une connexion partagée perdait des frappes
   quand une page était fermée puis rouverte aussitôt).
 - Les migrations s'appliquent au démarrage. Le secret de session est généré au premier lancement.
+- À l'arrêt, le serveur enregistre les pages en attente et attend la fin de l'écriture (dix secondes au plus).
 - Passage à plusieurs serveurs : remplacer le diffuseur en mémoire (`hub.ts`) par Postgres `LISTEN/NOTIFY` ou Redis.

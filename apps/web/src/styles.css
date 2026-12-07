@@ -27,6 +27,26 @@
   --tag-pink: #fadce9;
   --tag-red: #fbdcd9;
   --tag-ink: #2c2b27;
+
+  /* Colours of text, matching the tag colours used as backgrounds. */
+  --text-gray: #787774;
+  --text-brown: #976d57;
+  --text-orange: #cc6f1c;
+  --text-yellow: #b3861b;
+  --text-green: #3f8259;
+  --text-blue: #2f77b5;
+  --text-purple: #8a5cb5;
+  --text-pink: #c0468a;
+  --text-red: #d1453f;
+
+  --code-comment: #8a8f98;
+  --code-keyword: #a626a4;
+  --code-string: #3d8f3c;
+  --code-number: #986801;
+  --code-title: #3a6fe0;
+  --code-builtin: #b07d00;
+  --code-tag: #d6453a;
+  --comment-mark: #f2c200;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -57,6 +77,25 @@
     --tag-pink: #5a2a43;
     --tag-red: #5e2b28;
     --tag-ink: #eeece7;
+
+    --text-gray: #9b9a97;
+    --text-brown: #c19a83;
+    --text-orange: #e0914f;
+    --text-yellow: #d6ac4c;
+    --text-green: #63b382;
+    --text-blue: #6aa5e0;
+    --text-purple: #b08ae0;
+    --text-pink: #e070a8;
+    --text-red: #f0706a;
+
+    --code-comment: #7f848e;
+    --code-keyword: #c678dd;
+    --code-string: #98c379;
+    --code-number: #d19a66;
+    --code-title: #61afef;
+    --code-builtin: #e5c07b;
+    --code-tag: #e06c75;
+    --comment-mark: #d9a800;
   }
 }
 
@@ -314,6 +353,16 @@ textarea:focus-visible,
   outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
   border-radius: 2px;
 }
+/* Whole blocks selected together. The selection of the browser is hidden inside them: the tint says it all. */
+.editor .is-selected-block {
+  border-radius: 3px;
+  background-color: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.editor .is-selected-block::selection,
+.editor .is-selected-block ::selection {
+  background: transparent;
+}
 
 /* Other people's carets */
 .collaboration-carets__caret {
@@ -336,4 +385,763 @@ textarea:focus-visible,
   line-height: 1.3;
   white-space: nowrap;
   user-select: none;
+}
+
+/* ------------------------------------------------------------------ colours in the text */
+
+.editor [data-color="gray"] {
+  color: var(--text-gray);
+}
+.editor [data-color="brown"] {
+  color: var(--text-brown);
+}
+.editor [data-color="orange"] {
+  color: var(--text-orange);
+}
+.editor [data-color="yellow"] {
+  color: var(--text-yellow);
+}
+.editor [data-color="green"] {
+  color: var(--text-green);
+}
+.editor [data-color="blue"] {
+  color: var(--text-blue);
+}
+.editor [data-color="purple"] {
+  color: var(--text-purple);
+}
+.editor [data-color="pink"] {
+  color: var(--text-pink);
+}
+.editor [data-color="red"] {
+  color: var(--text-red);
+}
+.editor [data-background="gray"] {
+  background: var(--tag-gray);
+}
+.editor [data-background="brown"] {
+  background: var(--tag-brown);
+}
+.editor [data-background="orange"] {
+  background: var(--tag-orange);
+}
+.editor [data-background="yellow"] {
+  background: var(--tag-yellow);
+}
+.editor [data-background="green"] {
+  background: var(--tag-green);
+}
+.editor [data-background="blue"] {
+  background: var(--tag-blue);
+}
+.editor [data-background="purple"] {
+  background: var(--tag-purple);
+}
+.editor [data-background="pink"] {
+  background: var(--tag-pink);
+}
+.editor [data-background="red"] {
+  background: var(--tag-red);
+}
+/* A coloured block keeps its text aligned with the others: the colour spills a little on each side. */
+.editor [data-background]:not(.block-callout) {
+  margin-inline: -6px;
+  padding-inline: 6px;
+  border-radius: 4px;
+}
+.editor ul[data-background],
+.editor ol[data-background] {
+  margin-inline: 0;
+  padding-right: 6px;
+}
+.editor mark {
+  padding: 0.1em 0;
+  border-radius: 3px;
+  background: var(--tag-yellow);
+  color: inherit;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.editor [data-comment] {
+  background: color-mix(in srgb, var(--comment-mark) 26%, transparent);
+  border-bottom: 2px solid color-mix(in srgb, var(--comment-mark) 75%, transparent);
+  cursor: pointer;
+}
+.editor.is-visitor [data-comment] {
+  background: none;
+  border-bottom: 0;
+  cursor: inherit;
+}
+.editor .held-selection {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+/* ------------------------------------------------------------------ blocks */
+
+.editor {
+  position: relative;
+}
+.editor h1,
+.editor h2,
+.editor h3 {
+  scroll-margin-top: 20px;
+}
+
+/* A block waiting for its content, and the small form that fills it. */
+.block-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  margin: 4px 0;
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: var(--side);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: left;
+}
+button.block-empty:not(:disabled):hover {
+  background: var(--hover);
+}
+.block-uploading {
+  animation: uploading 1.2s ease-in-out infinite alternate;
+}
+@keyframes uploading {
+  to {
+    opacity: 0.55;
+  }
+}
+.block-source {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 4px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--raised);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* Images, players, files */
+.block-media,
+.block-embed {
+  margin: 6px 0;
+}
+.block-picture {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
+}
+.block-picture img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+}
+.block-resize {
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 48px;
+  max-height: 50%;
+  transform: translateY(-50%);
+  border: 1px solid rgb(255 255 255 / 0.9);
+  border-radius: 4px;
+  background: rgb(15 15 15 / 0.6);
+  cursor: ew-resize;
+  opacity: 0;
+  touch-action: none;
+  transition: opacity 0.12s;
+}
+.block-picture:hover .block-resize {
+  opacity: 1;
+}
+.block-caption {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.block-caption::placeholder {
+  color: var(--faint);
+}
+.block-player,
+.block-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 6px;
+  background: var(--side);
+}
+.block-player {
+  max-height: 70vh;
+  background: #000;
+}
+.editor a.block-file,
+.editor a.block-file-line,
+.editor a.block-embed-source,
+.editor a.block-bookmark-link,
+.editor a.block-database-open {
+  text-decoration: none;
+}
+.block-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+.block-file:hover {
+  background: var(--hover);
+}
+.block-file-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 2px 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.block-embed {
+  position: relative;
+}
+.block-resize-row {
+  display: block;
+  height: 10px;
+  margin-top: -2px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.block-resize-row::after {
+  content: "";
+  display: block;
+  width: 48px;
+  height: 4px;
+  margin: 3px auto 0;
+  border-radius: 2px;
+  background: var(--line-strong);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.block-embed:hover .block-resize-row::after {
+  opacity: 1;
+}
+.block-embed-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--faint);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.block-embed-source:hover {
+  color: var(--muted);
+}
+
+/* Bookmark */
+.block-bookmark {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 6px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+.block-bookmark-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.block-bookmark-link:hover {
+  color: var(--ink);
+}
+
+/* Equations */
+.block-equation {
+  margin: 4px 0;
+  padding: 8px 0;
+  text-align: center;
+  overflow-x: auto;
+}
+.equation-trigger {
+  display: block;
+  width: 100%;
+  padding: 8px;
+  border-radius: 6px;
+}
+.block-equation:has(.equation-trigger) {
+  padding: 0;
+}
+.inline-equation .equation-trigger {
+  display: inline;
+  width: auto;
+  padding: 0 2px;
+  border-radius: 4px;
+}
+.equation-trigger:hover {
+  background: var(--hover);
+}
+.editor .katex-display {
+  margin: 0;
+}
+
+/* Code */
+.block-code {
+  position: relative;
+  margin: 6px 0;
+  border-radius: 6px;
+  background: var(--side);
+}
+.editor .block-code pre {
+  margin: 0;
+  padding-top: 38px;
+  background: none;
+}
+.block-code-bar {
+  position: absolute;
+  inset: 6px 8px auto 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: none;
+}
+.block-code-bar select,
+.block-code-bar button,
+.block-code-bar span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.block-code-bar select {
+  appearance: none;
+  cursor: pointer;
+}
+.block-code-bar select:hover,
+.block-code-bar button:hover {
+  background: var(--active);
+  color: var(--ink);
+}
+.block-code-bar button {
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.block-code:hover .block-code-bar button,
+.block-code-bar button:focus-visible {
+  opacity: 1;
+}
+.editor .hljs-comment,
+.editor .hljs-quote {
+  color: var(--code-comment);
+  font-style: italic;
+}
+.editor .hljs-keyword,
+.editor .hljs-selector-tag,
+.editor .hljs-literal,
+.editor .hljs-doctag,
+.editor .hljs-formula {
+  color: var(--code-keyword);
+}
+.editor .hljs-string,
+.editor .hljs-regexp,
+.editor .hljs-addition,
+.editor .hljs-attribute {
+  color: var(--code-string);
+}
+.editor .hljs-number,
+.editor .hljs-attr,
+.editor .hljs-variable,
+.editor .hljs-template-variable,
+.editor .hljs-type,
+.editor .hljs-selector-class,
+.editor .hljs-selector-attr,
+.editor .hljs-selector-pseudo {
+  color: var(--code-number);
+}
+.editor .hljs-title,
+.editor .hljs-section,
+.editor .hljs-symbol,
+.editor .hljs-bullet,
+.editor .hljs-link,
+.editor .hljs-meta,
+.editor .hljs-selector-id {
+  color: var(--code-title);
+}
+.editor .hljs-built_in,
+.editor .hljs-title.class_ {
+  color: var(--code-builtin);
+}
+.editor .hljs-name,
+.editor .hljs-tag,
+.editor .hljs-deletion,
+.editor .hljs-subst {
+  color: var(--code-tag);
+}
+.editor .hljs-emphasis {
+  font-style: italic;
+}
+.editor .hljs-strong {
+  font-weight: 650;
+}
+
+/* Table of contents */
+.block-toc {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0;
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+.block-toc button {
+  display: block;
+  width: 100%;
+  padding-block: 3px;
+  padding-right: 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.block-toc button:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* Pages and databases in the text */
+.editor a.block-page,
+.block-page {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 1px -6px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-weight: 500;
+  text-decoration-color: var(--line-strong);
+}
+a.block-page:hover {
+  background: var(--hover);
+}
+.block-database {
+  margin: 10px 0 16px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.block-database-open {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.block-database:hover .block-database-open,
+.block-database-open:focus-visible {
+  opacity: 1;
+}
+.block-database-open:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+/* Synced block: a frame that shows while the pointer or the caret is in it */
+.synced-block {
+  position: relative;
+  margin: 2px -8px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  outline: 1px solid transparent;
+  transition: outline-color 0.12s;
+}
+.synced-block:hover,
+.synced-block.is-open {
+  outline-color: color-mix(in srgb, var(--text-red) 40%, transparent);
+}
+.synced-block:focus-within,
+.synced-block.is-selected {
+  outline-color: var(--text-red);
+}
+/* Selected, the frame of the block already says so. */
+.editor .node-syncedBlock.ProseMirror-selectednode {
+  outline: none;
+}
+.synced-block-bar {
+  position: absolute;
+  top: -13px;
+  right: 8px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.synced-block:hover > .synced-block-bar,
+.synced-block:focus-within > .synced-block-bar,
+.synced-block.is-selected > .synced-block-bar,
+.synced-block.is-open > .synced-block-bar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.synced-block-tool,
+.editor a.synced-block-tool {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: inherit;
+  text-decoration: none;
+}
+.synced-block-tool:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+/* The content is a text inside the body: it takes the room it needs, no more. */
+.synced-block .editor .ProseMirror {
+  min-height: 0;
+  padding-bottom: 0;
+}
+/* Each text keeps a caret of its own: the invitation to write only shows in the one being written in. */
+.synced-block:not(:focus-within) .is-writing::before {
+  content: none;
+}
+
+/* Callout */
+.block-callout {
+  display: flex;
+  gap: 8px;
+  margin: 4px 0;
+  padding: 14px 16px 14px 12px;
+  border-radius: 6px;
+  background: var(--tag-gray);
+}
+.block-callout-icon {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 2px;
+  border-radius: 4px;
+  font-size: 19px;
+  line-height: 1;
+  user-select: none;
+}
+button.block-callout-icon:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+/* Columns */
+.editor [data-type="columns"] {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 28px;
+  margin: 4px 0;
+}
+.editor [data-type="column"] {
+  min-width: 0;
+}
+.editor [data-type="column"] > * + *,
+.editor [data-node-view-content] > * + *,
+.editor [data-type="detailsContent"] > * + * {
+  margin-top: 2px;
+}
+@media (max-width: 640px) {
+  .editor [data-type="columns"] {
+    grid-auto-flow: row;
+    gap: 4px;
+  }
+}
+
+/* Toggle */
+.editor .block-toggle {
+  display: flex;
+  gap: 2px;
+  margin: 2px 0;
+}
+.editor .block-toggle > button {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-top: 4px;
+  border-radius: 4px;
+}
+.editor .block-toggle > button:hover {
+  background: var(--hover);
+}
+.editor .block-toggle > button::before {
+  content: "";
+  border-style: solid;
+  border-width: 5px 0 5px 8px;
+  border-color: transparent transparent transparent currentColor;
+  transition: transform 0.12s;
+}
+.editor .block-toggle.is-open > button::before {
+  transform: rotate(90deg);
+}
+.editor .block-toggle > div {
+  flex: 1;
+  min-width: 0;
+}
+.editor .block-toggle summary {
+  display: block;
+  padding: 3px 0;
+  list-style: none;
+}
+.editor [data-type="detailsContent"][hidden] {
+  display: none;
+}
+
+/* Simple table */
+.editor .tableWrapper {
+  margin: 8px 0;
+  overflow-x: auto;
+}
+.editor .tableWrapper table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 15px;
+}
+.editor .tableWrapper td,
+.editor .tableWrapper th {
+  position: relative;
+  min-width: 1em;
+  padding: 5px 9px;
+  border: 1px solid var(--line-strong);
+  text-align: left;
+  vertical-align: top;
+}
+.editor .tableWrapper th {
+  background: var(--side);
+  font-weight: 600;
+}
+/* A table reads better with empty cells than with a hint in each of them. */
+.editor .tableWrapper .is-empty::before {
+  content: none;
+}
+.editor .selectedCell::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  pointer-events: none;
+}
+.editor .column-resize-handle {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  bottom: -2px;
+  z-index: 3;
+  width: 3px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.editor .resize-cursor {
+  cursor: col-resize;
+}
+
+/* Mentions */
+.mention {
+  padding: 1px 2px;
+  border-radius: 4px;
+}
+.mention[data-kind="user"],
+.mention[data-kind="date"] {
+  color: var(--muted);
+}
+.mention button {
+  color: inherit;
+  font: inherit;
+}
+.mention:has(button):hover,
+.mention:has(a):hover {
+  background: var(--hover);
+}
+.mention-at {
+  opacity: 0.6;
+}
+.editor a.mention-page {
+  font-weight: 500;
+  text-decoration-color: var(--line-strong);
+}
+
+/* The handle beside the block under the pointer */
+.block-handle {
+  padding-right: 4px;
+}
+.block-handle-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--faint);
+}
+.block-handle-button:hover,
+.block-handle-button[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--ink);
+}
+@media (hover: none) {
+  .block-handle {
+    display: none;
+  }
 }

@@ -1,10 +1,29 @@
 import { z } from "zod";
-import { FILTER_OPERATORS, OPTION_COLORS, PROPERTY_TYPES, VIEW_TYPES } from "./types";
+import { MAX_FORMULA_LENGTH, MAX_OPTIONS } from "./limits";
+import {
+  CALCULATIONS,
+  FILTER_OPERATORS,
+  OPTION_COLORS,
+  PROPERTY_TYPES,
+  ROLLUP_FUNCTIONS,
+  STATUS_GROUPS,
+  VIEW_TYPES,
+} from "./types";
+
+const ACCESS_LEVELS = ["none", "read", "write"] as const;
 
 const id = z.uuid();
 const position = z.string().min(1).max(200);
 const title = z.string().max(2_000);
 const name = z.string().min(1).max(200);
+
+const fileRef = z.object({
+  id,
+  name: z.string().min(1).max(300),
+  url: z.string().min(1).max(2_000),
+  size: z.number().int().min(0),
+  mime: z.string().max(200),
+});
 
 const propValue = z.union([
   z.null(),
@@ -17,6 +36,7 @@ const propValue = z.union([
     end: z.string().max(40).nullable().optional(),
     includeTime: z.boolean().optional(),
   }),
+  z.array(fileRef).max(50),
 ]);
 
 /** Configurations accept keys this version does not know, but not arbitrary amounts of them. */
@@ -25,13 +45,27 @@ const MAX_FILTER_DEPTH = 5;
 const bounded = (config: unknown) => JSON.stringify(config).length <= MAX_CONFIG_BYTES;
 
 const optionId = z.string().min(1).max(64);
-const option = z.object({ id: optionId, name: z.string().min(1).max(200), color: z.enum(OPTION_COLORS) });
-export const MAX_OPTIONS = 500;
+const option = z.object({
+  id: optionId,
+  name: z.string().min(1).max(200),
+  color: z.enum(OPTION_COLORS),
+  group: z.enum(STATUS_GROUPS).optional(),
+});
 
 const propertyConfig = z
   .object({
     options: z.array(option).max(MAX_OPTIONS).optional(),
     numberFormat: z.enum(["number", "integer", "percent", "euro", "dollar"]).optional(),
+    databaseId: id.optional(),
+    reverseOf: id.optional(),
+    pairedId: id.optional(),
+    relationId: id.optional(),
+    targetId: id.optional(),
+    aggregate: z.enum(ROLLUP_FUNCTIONS).optional(),
+    expression: z.string().max(MAX_FORMULA_LENGTH).optional(),
+    prefix: z.string().max(20).optional(),
+    label: z.string().max(100).optional(),
+    actions: z.array(z.object({ propertyId: id, value: propValue })).max(20).optional(),
   })
   .loose()
   .refine(bounded, "configuration too large");
@@ -65,9 +99,19 @@ const viewConfig = z
     sorts: z.array(z.object({ propertyId: id, direction: z.enum(["asc", "desc"]) })).max(20).optional(),
     filter: filterGroup.nullable().optional(),
     groupBy: id.nullable().optional(),
+    dateBy: id.nullable().optional(),
+    calculations: z.record(id, z.enum(CALCULATIONS)).optional(),
+    hiddenGroups: z.array(z.string().max(200)).max(500).optional(),
+    hideEmptyGroups: z.boolean().optional(),
   })
   .loose()
   .refine(bounded, "configuration too large");
+
+const pageAccess = z.object({
+  restricted: z.boolean(),
+  grants: z.record(z.string().min(1).max(64), z.enum(ACCESS_LEVELS)).refine((grants) => Object.keys(grants).length <= 500),
+  publicToken: z.string().min(16).max(128).nullable().optional(),
+});
 
 export const opSchema = z.discriminatedUnion("type", [
   z.object({
@@ -83,12 +127,19 @@ export const opSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("page.update"),
     id,
-    patch: z.object({ title: title.optional(), icon: z.string().max(64).nullable().optional() }),
+    patch: z.object({
+      title: title.optional(),
+      icon: z.string().max(64).nullable().optional(),
+      cover: z.string().max(2_000).nullable().optional(),
+    }),
   }),
   z.object({ type: z.literal("page.setProps"), id, props: z.record(id, propValue) }),
   z.object({ type: z.literal("page.move"), id, parentId: id.nullable(), position }),
   z.object({ type: z.literal("page.trash"), id }),
   z.object({ type: z.literal("page.restore"), id }),
+  // Permanent: removes a page that is in the trash, with everything inside it.
+  z.object({ type: z.literal("page.delete"), id }),
+  z.object({ type: z.literal("page.setAccess"), id, access: pageAccess.nullable() }),
   z.object({
     type: z.literal("property.create"),
     id,
@@ -115,13 +166,20 @@ export const opSchema = z.discriminatedUnion("type", [
     type: z.literal("option.update"),
     propertyId: id,
     optionId,
-    patch: z.object({ name: option.shape.name.optional(), color: option.shape.color.optional() }),
+    patch: z.object({
+      name: option.shape.name.optional(),
+      color: option.shape.color.optional(),
+      group: option.shape.group,
+      /** Moves the option right before this one, or to the end with `null`. */
+      before: optionId.nullable().optional(),
+    }),
   }),
   z.object({ type: z.literal("option.delete"), propertyId: id, optionId }),
   z.object({
     type: z.literal("view.create"),
     id,
     databaseId: id,
+    linkId: id.nullable().optional(),
     name,
     viewType: z.enum(VIEW_TYPES),
     config: viewConfig.optional(),

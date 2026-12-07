@@ -1,5 +1,7 @@
+import type { Role } from "@app/shared";
 import { useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { t } from "../i18n";
 import { api } from "../lib/api";
 import { boot, signOut, useStore } from "../lib/store";
 import { Button, Spinner, TextInput } from "../ui";
@@ -46,7 +48,7 @@ function useSubmit(action: () => Promise<void>) {
     try {
       await action();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Une erreur est survenue.");
+      setError(cause instanceof Error ? cause.message : t("Une erreur est survenue."));
     } finally {
       setBusy(false);
     }
@@ -81,14 +83,14 @@ export function FirstRun() {
     await boot();
   });
   return (
-    <Frame title="Bienvenue" subtitle="Créez le premier compte : il sera propriétaire de cet espace de travail.">
+    <Frame title={t("Bienvenue")} subtitle={t("Créez le premier compte : il sera propriétaire de cet espace de travail.")}>
       <form onSubmit={onSubmit} className="space-y-3.5">
-        <Field label="Nom de l'espace de travail" value={form.workspaceName} onChange={update("workspaceName")} placeholder="Mon entreprise" required autoFocus />
-        <Field label="Votre nom" value={form.name} onChange={update("name")} autoComplete="name" required />
-        <Field label="Adresse e-mail" type="email" value={form.email} onChange={update("email")} autoComplete="email" required />
-        <Field label="Mot de passe" type="password" value={form.password} onChange={update("password")} autoComplete="new-password" minLength={8} required />
+        <Field label={t("Nom de l'espace de travail")} value={form.workspaceName} onChange={update("workspaceName")} placeholder={t("Mon entreprise")} required autoFocus />
+        <Field label={t("Votre nom")} value={form.name} onChange={update("name")} autoComplete="name" required />
+        <Field label={t("Adresse e-mail")} type="email" value={form.email} onChange={update("email")} autoComplete="email" required />
+        <Field label={t("Mot de passe")} type="password" value={form.password} onChange={update("password")} autoComplete="new-password" minLength={8} required />
         <FormError message={error} />
-        <Submit busy={busy}>Créer l'espace de travail</Submit>
+        <Submit busy={busy}>{t("Créer l'espace de travail")}</Submit>
       </form>
     </Frame>
   );
@@ -102,17 +104,17 @@ export function Setup() {
     await boot();
   });
   return (
-    <Frame title="Nommez votre espace" subtitle="Il ne manque plus que le nom de l'espace de travail.">
+    <Frame title={t("Nommez votre espace")} subtitle={t("Il ne manque plus que le nom de l'espace de travail.")}>
       <form onSubmit={onSubmit} className="space-y-3.5">
-        <Field label="Nom de l'espace de travail" value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} required autoFocus />
+        <Field label={t("Nom de l'espace de travail")} value={workspaceName} onChange={(event) => setWorkspaceName(event.target.value)} required autoFocus />
         <FormError message={error} />
-        <Submit busy={busy}>Continuer</Submit>
+        <Submit busy={busy}>{t("Continuer")}</Submit>
       </form>
     </Frame>
   );
 }
 
-function SignInForm({ after, submitLabel = "Se connecter" }: { after: () => Promise<void>; submitLabel?: string }) {
+function SignInForm({ after, submitLabel = t("Se connecter") }: { after: () => Promise<void>; submitLabel?: string }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const { busy, error, onSubmit } = useSubmit(async () => {
@@ -121,8 +123,8 @@ function SignInForm({ after, submitLabel = "Se connecter" }: { after: () => Prom
   });
   return (
     <form onSubmit={onSubmit} className="space-y-3.5">
-      <Field label="Adresse e-mail" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required autoFocus />
-      <Field label="Mot de passe" type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required />
+      <Field label={t("Adresse e-mail")} type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required autoFocus />
+      <Field label={t("Mot de passe")} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required />
       <FormError message={error} />
       <Submit busy={busy}>{submitLabel}</Submit>
     </form>
@@ -131,7 +133,7 @@ function SignInForm({ after, submitLabel = "Se connecter" }: { after: () => Prom
 
 export function Login() {
   return (
-    <Frame title="Connexion" subtitle="Pour créer un compte, demandez un lien d'invitation à un administrateur.">
+    <Frame title={t("Connexion")} subtitle={t("Pour créer un compte, demandez un lien d'invitation à un administrateur.")}>
       <SignInForm after={boot} />
     </Frame>
   );
@@ -140,9 +142,9 @@ export function Login() {
 export function NoWorkspace() {
   const user = useStore((state) => state.user);
   return (
-    <Frame title="Aucun espace de travail" subtitle={`Le compte ${user?.email ?? ""} n'appartient à aucun espace. Ouvrez le lien d'invitation qu'un administrateur vous a envoyé.`}>
+    <Frame title={t("Aucun espace de travail")} subtitle={t("Le compte {email} n'appartient à aucun espace. Ouvrez le lien d'invitation qu'un administrateur vous a envoyé.", { email: user?.email ?? "" })}>
       <Button variant="outline" className="w-full" onClick={() => void signOut()}>
-        Se déconnecter
+        {t("Se déconnecter")}
       </Button>
     </Frame>
   );
@@ -150,12 +152,19 @@ export function NoWorkspace() {
 
 export function BootError() {
   return (
-    <Frame title="Serveur injoignable" subtitle="Impossible de joindre le serveur. Vérifiez qu'il est démarré, puis réessayez.">
+    <Frame title={t("Serveur injoignable")} subtitle={t("Impossible de joindre le serveur. Vérifiez qu'il est démarré, puis réessayez.")}>
       <Button variant="primary" className="w-full" onClick={() => window.location.reload()}>
-        Réessayer
+        {t("Réessayer")}
       </Button>
     </Frame>
   );
+}
+
+interface InviteInfo {
+  workspaceName: string;
+  role: Role;
+  pageId: string | null;
+  pageTitle: string | null;
 }
 
 /** Landing page of an invitation link: join with the current account, a new one, or an existing one. */
@@ -164,23 +173,30 @@ export function InviteScreen() {
   const navigate = useNavigate();
   const user = useStore((state) => state.user);
   const bootStatus = useStore((state) => state.boot);
-  const [invite, setInvite] = useState<{ workspaceName: string } | "invalid" | null>(null);
+  const [invite, setInvite] = useState<InviteInfo | "invalid" | null>(null);
   const [mode, setMode] = useState<"signup" | "signin">("signup");
   const [form, setForm] = useState({ name: "", email: "", password: "" });
 
   useEffect(() => {
-    api<{ workspaceName: string }>("GET", `/api/invites/${encodeURIComponent(token)}`)
+    api<InviteInfo>("GET", `/api/invites/${encodeURIComponent(token)}`)
       .then(setInvite)
       .catch(() => setInvite("invalid"));
   }, [token]);
 
   const join = async () => {
-    await api("POST", `/api/invites/${encodeURIComponent(token)}/accept`, {});
+    const { pageId } = await api<{ pageId: string | null }>("POST", `/api/invites/${encodeURIComponent(token)}/accept`, {});
     await boot();
-    await navigate({ to: "/" });
+    // An invitation to a page lands on that page.
+    if (pageId) await navigate({ to: "/p/$pageId", params: { pageId } });
+    else await navigate({ to: "/" });
   };
+  // Once the account exists the person is signed in: if joining failed, sending the form again only retries joining.
+  const signedUp = useRef(false);
   const signUp = useSubmit(async () => {
-    await api("POST", "/api/auth/sign-up/email", form, { "x-invite-token": token });
+    if (!signedUp.current) {
+      await api("POST", "/api/auth/sign-up/email", form, { "x-invite-token": token });
+      signedUp.current = true;
+    }
     await join();
   });
   const accept = useSubmit(join);
@@ -188,21 +204,28 @@ export function InviteScreen() {
   if (invite === null || bootStatus === "loading") return <FullPageSpinner />;
   if (invite === "invalid") {
     return (
-      <Frame title="Invitation invalide" subtitle="Ce lien a expiré ou n'existe pas. Demandez-en un nouveau à un administrateur.">
+      <Frame title={t("Invitation invalide")} subtitle={t("Ce lien a expiré ou n'existe pas. Demandez-en un nouveau à un administrateur.")}>
         <Button variant="outline" className="w-full" onClick={() => void navigate({ to: "/" })}>
-          Retour à l'accueil
+          {t("Retour à l'accueil")}
         </Button>
       </Frame>
     );
   }
 
-  const title = `Rejoindre ${invite.workspaceName}`;
+  const title = t("Rejoindre {workspace}", { workspace: invite.workspaceName });
+  const pageName = invite.pageTitle || t("Sans titre");
+  const purpose =
+    invite.role === "guest"
+      ? t("Vous avez été invité à consulter la page « {page} ».", { page: pageName })
+      : invite.pageId
+        ? t("Vous avez été invité à collaborer dans cet espace de travail, à commencer par la page « {page} ».", { page: pageName })
+        : t("Vous avez été invité à collaborer dans cet espace de travail.");
   if (user) {
     return (
-      <Frame title={title} subtitle={`Vous êtes connecté en tant que ${user.email}.`}>
+      <Frame title={title} subtitle={`${purpose} ${t("Vous êtes connecté en tant que {email}.", { email: user.email })}`}>
         <form onSubmit={accept.onSubmit} className="space-y-3.5">
           <FormError message={accept.error} />
-          <Submit busy={accept.busy}>Rejoindre l'espace de travail</Submit>
+          <Submit busy={accept.busy}>{invite.role === "guest" ? t("Ouvrir la page") : t("Rejoindre l'espace de travail")}</Submit>
         </form>
       </Frame>
     );
@@ -211,24 +234,24 @@ export function InviteScreen() {
   const update = (key: keyof typeof form) => (event: React.ChangeEvent<HTMLInputElement>) =>
     setForm({ ...form, [key]: event.target.value });
   return (
-    <Frame title={title} subtitle="Vous avez été invité à collaborer dans cet espace de travail.">
+    <Frame title={title} subtitle={purpose}>
       {mode === "signup" ? (
         <form onSubmit={signUp.onSubmit} className="space-y-3.5">
-          <Field label="Votre nom" value={form.name} onChange={update("name")} autoComplete="name" required autoFocus />
-          <Field label="Adresse e-mail" type="email" value={form.email} onChange={update("email")} autoComplete="email" required />
-          <Field label="Mot de passe" type="password" value={form.password} onChange={update("password")} autoComplete="new-password" minLength={8} required />
+          <Field label={t("Votre nom")} value={form.name} onChange={update("name")} autoComplete="name" required autoFocus />
+          <Field label={t("Adresse e-mail")} type="email" value={form.email} onChange={update("email")} autoComplete="email" required />
+          <Field label={t("Mot de passe")} type="password" value={form.password} onChange={update("password")} autoComplete="new-password" minLength={8} required />
           <FormError message={signUp.error} />
-          <Submit busy={signUp.busy}>Créer mon compte et rejoindre</Submit>
+          <Submit busy={signUp.busy}>{t("Créer mon compte et rejoindre")}</Submit>
         </form>
       ) : (
-        <SignInForm after={join} submitLabel="Se connecter et rejoindre" />
+        <SignInForm after={join} submitLabel={t("Se connecter et rejoindre")} />
       )}
       <button
         type="button"
         className="mt-4 w-full text-center text-[13px] text-muted hover:text-ink"
         onClick={() => setMode(mode === "signup" ? "signin" : "signup")}
       >
-        {mode === "signup" ? "J'ai déjà un compte" : "Créer un nouveau compte"}
+        {mode === "signup" ? t("J'ai déjà un compte") : t("Créer un nouveau compte")}
       </button>
     </Frame>
   );

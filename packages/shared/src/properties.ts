@@ -1,11 +1,16 @@
+import { compareText, evaluateFormula, formulaText, FormulaError, isPageRef, newFormulaBudget, toJsDate, type FormulaBudget, type FormulaScope, type FormulaValue } from "./formula";
 import type {
   DateValue,
+  FileRef,
+  ID,
   Member,
   Page,
   PropValue,
   Property,
   PropertyConfig,
   PropertyType,
+  Records,
+  RollupFunction,
   SelectOption,
 } from "./types";
 
@@ -16,17 +21,59 @@ import type {
  */
 export interface PropertyTypeDef {
   type: PropertyType;
-  /** Value is derived from the page itself and cannot be written. */
+  /** Value is derived from the page itself or from other values, and cannot be written. */
   computed?: boolean;
   defaultConfig(): PropertyConfig;
   /** Returns the canonical stored value, or throws if the input is invalid. */
   normalize(value: unknown, config: PropertyConfig): PropValue;
-  compare(a: PropValue, b: PropValue, config: PropertyConfig): number;
-  toText(value: PropValue, config: PropertyConfig, ctx: TextContext): string;
+  compare(a: PropValue, b: PropValue, config: PropertyConfig, ctx: ValueContext): number;
+  /**
+   * What `compare` orders by, when working it out costs something (an option's rank, a parsed date,
+   * names): sorting works it out once per row instead of twice per comparison.
+   */
+  sortKey?(value: PropValue, config: PropertyConfig, ctx: ValueContext): SortKey;
+  toText(value: PropValue, config: PropertyConfig, ctx: ValueContext): string;
 }
 
-export interface TextContext {
-  members?: Record<string, Member>;
+/**
+ * What reading a value may need beyond the row itself: people's names, and the other records
+ * for relations, rollups and formulas. It also remembers what it computed, so build one per
+ * state of the records (`createValueContext`) and throw it away when they change.
+ */
+export interface ValueContext {
+  members?: Record<ID, Member>;
+  records?: Records;
+  now?: Date;
+  /** How numbers are written (`fr-FR`, `en-US`): the language of the person reading them. The runtime's own when absent. */
+  locale?: string;
+  /** Internal: what was computed so far. */
+  memo?: ValueMemo;
+}
+
+/** Keys are `row:property`. */
+interface ValueMemo {
+  /** Rollups and formulas, as `readValue` returns them. */
+  values: Map<string, PropValue>;
+  /** Formulas as the formulas reading them see them: lists and related rows, not their text. */
+  /** Each result with what it cost to compute, which a formula reading it again pays again. */
+  formulas: Map<string, { value: FormulaValue; cost: number }>;
+  /** Why a formula produced nothing. */
+  errors: Map<string, string>;
+  /** Rows pointing at each row, by the relation that stores the link. */
+  reverse: Map<ID, Map<ID, ID[]>>;
+  /** Properties of each database, by name. */
+  names: Map<ID, Map<string, Property>>;
+  /** Rollups and formulas being computed, to notice one that reads itself. */
+  running: Set<string>;
+}
+
+/** Kept for readability at call sites that only format text. */
+export type TextContext = ValueContext;
+
+const newMemo = (): ValueMemo => ({ values: new Map(), formulas: new Map(), errors: new Map(), reverse: new Map(), names: new Map(), running: new Set() });
+
+export function createValueContext(records: Records, members?: Record<ID, Member>, now: Date = new Date()): ValueContext {
+  return { records, members, now, memo: newMemo() };
 }
 
 export class InvalidValueError extends Error {
@@ -47,13 +94,46 @@ export function isEmptyValue(value: PropValue | undefined): boolean {
   return false;
 }
 
-/** Empty values sort last regardless of direction; handled by the caller. */
-function compareStrings(a: PropValue, b: PropValue): number {
-  return String(a ?? "").localeCompare(String(b ?? ""), undefined, { numeric: true, sensitivity: "base" });
+/** A list of ids (options, people, related rows), as opposed to a list of files. */
+export function isIdList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-function compareNumbers(a: PropValue, b: PropValue): number {
-  return (typeof a === "number" ? a : 0) - (typeof b === "number" ? b : 0);
+export function isFileList(value: unknown): value is FileRef[] {
+  return Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "object" && item !== null && "url" in item);
+}
+
+export function isDateValue(value: unknown): value is DateValue {
+  return typeof value === "object" && value !== null && !Array.isArray(value) && "start" in value;
+}
+
+/** A type's sort keys are either all numbers or all texts. */
+export type SortKey = string | number;
+
+export function compareSortKeys(a: SortKey, b: SortKey): number {
+  return typeof a === "number" && typeof b === "number" ? a - b : compareText(String(a), String(b));
+}
+
+/** A type ordered by a key: `compare` and `sortKey` cannot disagree. Empty values sort last regardless of direction; handled by the caller. */
+function keyed(sortKey: (value: PropValue, config: PropertyConfig, ctx: ValueContext) => SortKey): Pick<PropertyTypeDef, "compare" | "sortKey"> {
+  return { sortKey, compare: (a, b, config, ctx) => compareSortKeys(sortKey(a, config, ctx), sortKey(b, config, ctx)) };
+}
+
+const byText = keyed((value) => String(value ?? ""));
+const byNumber = keyed((value) => (typeof value === "number" ? value : 0));
+
+function compareStrings(a: PropValue, b: PropValue): number {
+  return compareText(String(a ?? ""), String(b ?? ""));
+}
+
+const dateStart = (value: PropValue) => (isDateValue(value) ? (toJsDate(value.start)?.getTime() ?? 0) : 0);
+
+/** Order for values whose type is only known when computed (formulas, rollups). */
+function compareAny(a: PropValue, b: PropValue): number {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  if (typeof a === "boolean" && typeof b === "boolean") return Number(a) - Number(b);
+  if (isDateValue(a) && isDateValue(b)) return dateStart(a) - dateStart(b);
+  return compareStrings(isDateValue(a) ? a.start : a, isDateValue(b) ? b.start : b);
 }
 
 function stringType(type: PropertyType, maxLength = 20_000): PropertyTypeDef {
@@ -66,12 +146,12 @@ function stringType(type: PropertyType, maxLength = 20_000): PropertyTypeDef {
       if (value.length > maxLength) fail(`${type} is too long`);
       return value === "" ? null : value;
     },
-    compare: compareStrings,
+    ...byText,
     toText: (value) => (typeof value === "string" ? value : ""),
   };
 }
 
-function optionsOf(config: PropertyConfig): SelectOption[] {
+export function optionsOf(config: PropertyConfig): SelectOption[] {
   return Array.isArray(config.options) ? config.options : [];
 }
 
@@ -84,6 +164,12 @@ function optionName(config: PropertyConfig, id: string): string {
   return optionsOf(config).find((option) => option.id === id)?.name ?? "";
 }
 
+/** The option a row has when nothing was chosen: the first one of the "to do" stage. */
+export function defaultStatusOption(config: PropertyConfig): SelectOption | undefined {
+  const options = optionsOf(config);
+  return options.find((option) => (option.group ?? "todo") === "todo") ?? options[0];
+}
+
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
 function isValidDateString(value: unknown): value is string {
@@ -92,31 +178,71 @@ function isValidDateString(value: unknown): value is string {
   return !Number.isNaN(Date.parse(value));
 }
 
-export function isDateValue(value: unknown): value is DateValue {
-  return typeof value === "object" && value !== null && !Array.isArray(value) && "start" in value;
-}
-
-function timestampType(type: PropertyType): PropertyTypeDef {
+function singleOption(type: "select" | "status"): PropertyTypeDef {
   return {
     type,
-    computed: true,
-    defaultConfig: () => ({}),
-    normalize: () => fail(`${type} is computed`),
-    compare: compareStrings,
-    toText: (value) => (typeof value === "string" ? value : ""),
+    defaultConfig: () =>
+      type === "status"
+        ? {
+            options: [
+              { id: "todo", name: "To do", color: "gray", group: "todo" },
+              { id: "in_progress", name: "In progress", color: "blue", group: "in_progress" },
+              { id: "done", name: "Done", color: "green", group: "done" },
+            ],
+          }
+        : { options: [] },
+    normalize(value, config) {
+      if (value === null || value === undefined || value === "") return null;
+      if (typeof value !== "string") fail(`${type} expects an option id`);
+      if (!optionsOf(config).some((option) => option.id === value)) fail(`unknown ${type} option`);
+      return value;
+    },
+    ...keyed((value, config) => optionIndex(config, value)),
+    toText: (value, config) => (typeof value === "string" ? optionName(config, value) : ""),
   };
 }
 
-function userType(type: PropertyType): PropertyTypeDef {
+function idList(type: PropertyType, max: number, text: PropertyTypeDef["toText"]): PropertyTypeDef {
   return {
     type,
-    computed: true,
     defaultConfig: () => ({}),
-    normalize: () => fail(`${type} is computed`),
-    compare: compareStrings,
-    toText: (value, _config, ctx) => (typeof value === "string" ? (ctx.members?.[value]?.name ?? "") : ""),
+    normalize(value) {
+      if (value === null || value === undefined) return null;
+      if (!isIdList(value)) fail(`${type} expects a list of ids`);
+      const unique = [...new Set(value)];
+      if (unique.length > max) fail(`${type} has too many entries`);
+      return unique.length === 0 ? null : unique;
+    },
+    ...keyed(text),
+    toText: text,
   };
 }
+
+function derived(type: PropertyType, toText: PropertyTypeDef["toText"], order: Pick<PropertyTypeDef, "compare" | "sortKey"> = { compare: compareAny }): PropertyTypeDef {
+  return { type, computed: true, defaultConfig: () => ({}), normalize: () => fail(`${type} is computed`), ...order, toText };
+}
+
+const memberName = (ctx: ValueContext, id: string) => ctx.members?.[id]?.name ?? "";
+
+function pageTitle(ctx: ValueContext, id: ID): string {
+  return ctx.records?.pages[id]?.title ?? "";
+}
+
+/** Text of a value whose type is only known when computed. */
+function anyText(value: PropValue, config: PropertyConfig, ctx: ValueContext): string {
+  if (typeof value === "number") return formatNumber(value, config, ctx.locale);
+  if (typeof value === "boolean") return value ? "✓" : "";
+  if (isDateValue(value)) return value.end ? `${value.start} → ${value.end}` : value.start;
+  return typeof value === "string" ? value : "";
+}
+
+export function formatUniqueId(value: PropValue, config: PropertyConfig): string {
+  if (typeof value !== "number") return "";
+  return config.prefix ? `${config.prefix}-${value}` : String(value);
+}
+
+/** Addresses a file value may point to: this server's uploads, or a plain web link. */
+const SAFE_FILE_URL = /^(\/api\/files\/|https?:\/\/)/i;
 
 const defs: PropertyTypeDef[] = [
   { ...stringType("title", 2_000), computed: true },
@@ -132,8 +258,8 @@ const defs: PropertyTypeDef[] = [
       if (typeof value !== "number" || !Number.isFinite(value)) fail("number expects a finite number");
       return value;
     },
-    compare: compareNumbers,
-    toText: (value, config) => formatNumber(value, config),
+    ...byNumber,
+    toText: (value, config, ctx) => formatNumber(value, config, ctx.locale),
   },
   {
     type: "checkbox",
@@ -143,40 +269,25 @@ const defs: PropertyTypeDef[] = [
       if (typeof value !== "boolean") fail("checkbox expects a boolean");
       return value;
     },
-    compare: (a, b) => Number(a === true) - Number(b === true),
+    ...keyed((value) => Number(value === true)),
     toText: (value) => (value === true ? "✓" : ""),
   },
-  {
-    type: "select",
-    defaultConfig: () => ({ options: [] }),
-    normalize(value, config) {
-      if (value === null || value === undefined || value === "") return null;
-      if (typeof value !== "string") fail("select expects an option id");
-      if (!optionsOf(config).some((option) => option.id === value)) fail("unknown select option");
-      return value;
-    },
-    compare: (a, b, config) => optionIndex(config, a) - optionIndex(config, b),
-    toText: (value, config) => (typeof value === "string" ? optionName(config, value) : ""),
-  },
+  singleOption("select"),
+  singleOption("status"),
   {
     type: "multi_select",
     defaultConfig: () => ({ options: [] }),
     normalize(value, config) {
       if (value === null || value === undefined) return null;
-      if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
-        fail("multi_select expects a list of option ids");
-      }
+      if (!isIdList(value)) fail("multi_select expects a list of option ids");
       const known = new Set(optionsOf(config).map((option) => option.id));
-      const unique = [...new Set(value as string[])];
+      const unique = [...new Set(value)];
       if (unique.some((id) => !known.has(id))) fail("unknown multi_select option");
       return unique.length === 0 ? null : unique;
     },
-    compare(a, b, config) {
-      const first = (value: PropValue) => (Array.isArray(value) && value[0] !== undefined ? value[0] : null);
-      return optionIndex(config, first(a)) - optionIndex(config, first(b));
-    },
+    ...keyed((value, config) => optionIndex(config, isIdList(value) && value[0] !== undefined ? value[0] : null)),
     toText: (value, config) =>
-      Array.isArray(value) ? value.map((id) => optionName(config, id)).filter(Boolean).join(", ") : "",
+      isIdList(value) ? value.map((id) => optionName(config, id)).filter(Boolean).join(", ") : "",
   },
   {
     type: "date",
@@ -192,18 +303,60 @@ const defs: PropertyTypeDef[] = [
       if (value.includeTime === true) result.includeTime = true;
       return result;
     },
-    compare: (a, b) => compareStrings(isDateValue(a) ? a.start : null, isDateValue(b) ? b.start : null),
+    ...keyed(dateStart),
     toText: (value) => (isDateValue(value) ? (value.end ? `${value.start} → ${value.end}` : value.start) : ""),
   },
-  timestampType("created_time"),
-  timestampType("last_edited_time"),
-  userType("created_by"),
-  userType("last_edited_by"),
+  idList("person", 100, (value, _config, ctx) => (isIdList(value) ? value.map((id) => memberName(ctx, id)).filter(Boolean).join(", ") : "")),
+  idList("relation", 500, (value, _config, ctx) => (isIdList(value) ? value.map((id) => pageTitle(ctx, id)).filter(Boolean).join(", ") : "")),
+  {
+    type: "files",
+    defaultConfig: () => ({}),
+    normalize(value) {
+      if (value === null || value === undefined) return null;
+      if (!Array.isArray(value) || value.length > 50) fail("files expects a list of files");
+      const files = value.map((item): FileRef => {
+        const file = item as Partial<FileRef> | null;
+        if (!file || typeof file.id !== "string" || typeof file.name !== "string" || typeof file.url !== "string") fail("invalid file");
+        if (!SAFE_FILE_URL.test(file.url)) fail("a file must be an upload or a web link");
+        return { id: file.id, name: file.name, url: file.url, size: Number(file.size) || 0, mime: typeof file.mime === "string" ? file.mime : "" };
+      });
+      return files.length === 0 ? null : files;
+    },
+    ...keyed(fileNames),
+    toText: (value) => fileNames(value),
+  },
+  derived("created_time", (value) => (typeof value === "string" ? value : ""), byText),
+  derived("last_edited_time", (value) => (typeof value === "string" ? value : ""), byText),
+  derived(
+    "created_by",
+    (value, _config, ctx) => (typeof value === "string" ? memberName(ctx, value) : ""),
+    keyed((value, _config, ctx) => memberName(ctx, String(value ?? ""))),
+  ),
+  derived(
+    "last_edited_by",
+    (value, _config, ctx) => (typeof value === "string" ? memberName(ctx, value) : ""),
+    keyed((value, _config, ctx) => memberName(ctx, String(value ?? ""))),
+  ),
+  { ...derived("unique_id", formatUniqueId, byNumber), defaultConfig: () => ({ prefix: "", next: 1 }) },
+  { ...derived("formula", anyText), defaultConfig: () => ({ expression: "" }) },
+  {
+    ...derived("rollup", (value, config, ctx) =>
+      typeof value === "number" && (config.aggregate === "percent_checked" || config.aggregate === "percent_not_empty")
+        ? formatNumber(value, { numberFormat: "percent" }, ctx.locale)
+        : anyText(value, config, ctx),
+    ),
+    defaultConfig: () => ({ aggregate: "show" }),
+  },
+  { ...derived("button", () => ""), defaultConfig: () => ({ label: "", actions: [] }) },
 ];
+
+function fileNames(value: PropValue): string {
+  return isFileList(value) ? value.map((file) => file.name).join(", ") : "";
+}
 
 const registry = new Map<PropertyType, PropertyTypeDef>(defs.map((def) => [def.type, def]));
 
-/** Property types that are fully supported today. The others are declared but not yet built. */
+/** Property types that are fully supported. */
 export const IMPLEMENTED_PROPERTY_TYPES: PropertyType[] = defs.map((def) => def.type);
 
 export function getPropertyDef(type: PropertyType): PropertyTypeDef | undefined {
@@ -216,8 +369,262 @@ export function requirePropertyDef(type: PropertyType): PropertyTypeDef {
   return def;
 }
 
+/** Whether rows store nothing for this property: it is computed, or it mirrors a relation kept on the other side. */
+export function isDerived(property: Property): boolean {
+  return property.type === "title" ? false : registry.get(property.type)?.computed === true || isMirror(property);
+}
+
+export function isMirror(property: Property): boolean {
+  return property.type === "relation" && typeof property.config.reverseOf === "string";
+}
+
+// ------------------------------------------------------------------ reading values
+
+const NO_CONTEXT: ValueContext = {};
+
+/** How deep rollups and formulas may read one another. A longer chain is a mistake, and would exhaust the stack. */
+const MAX_NESTING = 60;
+
+/**
+ * Computes a rollup or a formula, unless that very value is already being computed further up:
+ * it then reads itself, directly or through others, and gets `looped()` rather than recursing
+ * without end. A chain that never comes back to itself goes through untouched.
+ */
+function guarded<T>(memo: ValueMemo, key: string, compute: () => T, looped: () => T): T {
+  if (memo.running.has(key) || memo.running.size > MAX_NESTING) return looped();
+  memo.running.add(key);
+  try {
+    return compute();
+  } finally {
+    memo.running.delete(key);
+  }
+}
+
+function titlePropertyOf(ctx: ValueContext, databaseId: ID): Property | undefined {
+  for (const property of Object.values(ctx.records?.properties ?? {})) {
+    if (property.databaseId === databaseId && property.type === "title") return property;
+  }
+  return undefined;
+}
+
+/** Rows whose relation `forwardId` points at each row, built once per context. */
+function reverseIndex(ctx: ValueContext, forwardId: ID): Map<ID, ID[]> {
+  const known = ctx.memo?.reverse.get(forwardId);
+  if (known) return known;
+  const index = new Map<ID, ID[]>();
+  const forward = ctx.records?.properties[forwardId];
+  if (forward && ctx.records) {
+    const sources = Object.values(ctx.records.pages)
+      .filter((page) => page.databaseId === forward.databaseId && !page.deletedAt)
+      .sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0));
+    for (const source of sources) {
+      const targets = source.props[forwardId];
+      if (!isIdList(targets)) continue;
+      for (const target of targets) {
+        const list = index.get(target);
+        if (list) list.push(source.id);
+        else index.set(target, [source.id]);
+      }
+    }
+  }
+  ctx.memo?.reverse.set(forwardId, index);
+  return index;
+}
+
+function relatedRows(page: Page, relation: Property, ctx: ValueContext): Page[] {
+  const ids = readValue(page, relation, ctx);
+  if (!isIdList(ids) || !ctx.records) return [];
+  const rows: Page[] = [];
+  for (const id of ids) {
+    const row = ctx.records.pages[id];
+    if (row && !row.deletedAt) rows.push(row);
+  }
+  return rows;
+}
+
+/** The property a rollup reads on the related rows: the chosen one, or their title when none (or a stale one) is set. */
+function rollupTarget(property: Property, relation: Property, ctx: ValueContext): Property | undefined {
+  const database = relation.config.databaseId;
+  const chosen = property.config.targetId ? ctx.records?.properties[property.config.targetId] : undefined;
+  if (chosen && chosen.databaseId === database) return chosen;
+  return database ? titlePropertyOf(ctx, database) : undefined;
+}
+
+function rollup(page: Page, property: Property, ctx: ValueContext): PropValue {
+  const records = ctx.records;
+  const relation = property.config.relationId ? records?.properties[property.config.relationId] : undefined;
+  if (!records || !relation || relation.type !== "relation" || relation.databaseId !== property.databaseId) return null;
+  const rows = relatedRows(page, relation, ctx);
+  const fn: RollupFunction = property.config.aggregate ?? "show";
+  if (fn === "count") return rows.length;
+
+  const target = rollupTarget(property, relation, ctx);
+  if (!target) return null;
+  const def = registry.get(target.type);
+  const values = rows.map((row) => readValue(row, target, ctx));
+  const filled = values.filter((value) => !isEmptyValue(value) && value !== false);
+  const texts = () => filled.map((value) => def?.toText(value, target.config, ctx) ?? "").filter(Boolean);
+  const numbers = values.filter((value): value is number => typeof value === "number");
+
+  switch (fn) {
+    case "show":
+      return texts().join(", ") || null;
+    case "show_unique":
+      return [...new Set(texts())].join(", ") || null;
+    case "count_values":
+      return filled.length;
+    case "count_unique":
+      return new Set(texts()).size;
+    case "sum":
+      return numbers.reduce((total, value) => total + value, 0);
+    case "average":
+      return numbers.length ? numbers.reduce((total, value) => total + value, 0) / numbers.length : null;
+    case "min":
+      return numbers.length ? Math.min(...numbers) : null;
+    case "max":
+      return numbers.length ? Math.max(...numbers) : null;
+    case "percent_checked":
+      return rows.length ? values.filter((value) => value === true).length / rows.length : null;
+    case "percent_not_empty":
+      return rows.length ? filled.length / rows.length : null;
+    case "earliest":
+    case "latest": {
+      const dates = values.filter(isDateValue).sort((a, b) => dateStart(a) - dateStart(b));
+      const picked = fn === "earliest" ? dates[0] : dates.at(-1);
+      return picked ? { start: picked.start, ...(picked.includeTime ? { includeTime: true } : {}) } : null;
+    }
+  }
+}
+
+function propertyNamed(ctx: ValueContext, databaseId: ID, name: string): Property | undefined {
+  let names = ctx.memo?.names.get(databaseId);
+  if (!names) {
+    names = new Map();
+    for (const property of Object.values(ctx.records?.properties ?? {})) {
+      if (property.databaseId !== databaseId) continue;
+      names.set(property.name, property);
+      const folded = property.name.trim().toLowerCase();
+      if (!names.has(folded)) names.set(folded, property);
+    }
+    ctx.memo?.names.set(databaseId, names);
+  }
+  return names.get(name) ?? names.get(name.trim().toLowerCase());
+}
+
+/** A value as formulas see it: names instead of ids, related rows as pages. `budget` is that of the formula reading. */
+function formulaInput(page: Page, property: Property, ctx: ValueContext, budget: FormulaBudget): FormulaValue {
+  if (property.type === "formula") return formula(page, property, ctx, budget);
+  const value = readValue(page, property, ctx);
+  switch (property.type) {
+    case "select":
+    case "status":
+      return typeof value === "string" ? optionName(property.config, value) : null;
+    case "multi_select":
+      return isIdList(value) ? value.map((id) => optionName(property.config, id)).filter(Boolean) : [];
+    case "person":
+      return isIdList(value) ? value.map((id) => memberName(ctx, id)).filter(Boolean) : [];
+    case "relation":
+      return isIdList(value) ? value.filter((id) => ctx.records?.pages[id] && !ctx.records.pages[id]!.deletedAt).map((id) => ({ page: id })) : [];
+    case "files":
+      return isFileList(value) ? value.map((file) => file.name) : [];
+    case "created_time":
+    case "last_edited_time":
+      return typeof value === "string" ? { start: value, includeTime: true } : null;
+    case "created_by":
+    case "last_edited_by":
+      return typeof value === "string" ? memberName(ctx, value) : null;
+    case "unique_id":
+      return formatUniqueId(value, property.config) || null;
+    case "rollup": {
+      // "Show" rollups hand the individual values over, so a formula can sum or filter them.
+      const fn = property.config.aggregate ?? "show";
+      if (fn !== "show" && fn !== "show_unique") return isFileList(value) ? null : (value as FormulaValue);
+      const relation = property.config.relationId ? ctx.records?.properties[property.config.relationId] : undefined;
+      const target = relation ? rollupTarget(property, relation, ctx) : undefined;
+      if (!relation || !target || !ctx.memo) return [];
+      // `readValue` above stopped a rollup that shows itself; following its rows one by one must stop as well.
+      return guarded(ctx.memo, `${page.id}:${property.id}`, () => relatedRows(page, relation, ctx).map((row) => formulaInput(row, target, ctx, budget)), () => []);
+    }
+    case "button":
+      return null;
+    default:
+      return isFileList(value) ? null : (value as FormulaValue);
+  }
+}
+
+/**
+ * The result of a formula as formulas see it, computed once per context however many formulas
+ * read it. Throws a FormulaError when there is none. Without a `budget` it is read for itself;
+ * with one it is read by another formula, and computed on what that one has left.
+ */
+function formula(page: Page, property: Property, ctx: ValueContext, budget?: FormulaBudget): FormulaValue {
+  const records = ctx.records;
+  if (!records) return null;
+  const memo = (ctx.memo ??= newMemo());
+  const key = `${page.id}:${property.id}`;
+  const known = memo.formulas.get(key);
+  if (known !== undefined) {
+    // A result remembered from another row costs what it cost the first time, once per evaluation:
+    // whether a formula has too much to compute must not depend on which row was computed first.
+    if (budget && !(budget.paid ??= new Set()).has(key)) {
+      budget.paid.add(key);
+      if ((budget.left -= known.cost) < 0) throw new FormulaError("Cette formule demande trop de calculs.");
+    }
+    return known.value;
+  }
+  const spending = budget ?? newFormulaBudget();
+  const start = spending.left;
+  const scope: FormulaScope = {
+    pageId: page.id,
+    now: ctx.now ?? new Date(),
+    titleOf: (id) => pageTitle(ctx, id),
+    prop(pageId, name, left) {
+      const row = records.pages[pageId];
+      if (!row?.databaseId) return null;
+      const target = propertyNamed(ctx, row.databaseId, name);
+      if (!target) throw new FormulaError(`Aucune propriété ne s'appelle « ${name} ».`);
+      return formulaInput(row, target, ctx, left);
+    },
+  };
+  const value = guarded(
+    memo,
+    key,
+    () => evaluateFormula(property.config.expression ?? "", scope, spending),
+    () => {
+      if (memo.running.has(key)) throw new FormulaError("Cette formule dépend d'elle-même.");
+      throw new FormulaError("Cette formule passe par trop d'autres formules.");
+    },
+  );
+  // Only a result is remembered: a failure may be the reader's, whose budget ran out, and not this formula's.
+  memo.formulas.set(key, { value, cost: start - spending.left });
+  (spending.paid ??= new Set()).add(key);
+  return value;
+}
+
+function formulaResult(page: Page, property: Property, ctx: ValueContext): PropValue {
+  try {
+    const value = formula(page, property, ctx);
+    ctx.memo?.errors.delete(`${page.id}:${property.id}`);
+    if (value === null || typeof value === "number" || typeof value === "boolean") return value;
+    if (typeof value === "string") return value === "" ? null : value;
+    if (isDateValue(value)) return value;
+    const text = formulaText(isPageRef(value) ? value : (value as FormulaValue[]), { titleOf: (id) => pageTitle(ctx, id) });
+    return text === "" ? null : text;
+  } catch (error) {
+    ctx.memo?.errors.set(`${page.id}:${property.id}`, error instanceof FormulaError ? error.message : "Formule invalide.");
+    return null;
+  }
+}
+
+/** Why the formula of this row produced nothing, if it failed. Only known after the value was read. */
+export function formulaProblem(page: Page, property: Property, ctx: ValueContext): string | null {
+  readValue(page, property, ctx);
+  return ctx.memo?.errors.get(`${page.id}:${property.id}`) ?? null;
+}
+
 /** Reads the value of a property for a row, including computed ones. */
-export function readValue(page: Page, property: Property): PropValue {
+export function readValue(page: Page, property: Property, ctx: ValueContext = NO_CONTEXT): PropValue {
+  const stored = page.props[property.id] ?? null;
   switch (property.type) {
     case "title":
       return page.title === "" ? null : page.title;
@@ -230,24 +637,89 @@ export function readValue(page: Page, property: Property): PropValue {
     case "last_edited_by":
       return page.updatedBy;
     case "checkbox":
-      return page.props[property.id] === true;
+      return stored === true;
+    case "number":
+    case "unique_id":
+      return typeof stored === "number" ? stored : null;
+    case "text":
+    case "url":
+    case "email":
+    case "phone":
+      return typeof stored === "string" ? stored : null;
+    case "select":
+      return typeof stored === "string" && optionsOf(property.config).some((option) => option.id === stored) ? stored : null;
+    case "status":
+      return typeof stored === "string" && optionsOf(property.config).some((option) => option.id === stored)
+        ? stored
+        : (defaultStatusOption(property.config)?.id ?? null);
+    case "multi_select": {
+      if (!isIdList(stored)) return null;
+      const known = new Set(optionsOf(property.config).map((option) => option.id));
+      const kept = stored.filter((id) => known.has(id));
+      return kept.length ? kept : null;
+    }
+    case "date":
+      return isDateValue(stored) ? stored : null;
+    case "person":
+      return isIdList(stored) && stored.length ? stored : null;
+    case "files":
+      return isFileList(stored) ? stored : null;
+    case "relation": {
+      if (!isMirror(property)) return isIdList(stored) && stored.length ? stored : null;
+      const sources = reverseIndex(ctx, property.config.reverseOf!).get(page.id);
+      return sources?.length ? sources : null;
+    }
+    case "button":
+      return null;
+    case "rollup":
+    case "formula": {
+      if (!ctx.records) return null;
+      // The guard against values that read themselves lives in the memo: a context always has one here.
+      const memo = (ctx.memo ??= newMemo());
+      const key = `${page.id}:${property.id}`;
+      const cached = memo.values.get(key);
+      if (cached !== undefined) return cached;
+      // Asked for while being computed, a value is empty for whoever asks; the computation under way then replaces it.
+      const value = property.type === "formula" ? formulaResult(page, property, ctx) : guarded(memo, key, () => rollup(page, property, ctx), () => null);
+      memo.values.set(key, value);
+      return value;
+    }
     default:
-      return page.props[property.id] ?? null;
+      return stored;
   }
 }
 
+/** The text of a value, as shown in search, exports, filters and sorting. */
+export function valueText(page: Page, property: Property, ctx: ValueContext = NO_CONTEXT): string {
+  return registry.get(property.type)?.toText(readValue(page, property, ctx), property.config, ctx) ?? "";
+}
+
+const NUMBER_FORMATS: Record<NonNullable<PropertyConfig["numberFormat"]>, Intl.NumberFormatOptions> = {
+  number: { maximumFractionDigits: 10 },
+  integer: { maximumFractionDigits: 0 },
+  percent: { style: "percent", maximumFractionDigits: 2 },
+  euro: { style: "currency", currency: "EUR" },
+  dollar: { style: "currency", currency: "USD" },
+};
+
+/** Formatters by locale and format. Building one costs far more than using it, and a table formats thousands of numbers. */
+const numberFormatters = new Map<string, Intl.NumberFormat>();
+
 export function formatNumber(value: PropValue, config: PropertyConfig, locale?: string): string {
   if (typeof value !== "number") return "";
-  switch (config.numberFormat) {
-    case "integer":
-      return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(value);
-    case "percent":
-      return new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 }).format(value);
-    case "euro":
-      return new Intl.NumberFormat(locale, { style: "currency", currency: "EUR" }).format(value);
-    case "dollar":
-      return new Intl.NumberFormat(locale, { style: "currency", currency: "USD" }).format(value);
-    default:
-      return new Intl.NumberFormat(locale, { maximumFractionDigits: 10 }).format(value);
-  }
+  const format = config.numberFormat && Object.hasOwn(NUMBER_FORMATS, config.numberFormat) ? config.numberFormat : "number";
+  const key = `${locale ?? ""}:${format}`;
+  let formatter = numberFormatters.get(key);
+  if (!formatter) numberFormatters.set(key, (formatter = new Intl.NumberFormat(locale, NUMBER_FORMATS[format])));
+  return formatter.format(value);
+}
+
+/** Reads what a person typed as a number: spaces, a decimal comma, a currency or percent sign are fine. */
+export function parseNumberText(input: string): number | null {
+  const cleaned = input.replace(/[\s  €$]/g, "").replace(",", ".");
+  if (cleaned === "") return null;
+  const percent = cleaned.endsWith("%");
+  const number = Number(percent ? cleaned.slice(0, -1) : cleaned);
+  if (!Number.isFinite(number)) return null;
+  return percent ? number / 100 : number;
 }

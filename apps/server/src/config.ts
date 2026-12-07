@@ -22,6 +22,8 @@ export interface Config {
   secret: string;
   migrationsDir: string;
   webDist: string | null;
+  /** Whether a reverse proxy in front of the server reports the address of the client. */
+  trustProxy: boolean;
 }
 
 /**
@@ -59,5 +61,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secret,
     migrationsDir,
     webDist: firstExisting([env.WEB_DIST ?? "", path.resolve(here, "../../web/dist"), path.resolve(here, "public")].filter(Boolean)),
+    trustProxy: /^(1|true|yes)$/i.test(env.TRUST_PROXY ?? ""),
   };
 }

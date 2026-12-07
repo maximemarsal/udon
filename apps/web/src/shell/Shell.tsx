@@ -1,11 +1,28 @@
-import { createDatabaseOps, newId, positionBetween, type ID, type Member, type Page } from "@app/shared";
+import {
+  DndContext,
+  DragOverlay,
+  MouseSensor,
+  pointerWithin,
+  TouchSensor,
+  useDraggable,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type Announcements,
+  type CollisionDetection,
+  type DragEndEvent,
+  type DragMoveEvent,
+} from "@dnd-kit/core";
+import { copyText } from "../lib/clipboard";
+import { createDatabaseOps, newId, positionBetween, type ID, type Page } from "@app/shared";
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import {
   Check,
   ChevronRight,
   ChevronsLeft,
   Copy,
-  FileText,
+  CornerUpRight,
+  Languages,
   Link2,
   LogOut,
   MoreHorizontal,
@@ -14,15 +31,26 @@ import {
   Table2,
   Trash2,
   UserPlus,
+  X,
 } from "lucide-react";
-import { Dialog, DropdownMenu, Popover } from "radix-ui";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { api } from "../lib/api";
-import { ROOT, useLocalStorage, useTree } from "../lib/hooks";
+import { DropdownMenu, Popover } from "radix-ui";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { create } from "zustand";
+import { duplicatePage } from "../collab/duplicate";
+import { MoveDialog } from "../collab/MoveDialog";
+import { PageIcon } from "../collab/PageIcon";
+import { dropOn, moveOp, placeIn, type Drop } from "../collab/treeMove";
+import { language, languageNames, setLanguage, t, type Language } from "../i18n";
+import { currentTree, ROOT, useChildPages, usePage, useTrashed } from "../lib/hooks";
 import { loadTrash, mutate, notify, signOut, useStore } from "../lib/store";
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
-import { Avatar, Button, cx, IconButton, menuItem, menuLabel, panel, TextInput } from "../ui";
+import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
+import { InboxButton } from "./Inbox";
+import { MembersDialog } from "./MembersDialog";
+import { SearchButton, SearchDialog, trackVisit } from "./SearchDialog";
+
+export { PageIcon };
 
 /** Creates a page or a database at the end of its siblings and opens it. */
 export function createPage(parentId: ID | null, kind: "page" | "database", siblings: Page[]): void {
@@ -32,26 +60,24 @@ export function createPage(parentId: ID | null, kind: "page" | "database", sibli
   if (kind === "page") {
     ok = mutate([{ type: "page.create", id, parentId, kind: "page", position }]);
   } else {
-    const created = createDatabaseOps({ parentId, position, titlePropertyName: "Nom", viewName: "Table" });
+    const created = createDatabaseOps({ parentId, position, titlePropertyName: t("Nom"), viewName: t("Table") });
     id = created.databaseId;
     ok = mutate(created.ops);
   }
   if (ok) void router.navigate({ to: "/p/$pageId", params: { pageId: id } });
 }
 
-export function PageIcon({ page, className }: { page: Pick<Page, "icon" | "kind">; className?: string }) {
-  if (page.icon) return <span className={cx("flex-none text-center leading-none", className)}>{page.icon}</span>;
-  const Icon = page.kind === "database" ? Table2 : FileText;
-  return <Icon className={cx("size-4 flex-none text-muted", className)} strokeWidth={1.75} />;
-}
-
 export function Shell({ children }: { children: ReactNode }) {
   const open = useUi((state) => state.sidebarOpen);
   const path = useRouterState({ select: (state) => state.location.pathname });
+  const { pageId } = useParams({ strict: false }) as { pageId?: string };
   // On a phone, choosing a page puts the drawer away.
   useEffect(() => {
     if (isNarrowScreen()) setSidebarOpen(false);
   }, [path]);
+  useEffect(() => {
+    if (pageId) trackVisit(pageId);
+  }, [pageId]);
   return (
     <div className="flex h-full">
       {open && (
@@ -61,22 +87,78 @@ export function Shell({ children }: { children: ReactNode }) {
         </>
       )}
       <main className="flex min-w-0 flex-1 flex-col">{children}</main>
+      <SearchDialog />
     </div>
   );
+}
+
+/** The strip under the last page: dropping there sends a page to the end of the top level. */
+const ROOT_END = "root-end";
+const rowIndent = (depth: number) => 4 + depth * 14;
+
+const EXPANDED_KEY = "sidebar.expanded";
+
+/**
+ * What rows of the tree show besides their page: whether they are unfolded, and where a dragged
+ * page would land. Each row reads its own share only: folding a row, or pointing at another one
+ * during a drag, draws again the rows concerned rather than the whole tree.
+ */
+const useTreeView = create<{ expanded: string[]; marker: Drop["marker"] | null }>(() => {
+  let expanded: string[] = [];
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]");
+    if (Array.isArray(saved)) expanded = saved.filter((id): id is string => typeof id === "string");
+  } catch {
+    // Private browsing, or a value from elsewhere: everything starts folded.
+  }
+  return { expanded, marker: null };
+});
+
+function setExpanded(expanded: string[]): void {
+  useTreeView.setState({ expanded });
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify(expanded));
+  } catch {
+    // Private browsing: the tree simply does not stay unfolded.
+  }
+}
+
+function showMarker(marker: Drop["marker"] | null): void {
+  const shown = useTreeView.getState().marker;
+  // The pointer moves far more often than the place it points at.
+  const same = marker === null || shown === null ? marker === shown : marker.rowId === shown.rowId && marker.place === shown.place && marker.depth === shown.depth;
+  if (!same) useTreeView.setState({ marker });
 }
 
 function Sidebar() {
   const workspace = useStore((state) => state.workspace)!;
   const user = useStore((state) => state.user)!;
-  const tree = useTree();
-  const roots = tree.get(ROOT) ?? [];
+  // The sidebar follows the tree, not every page: a row edited in a database must not draw it again.
+  const roots = useChildPages(ROOT);
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
-  const pages = useStore((state) => state.records.pages);
-  const [expanded, setExpanded] = useLocalStorage<string[]>("sidebar.expanded", []);
   const [membersOpen, setMembersOpen] = useState(false);
+  const [movingId, setMovingId] = useState<ID | null>(null);
+  const [draggedId, setDraggedId] = useState<ID | null>(null);
+  const canEdit = workspace.role !== "guest";
+  const moving = usePage(movingId);
+  const dragged = usePage(draggedId);
+
+  // A click still opens the page: a drag starts only once the pointer has travelled, or after a long press.
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 5 } }),
+  );
+  // The pointer itself, not the dragged row, says where the page goes.
+  const pointerY = useRef<number | null>(null);
+  const collisions = useRef<CollisionDetection>((args) => {
+    pointerY.current = args.pointerCoordinates?.y ?? null;
+    return pointerWithin(args);
+  }).current;
 
   // Reveal the open page in the tree.
   useEffect(() => {
+    const pages = useStore.getState().records.pages;
+    const { expanded } = useTreeView.getState();
     const missing: string[] = [];
     let cursor = activeId ? pages[activeId]?.parentId : null;
     for (let guard = 0; cursor && guard < 100; guard++) {
@@ -84,15 +166,51 @@ function Sidebar() {
       cursor = pages[cursor]?.parentId;
     }
     if (missing.length > 0) setExpanded([...expanded, ...missing]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId]);
 
-  const toggle = (id: string, open?: boolean) => {
+  const toggle = useCallback((id: string, open?: boolean) => {
+    const { expanded } = useTreeView.getState();
     const isOpen = expanded.includes(id);
     if (open ?? !isOpen) {
       if (!isOpen) setExpanded([...expanded, id]);
     } else setExpanded(expanded.filter((item) => item !== id));
+  }, []);
+
+  const move = (page: Page, parentId: ID | null, beforeId: ID | null) => {
+    const op = moveOp(currentTree(), page, parentId, beforeId);
+    if (op && mutate([op]) && parentId) toggle(parentId, true);
   };
+
+  const dropAt = ({ active, over }: DragMoveEvent | DragEndEvent): Drop | null => {
+    const pages = useStore.getState().records.pages;
+    const page = pages[String(active.id)];
+    if (!page || !over || pointerY.current === null) return null;
+    if (over.id === ROOT_END) return { parentId: null, beforeId: null, marker: { rowId: ROOT_END, place: "before", depth: 0 } };
+    const target = pages[String(over.id)];
+    if (!target) return null;
+    const ratio = (pointerY.current - over.rect.top) / over.rect.height;
+    const depth = (over.data.current as { depth: number }).depth;
+    return dropOn({ pages, tree: currentTree(), dragged: page, target, place: placeIn(target, ratio), depth, isOpen: useTreeView.getState().expanded.includes(target.id) });
+  };
+
+  // What a screen reader hears, in the words of the interface. Moving with the keyboard goes through "Déplacer vers…".
+  const titleOf = (id: string | number) => useStore.getState().records.pages[String(id)]?.title || t("Sans titre");
+  const announcements: Announcements = {
+    onDragStart: ({ active }) => t("Page {title} saisie.", { title: titleOf(active.id) }),
+    onDragOver: () => undefined,
+    onDragEnd: ({ active }) => t("Page {title} déposée.", { title: titleOf(active.id) }),
+    onDragCancel: ({ active }) => t("Déplacement de la page {title} annulé.", { title: titleOf(active.id) }),
+  };
+
+  // Followed on every move within a row, and again when the pointer enters another one.
+  const track = (event: DragMoveEvent) => showMarker(dropAt(event)?.marker ?? null);
+  const endDrag = () => {
+    setDraggedId(null);
+    showMarker(null);
+  };
+
+  // Rows are only drawn again when what they are given changes: what they call stays the same from one render to the next.
+  const state = useMemo<TreeState>(() => ({ activeId, canEdit, onToggle: toggle, onMoveRequest: setMovingId }), [activeId, canEdit, toggle]);
 
   return (
     <aside className="group/side flex w-[264px] flex-none flex-col border-r border-line bg-side max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(300px,85vw)] max-md:shadow-xl">
@@ -117,45 +235,120 @@ function Sidebar() {
               </div>
               <DropdownMenu.Separator className="my-1 h-px bg-line" />
               <DropdownMenu.Item className={menuItem} onSelect={() => setMembersOpen(true)}>
-                <UserPlus className="size-4 text-muted" /> Membres et invitations
+                <UserPlus className="size-4 text-muted" /> {t("Membres et invitations")}
               </DropdownMenu.Item>
+              <DropdownMenu.Sub>
+                <DropdownMenu.SubTrigger className={cx(menuItem, "data-[state=open]:bg-hover")}>
+                  <Languages className="size-4 text-muted" /> <span className="flex-1">{t("Langue")}</span>
+                  <ChevronRight className="size-4 text-faint" />
+                </DropdownMenu.SubTrigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.SubContent sideOffset={6} collisionPadding={8} className={cx(panel, "w-44 p-1")}>
+                    {(Object.keys(languageNames) as Language[]).map((code) => (
+                      <DropdownMenu.Item key={code} className={menuItem} onSelect={() => code !== language && setLanguage(code)}>
+                        <span className="flex-1">{languageNames[code]}</span>
+                        {code === language && <Check className="size-4 text-muted" />}
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.SubContent>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Sub>
               <DropdownMenu.Item className={menuItem} onSelect={() => void signOut()}>
-                <LogOut className="size-4 text-muted" /> Se déconnecter
+                <LogOut className="size-4 text-muted" /> {t("Se déconnecter")}
               </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
-        <IconButton label="Masquer la barre latérale" className="opacity-0 group-hover/side:opacity-100 max-md:opacity-100" onClick={() => setSidebarOpen(false)}>
+        <IconButton label={t("Masquer la barre latérale")} className="opacity-0 group-hover/side:opacity-100 max-md:opacity-100" onClick={() => setSidebarOpen(false)}>
           <ChevronsLeft className="size-4" />
         </IconButton>
       </div>
 
+      <div className="flex-none space-y-px px-2 pb-1">
+        <SearchButton />
+        <InboxButton />
+      </div>
+
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
-          <span className="text-xs font-medium text-faint">Pages</span>
-          <IconButton label="Nouvelle page" className="opacity-0 group-hover/head:opacity-100" onClick={() => createPage(null, "page", roots)}>
-            <Plus className="size-4" />
-          </IconButton>
+          <span className="text-xs font-medium text-faint">{t("Pages")}</span>
+          {canEdit && (
+            <IconButton label={t("Nouvelle page")} className="opacity-0 group-hover/head:opacity-100" onClick={() => createPage(null, "page", roots)}>
+              <Plus className="size-4" />
+            </IconButton>
+          )}
         </div>
-        {roots.map((page) => (
-          <TreeNode key={page.id} page={page} depth={0} tree={tree} activeId={activeId} expanded={expanded} onToggle={toggle} />
-        ))}
-        <div className="mt-2 space-y-px">
-          <SideAction icon={<Plus className="size-4" />} onClick={() => createPage(null, "page", roots)}>
-            Nouvelle page
-          </SideAction>
-          <SideAction icon={<Table2 className="size-4" strokeWidth={1.75} />} onClick={() => createPage(null, "database", roots)}>
-            Nouvelle base de données
-          </SideAction>
-          <Trash />
+        <DndContext
+          sensors={sensors}
+          collisionDetection={collisions}
+          accessibility={{ announcements }}
+          onDragStart={({ active }) => setDraggedId(String(active.id))}
+          onDragMove={track}
+          onDragOver={track}
+          onDragEnd={(event) => {
+            const page = useStore.getState().records.pages[String(event.active.id)];
+            const drop = dropAt(event);
+            if (page && drop) move(page, drop.parentId, drop.beforeId);
+            endDrag();
+          }}
+          onDragCancel={endDrag}
+        >
+          <div role="tree" aria-label={t("Pages")}>
+            {roots.map((page) => (
+              <TreeNode key={page.id} page={page} depth={0} state={state} />
+            ))}
+          </div>
+          <RootEnd />
+          <DragOverlay dropAnimation={null}>
+            {dragged && (
+              <div className="flex h-[30px] w-max max-w-[230px] cursor-grabbing items-center gap-1.5 rounded-md bg-raised px-2 text-ink shadow-pop">
+                <PageIcon page={dragged} className="w-5 text-[15px]" />
+                <span className={cx("truncate", !dragged.title && "text-faint")}>{dragged.title || t("Sans titre")}</span>
+              </div>
+            )}
+          </DragOverlay>
+        </DndContext>
+        {/* A guest reads and comments: nothing here lets them create, move or delete. */}
+        <div className="space-y-px">
+          {canEdit && (
+            <>
+              <SideAction icon={<Plus className="size-4" />} onClick={() => createPage(null, "page", roots)}>
+                {t("Nouvelle page")}
+              </SideAction>
+              <SideAction icon={<Table2 className="size-4" strokeWidth={1.75} />} onClick={() => createPage(null, "database", roots)}>
+                {t("Nouvelle base de données")}
+              </SideAction>
+            </>
+          )}
+          <Trash activeId={activeId} canEdit={canEdit} />
         </div>
       </nav>
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
+      {moving && (
+        <MoveDialog
+          page={moving}
+          onClose={() => setMovingId(null)}
+          onMove={(parentId) => {
+            move(moving, parentId, null);
+            setMovingId(null);
+          }}
+        />
+      )}
     </aside>
   );
 }
 
-function SideAction({ icon, children, ...props }: { icon: ReactNode; children: ReactNode } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+function RootEnd() {
+  const { setNodeRef } = useDroppable({ id: ROOT_END });
+  const active = useTreeView((view) => view.marker?.rowId === ROOT_END);
+  return (
+    <div ref={setNodeRef} className="relative h-3">
+      {active && <span className="pointer-events-none absolute inset-x-1 top-0 h-0.5 rounded bg-accent" />}
+    </div>
+  );
+}
+
+export function SideAction({ icon, children, ...props }: { icon: ReactNode; children: ReactNode } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button type="button" className="flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left text-muted hover:bg-hover" {...props}>
       <span className="flex size-5 items-center justify-center">{icon}</span>
@@ -164,42 +357,59 @@ function SideAction({ icon, children, ...props }: { icon: ReactNode; children: R
   );
 }
 
-interface TreeProps {
-  page: Page;
-  depth: number;
-  tree: Map<string, Page[]>;
+interface TreeState {
   activeId: string | undefined;
-  expanded: string[];
+  canEdit: boolean;
   onToggle(id: string, open?: boolean): void;
+  onMoveRequest(id: ID): void;
 }
 
-function TreeNode({ page, depth, tree, activeId, expanded, onToggle }: TreeProps) {
+/** A row of the tree and what is under it. Each row follows its own children, so a change redraws its branch only. */
+const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; depth: number; state: TreeState }) {
+  const { activeId, canEdit, onToggle } = state;
   const navigate = useNavigate();
-  const children = tree.get(page.id) ?? [];
-  const isOpen = expanded.includes(page.id);
+  const children = useChildPages(page.id);
+  const isOpen = useTreeView((view) => view.expanded.includes(page.id));
+  // Where the page being dragged would land, when that is next to or inside this row.
+  const marker = useTreeView((view) => (view.marker?.rowId === page.id ? view.marker : null));
   const isActive = page.id === activeId;
   const canNest = page.kind === "page";
+  const draggable = useDraggable({ id: page.id, disabled: !canEdit });
+  const droppable = useDroppable({ id: page.id, data: { depth } });
 
   return (
     <div>
       <div
+        ref={(node) => {
+          draggable.setNodeRef(node);
+          droppable.setNodeRef(node);
+        }}
+        {...draggable.listeners}
         role="treeitem"
         aria-selected={isActive}
         aria-expanded={canNest ? isOpen : undefined}
         tabIndex={0}
         className={cx(
-          "group/item flex h-[30px] cursor-pointer select-none items-center gap-1 rounded-md pr-1 text-muted hover:bg-hover",
+          "group/item relative flex h-[30px] cursor-pointer touch-manipulation select-none items-center gap-1 rounded-md pr-1 text-muted [-webkit-touch-callout:none] hover:bg-hover",
           isActive && "bg-active/70 font-medium text-ink",
+          draggable.isDragging && "opacity-40",
+          marker?.place === "inside" && "bg-accent-soft ring-1 ring-inset ring-accent/40",
         )}
-        style={{ paddingLeft: 4 + depth * 14 }}
+        style={{ paddingLeft: rowIndent(depth) }}
         onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}
         onKeyDown={(event) => {
-          if (event.key === "Enter") void navigate({ to: "/p/$pageId", params: { pageId: page.id } });
+          if (event.key === "Enter" && event.target === event.currentTarget) void navigate({ to: "/p/$pageId", params: { pageId: page.id } });
         }}
       >
+        {marker && marker.place !== "inside" && (
+          <span
+            className={cx("pointer-events-none absolute right-1 h-0.5 rounded bg-accent", marker.place === "before" ? "-top-px" : "-bottom-px")}
+            style={{ left: rowIndent(marker.depth) + 20 }}
+          />
+        )}
         {canNest ? (
           <IconButton
-            label={isOpen ? "Replier" : "Déplier"}
+            label={isOpen ? t("Replier") : t("Déplier")}
             className="size-5"
             onClick={(event) => {
               event.stopPropagation();
@@ -212,11 +422,11 @@ function TreeNode({ page, depth, tree, activeId, expanded, onToggle }: TreeProps
           <span className="size-5 flex-none" />
         )}
         <PageIcon page={page} className="w-5 text-[15px]" />
-        <span className={cx("min-w-0 flex-1 truncate pl-0.5", !page.title && "text-faint")}>{page.title || "Sans titre"}</span>
+        <span className={cx("min-w-0 flex-1 truncate pl-0.5", !page.title && "text-faint")}>{page.title || t("Sans titre")}</span>
         <span className="flex flex-none items-center opacity-0 group-hover/item:opacity-100 has-[[data-state=open]]:opacity-100" onClick={(event) => event.stopPropagation()}>
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
-              <IconButton label="Actions">
+              <IconButton label={t("Actions")}>
                 <MoreHorizontal className="size-4" />
               </IconButton>
             </DropdownMenu.Trigger>
@@ -225,26 +435,35 @@ function TreeNode({ page, depth, tree, activeId, expanded, onToggle }: TreeProps
                 <DropdownMenu.Item
                   className={menuItem}
                   onSelect={() => {
-                    void navigator.clipboard?.writeText(`${window.location.origin}/p/${page.id}`);
-                    notify("Lien copié.");
+                    copyText(`${window.location.origin}/p/${page.id}`, t("Lien copié."));
                   }}
                 >
-                  <Link2 className="size-4 text-muted" /> Copier le lien
+                  <Link2 className="size-4 text-muted" /> {t("Copier le lien")}
                 </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  className={menuItem}
-                  onSelect={() => {
-                    if (mutate([{ type: "page.trash", id: page.id }]) && isActive) void navigate({ to: "/" });
-                  }}
-                >
-                  <Trash2 className="size-4 text-muted" /> Mettre à la corbeille
-                </DropdownMenu.Item>
+                {canEdit && (
+                  <>
+                    <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(page)}>
+                      <Copy className="size-4 text-muted" /> {t("Dupliquer")}
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item className={menuItem} onSelect={() => state.onMoveRequest(page.id)}>
+                      <CornerUpRight className="size-4 text-muted" /> {t("Déplacer vers…")}
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className={menuItem}
+                      onSelect={() => {
+                        if (mutate([{ type: "page.trash", id: page.id }]) && isActive) void navigate({ to: "/" });
+                      }}
+                    >
+                      <Trash2 className="size-4 text-muted" /> {t("Mettre à la corbeille")}
+                    </DropdownMenu.Item>
+                  </>
+                )}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-          {canNest && (
+          {canNest && canEdit && (
             <IconButton
-              label="Ajouter une sous-page"
+              label={t("Ajouter une sous-page")}
               onClick={() => {
                 onToggle(page.id, true);
                 createPage(page.id, "page", children);
@@ -258,64 +477,85 @@ function TreeNode({ page, depth, tree, activeId, expanded, onToggle }: TreeProps
       {canNest && isOpen && (
         <div role="group">
           {children.length === 0 ? (
-            <div className="flex h-7 items-center text-[13px] text-faint" style={{ paddingLeft: 30 + (depth + 1) * 14 }}>
-              Aucune sous-page
+            <div className="flex h-7 items-center text-[13px] text-faint" style={{ paddingLeft: 26 + rowIndent(depth + 1) }}>
+              {t("Aucune sous-page")}
             </div>
           ) : (
-            children.map((child) => (
-              <TreeNode key={child.id} page={child} depth={depth + 1} tree={tree} activeId={activeId} expanded={expanded} onToggle={onToggle} />
-            ))
+            children.map((child) => <TreeNode key={child.id} page={child} depth={depth + 1} state={state} />)
           )}
         </div>
       )}
     </div>
   );
+});
+
+/** Where a deleted row came from: the title of its database, when it is still there. */
+function OriginLabel({ databaseId }: { databaseId: ID }) {
+  const database = usePage(databaseId);
+  if (!database) return null;
+  return <span className="max-w-[40%] shrink-0 truncate text-xs text-faint">{database.title || t("Sans titre")}</span>;
 }
 
-function Trash() {
-  const pages = useStore((state) => state.records.pages);
+function Trash({ activeId, canEdit }: { activeId: string | undefined; canEdit: boolean }) {
   const navigate = useNavigate();
-  const trashed = useMemo(
-    () =>
-      Object.values(pages)
-        .filter((page) => page.deletedAt)
-        .sort((a, b) => (a.deletedAt! < b.deletedAt! ? 1 : -1)),
-    [pages],
-  );
+  // Deleting for good takes a second, deliberate click.
+  const [confirming, setConfirming] = useState<ID | null>(null);
+  const trashed = useTrashed();
   return (
-    <Popover.Root onOpenChange={(open) => open && void loadTrash()}>
+    <Popover.Root
+      onOpenChange={(open) => {
+        if (open) void loadTrash();
+        else setConfirming(null);
+      }}
+    >
       <Popover.Trigger asChild>
-        <SideAction icon={<Trash2 className="size-4" strokeWidth={1.75} />}>Corbeille</SideAction>
+        <SideAction icon={<Trash2 className="size-4" strokeWidth={1.75} />}>{t("Corbeille")}</SideAction>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content side="right" align="end" sideOffset={8} className={cx(panel, "flex max-h-[60vh] w-80 flex-col p-1")}>
-          <div className={menuLabel}>Corbeille</div>
+        <Popover.Content side="right" align="end" sideOffset={8} collisionPadding={8} className={cx(panel, "flex max-h-[60vh] w-[min(340px,calc(100vw-16px))] flex-col p-1")}>
+          <div className={menuLabel}>{t("Corbeille")}</div>
           {trashed.length === 0 ? (
-            <p className="px-2 pb-3 pt-1 text-muted">La corbeille est vide.</p>
+            <p className="px-2 pb-3 pt-1 text-muted">{t("La corbeille est vide.")}</p>
           ) : (
             <div className="min-h-0 overflow-y-auto">
               {trashed.map((page) => (
-                <div
-                  key={page.id}
-                  className="flex h-8 cursor-pointer items-center gap-2 rounded px-2 hover:bg-hover"
-                  onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}
-                >
-                  <PageIcon page={page} />
-                  <span className={cx("min-w-0 flex-1 truncate", !page.title && "text-faint")}>{page.title || "Sans titre"}</span>
-                  {page.databaseId && pages[page.databaseId] && (
-                    <span className="max-w-[40%] shrink-0 truncate text-xs text-faint">
-                      {pages[page.databaseId]!.title || "Sans titre"}
-                    </span>
-                  )}
-                  <IconButton
-                    label="Restaurer"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      mutate([{ type: "page.restore", id: page.id }]);
-                    }}
+                <div key={page.id} className={cx("rounded", confirming === page.id && "bg-hover")}>
+                  <div
+                    className="flex h-8 cursor-pointer items-center gap-2 rounded px-2 hover:bg-hover"
+                    onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}
                   >
-                    <RotateCcw className="size-3.5" />
-                  </IconButton>
+                    <PageIcon page={page} />
+                    <span className={cx("min-w-0 flex-1 truncate", !page.title && "text-faint")}>{page.title || t("Sans titre")}</span>
+                    {page.databaseId && <OriginLabel databaseId={page.databaseId} />}
+                    {canEdit && (
+                      <span className="flex flex-none items-center" onClick={(event) => event.stopPropagation()}>
+                        <IconButton label={t("Restaurer")} onClick={() => mutate([{ type: "page.restore", id: page.id }])}>
+                          <RotateCcw className="size-3.5" />
+                        </IconButton>
+                        <IconButton label={t("Supprimer définitivement")} onClick={() => setConfirming(confirming === page.id ? null : page.id)}>
+                          <X className="size-4" />
+                        </IconButton>
+                      </span>
+                    )}
+                  </div>
+                  {confirming === page.id && (
+                    <div className="flex items-center gap-1.5 px-2 pb-1.5 pt-0.5">
+                      <span className="min-w-0 flex-1 text-xs text-muted">{t("Suppression définitive, avec tout son contenu.")}</span>
+                      <button type="button" className="h-6 flex-none rounded px-2 text-xs text-muted hover:bg-active" onClick={() => setConfirming(null)}>
+                        {t("Annuler")}
+                      </button>
+                      <button
+                        type="button"
+                        className="h-6 flex-none rounded bg-danger px-2 text-xs font-medium text-white hover:brightness-110"
+                        onClick={() => {
+                          setConfirming(null);
+                          if (mutate([{ type: "page.delete", id: page.id }]) && page.id === activeId) void navigate({ to: "/" });
+                        }}
+                      >
+                        {t("Supprimer")}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -323,87 +563,5 @@ function Trash() {
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
-  );
-}
-
-const roleLabels: Record<Member["role"], string> = {
-  owner: "Propriétaire",
-  admin: "Administrateur",
-  member: "Membre",
-  guest: "Invité",
-};
-
-function MembersDialog({ open, onOpenChange }: { open: boolean; onOpenChange(open: boolean): void }) {
-  const workspace = useStore((state) => state.workspace)!;
-  const members = useStore((state) => state.members);
-  const [link, setLink] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const canInvite = workspace.role === "owner" || workspace.role === "admin";
-
-  useEffect(() => {
-    if (!open) {
-      setLink(null);
-      setCopied(false);
-    }
-  }, [open]);
-
-  const createLink = async () => {
-    try {
-      const { token } = await api<{ token: string }>("POST", `/api/workspaces/${workspace.id}/invites`, {});
-      setLink(`${window.location.origin}/invite/${token}`);
-    } catch (error) {
-      notify(error instanceof Error ? error.message : "Impossible de créer l'invitation.");
-    }
-  };
-
-  return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fade-in fixed inset-0 z-40 bg-black/30" />
-        <Dialog.Content className={cx(panel, "fixed left-1/2 top-[18vh] w-[min(460px,calc(100vw-32px))] -translate-x-1/2 p-5")}>
-          <Dialog.Title className="text-base font-semibold">Membres de {workspace.name}</Dialog.Title>
-          <Dialog.Description className="mt-1 text-muted">
-            Toute personne disposant d'un lien d'invitation peut créer son compte et rejoindre l'espace.
-          </Dialog.Description>
-          <ul className="mt-4 max-h-56 space-y-1 overflow-y-auto">
-            {Object.values(members).map((member) => (
-              <li key={member.userId} className="flex items-center gap-2.5 py-1">
-                <Avatar id={member.userId} name={member.name} size={26} />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate">{member.name}</div>
-                  <div className="truncate text-xs text-muted">{member.email}</div>
-                </div>
-                <span className="text-xs text-muted">{roleLabels[member.role]}</span>
-              </li>
-            ))}
-          </ul>
-          {canInvite && (
-            <div className="mt-4 border-t border-line pt-4">
-              {link ? (
-                <div className="flex gap-2">
-                  <TextInput readOnly value={link} onFocus={(event) => event.target.select()} aria-label="Lien d'invitation" />
-                  <Button
-                    variant="primary"
-                    className="h-9 flex-none"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(link);
-                      setCopied(true);
-                    }}
-                  >
-                    {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
-                    {copied ? "Copié" : "Copier"}
-                  </Button>
-                </div>
-              ) : (
-                <Button variant="outline" className="w-full" onClick={() => void createLink()}>
-                  <UserPlus className="size-4" /> Créer un lien d'invitation
-                </Button>
-              )}
-              {link && <p className="mt-2 text-xs text-muted">Ce lien est valable 7 jours.</p>}
-            </div>
-          )}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
   );
 }

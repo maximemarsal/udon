@@ -1,3 +1,5 @@
+import { t, translateRemote } from "../i18n";
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -12,21 +14,21 @@ export class ApiError extends Error {
 /** Thrown when the server could not be reached at all. */
 export class NetworkError extends Error {
   constructor() {
-    super("Serveur injoignable.");
+    super(t("Serveur injoignable."));
     this.name = "NetworkError";
   }
 }
 
 const authMessages: Record<string, string> = {
-  INVALID_EMAIL_OR_PASSWORD: "Adresse e-mail ou mot de passe incorrect.",
-  USER_ALREADY_EXISTS: "Un compte existe déjà avec cette adresse e-mail.",
-  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: "Un compte existe déjà avec cette adresse e-mail.",
-  PASSWORD_TOO_SHORT: "Le mot de passe doit contenir au moins 8 caractères.",
-  INVALID_EMAIL: "Cette adresse e-mail n'est pas valide.",
+  INVALID_EMAIL_OR_PASSWORD: t("Adresse e-mail ou mot de passe incorrect."),
+  USER_ALREADY_EXISTS: t("Un compte existe déjà avec cette adresse e-mail."),
+  USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: t("Un compte existe déjà avec cette adresse e-mail."),
+  PASSWORD_TOO_SHORT: t("Le mot de passe doit contenir au moins 8 caractères."),
+  INVALID_EMAIL: t("Cette adresse e-mail n'est pas valide."),
 };
 
 export async function api<T>(
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "DELETE",
   url: string,
   body?: unknown,
   headers: Record<string, string> = {},
@@ -52,7 +54,7 @@ export async function api<T>(
   if (!response.ok) {
     const payload = (data ?? {}) as { error?: string; message?: string; code?: string };
     const message =
-      (payload.code && authMessages[payload.code]) || payload.error || payload.message || `Erreur ${response.status}`;
+      (payload.code && authMessages[payload.code]) || (payload.error && translateRemote(payload.error)) || payload.message || t("Erreur {status}", { status: response.status });
     throw new ApiError(response.status, message, payload.code);
   }
   return data as T;

@@ -1,6 +1,7 @@
 import clsx, { type ClassValue } from "clsx";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
-import { colorOf } from "./lib/collab";
+import { t } from "./i18n";
+import { colorOf } from "./lib/collab-state";
 import { useStore } from "./lib/store";
 
 export const cx = (...values: ClassValue[]) => clsx(values);
@@ -92,7 +93,7 @@ export function Spinner({ className }: { className?: string }) {
   return (
     <span
       className={cx("inline-block size-4 animate-spin rounded-full border-2 border-line-strong border-t-muted", className)}
-      aria-label="Chargement"
+      aria-label={t("Chargement")}
     />
   );
 }

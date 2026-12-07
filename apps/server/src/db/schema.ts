@@ -1,8 +1,10 @@
-import type { Page, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
+import { sql } from "drizzle-orm";
+import type { CommentMention, Page, PageAccess, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
 import {
   bigint,
   bigserial,
   boolean,
+  integer,
   customType,
   index,
   jsonb,
@@ -10,6 +12,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 
@@ -103,6 +106,12 @@ export const invites = pgTable("invites", {
   createdBy: text("created_by").notNull(),
   createdAt: timestamptz("created_at").notNull().defaultNow(),
   expiresAt: timestamptz("expires_at").notNull(),
+  /** A guest invitation opens one page only. */
+  pageId: uuid("page_id"),
+  /** When set, the link works once. */
+  singleUse: boolean("single_use").notNull().default(false),
+  usedAt: timestamptz("used_at"),
+  revokedAt: timestamptz("revoked_at"),
 });
 
 // --- Content ------------------------------------------------------------------
@@ -120,6 +129,9 @@ export const pages = pgTable(
     kind: text("kind").$type<Page["kind"]>().notNull(),
     title: text("title").notNull().default(""),
     icon: text("icon"),
+    cover: text("cover"),
+    /** Sharing settings; null inherits from the parent. */
+    access: jsonb("access").$type<PageAccess>(),
     props: jsonb("props").$type<Record<string, PropValue>>().notNull().default({}),
     position: text("position").notNull(),
     createdAt: timestamptz("created_at").notNull(),
@@ -132,6 +144,11 @@ export const pages = pgTable(
   (table) => [
     index("pages_workspace_tree_idx").on(table.workspaceId, table.parentId),
     index("pages_database_idx").on(table.databaseId),
+    // Every anonymous visit of a public link looks its page up by token. A token names one page:
+    // sharing settings refuse one already in use, and this makes it a guarantee.
+    uniqueIndex("pages_public_token_idx")
+      .on(sql`(${table.access}->>'publicToken')`)
+      .where(sql`(${table.access}->>'publicToken') is not null`),
   ],
 );
 
@@ -164,6 +181,8 @@ export const views = pgTable(
     databaseId: uuid("database_id")
       .notNull()
       .references(() => pages.id, { onDelete: "cascade" }),
+    /** The linked block the view belongs to, or null for a view of the database itself. */
+    linkId: uuid("link_id"),
     name: text("name").notNull(),
     type: text("type").notNull(),
     config: jsonb("config").$type<ViewConfig>().notNull().default({}),
@@ -179,8 +198,91 @@ export const pageDocs = pgTable("page_docs", {
     .primaryKey()
     .references(() => pages.id, { onDelete: "cascade" }),
   state: bytea("state").notNull(),
+  /** Plain text of the body, kept for search. */
+  text: text("text").notNull().default(""),
   updatedAt: timestamptz("updated_at").notNull().defaultNow(),
 });
+
+/** Saved states of a page body, for history and restoration. */
+export const pageVersions = pgTable(
+  "page_versions",
+  {
+    id: uuid("id").primaryKey(),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    state: bytea("state").notNull(),
+    title: text("title").notNull().default(""),
+    createdBy: text("created_by"),
+    /** Ids of everyone who wrote in the page since the version before. */
+    contributors: jsonb("contributors").$type<string[]>().notNull().default([]),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("page_versions_page_idx").on(table.pageId, table.createdAt)],
+);
+
+/** Uploaded files. The bytes live on disk under the data folder, named by id. */
+export const files = pgTable(
+  "files",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    mime: text("mime").notNull(),
+    size: integer("size").notNull(),
+    createdBy: text("created_by").notNull(),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("files_workspace_idx").on(table.workspaceId)],
+);
+
+export const comments = pgTable(
+  "comments",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    /** Id of the first comment of the discussion (its own id for that first comment). */
+    threadId: uuid("thread_id").notNull(),
+    authorId: text("author_id").notNull(),
+    body: text("body").notNull(),
+    /** People named in the body: which part of it stands for whom. */
+    mentions: jsonb("mentions").$type<CommentMention[]>().notNull().default([]),
+    quote: text("quote"),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+    editedAt: timestamptz("edited_at"),
+    resolvedAt: timestamptz("resolved_at"),
+  },
+  (table) => [index("comments_page_idx").on(table.pageId, table.createdAt), index("comments_thread_idx").on(table.threadId)],
+);
+
+export const notifications = pgTable(
+  "notifications",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    /** Who receives it. */
+    userId: text("user_id").notNull(),
+    actorId: text("actor_id").notNull(),
+    kind: text("kind").notNull(),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    commentId: uuid("comment_id"),
+    excerpt: text("excerpt").notNull().default(""),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+    readAt: timestamptz("read_at"),
+  },
+  (table) => [index("notifications_user_idx").on(table.userId, table.createdAt)],
+);
 
 /**
  * Append-only journal of every record change, in commit order per workspace.

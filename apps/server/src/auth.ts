@@ -21,6 +21,12 @@ export function isTrustedOrigin(headers: Headers, appUrl: string | null): boolea
   return Boolean(host) && (origin === `http://${host}` || origin === `https://${host}`);
 }
 
+/**
+ * Header in which the server writes the address a request comes from, for sign-in rate limiting.
+ * It never comes from the client: `clientAddress` in app.ts overwrites whatever was sent.
+ */
+export const CLIENT_IP_HEADER = "x-client-ip";
+
 export function createAuth(db: Db, options: { secret: string; appUrl: string | null }) {
   return betterAuth({
     secret: options.secret,
@@ -29,6 +35,7 @@ export function createAuth(db: Db, options: { secret: string; appUrl: string | n
     emailAndPassword: { enabled: true, minPasswordLength: 8 },
     session: { expiresIn: 60 * 60 * 24 * 30, updateAge: 60 * 60 * 24 },
     trustedOrigins: (request) => (options.appUrl ? [options.appUrl] : sameHostOrigins(request)),
+    advanced: { ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] } },
     telemetry: { enabled: false },
   });
 }

@@ -1,26 +1,34 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { APP_NAME, newId, positionBetween, txSchema, type ID, type Role } from "@app/shared";
+import { APP_NAME, newId, positionBetween, type Role } from "@app/shared";
+import { txSchema } from "@app/shared/schema";
+import type { HttpBindings } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { setCookie } from "hono/cookie";
 import { z } from "zod";
-import { getSessionUser, isTrustedOrigin, type Auth } from "./auth";
+import { CLIENT_IP_HEADER, isTrustedOrigin, type Auth } from "./auth";
+import type { Collab } from "./collab";
 import type { Config } from "./config";
-import type { Db } from "./db";
-import { invites, members, workspaces } from "./db/schema";
+import type { Db, DbTx } from "./db";
+import { invites, members, pages, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
+import { registerFeatures } from "./features";
+import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
-import { canRead, pageAccess, workspaceAccess } from "./permissions";
-import { databaseSnapshot, executeTx, listMembers, trashedPages, workspaceSnapshot } from "./store";
+import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
+import { databaseSnapshot, executeAsServer, executeTx, listMembers, readGrantOps, trashedPages, unnameOps, workspaceSnapshot } from "./store";
 
 export interface Deps {
   db: Db;
   auth: Auth;
   hub: Hub;
-  config: Pick<Config, "webDist" | "appUrl">;
+  /** The live page bodies, for features that read or rewrite a document (history). */
+  collab: Pick<Collab, "hocuspocus">;
+  config: Pick<Config, "webDist" | "appUrl"> & { dataDir: string | null; trustProxy?: boolean };
 }
 
 const uuid = z.uuid();
@@ -28,25 +36,31 @@ const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** Largest request body accepted. A transaction of ordinary edits is a few kilobytes. */
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+/**
+ * Cookie that lets the anonymous reader of a public page load the files it shows.
+ * It is only sent to the file routes, and the browser never exposes it to scripts.
+ */
+export const PUBLIC_COOKIE = "public_token";
+const PUBLIC_COOKIE_MAX_AGE = 24 * 60 * 60;
 
-function param(c: Context, name: string): ID {
-  const parsed = uuid.safeParse(c.req.param(name));
-  if (!parsed.success) throw new ApiError(404, "Introuvable.");
-  return parsed.data;
-}
+/** An invitation still works while it is not expired, not revoked, and not used up. */
+const usableInvites = () =>
+  and(gt(invites.expiresAt, new Date()), isNull(invites.revokedAt), sql`not (${invites.singleUse} and ${invites.usedAt} is not null)`);
 
-async function body<T>(c: Context, schema: z.ZodType<T>): Promise<T> {
-  const parsed = schema.safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) throw new ApiError(400, "Requête invalide.");
-  return parsed.data;
-}
-
-export async function findValidInvite(db: Db, token: string) {
+export async function findValidInvite(db: Db | DbTx, token: string) {
   const [row] = await db
-    .select({ token: invites.token, workspaceId: invites.workspaceId, role: invites.role, workspaceName: workspaces.name })
+    .select({
+      token: invites.token,
+      workspaceId: invites.workspaceId,
+      role: invites.role,
+      pageId: invites.pageId,
+      singleUse: invites.singleUse,
+      createdBy: invites.createdBy,
+      workspaceName: workspaces.name,
+    })
     .from(invites)
     .innerJoin(workspaces, eq(workspaces.id, invites.workspaceId))
-    .where(and(eq(invites.token, token), gt(invites.expiresAt, new Date())))
+    .where(and(eq(invites.token, token), usableInvites()))
     .limit(1);
   return row ?? null;
 }
@@ -56,15 +70,22 @@ async function hasWorkspace(db: Db): Promise<boolean> {
   return Boolean(row);
 }
 
+/**
+ * The address a request comes from, for rate limiting. Headers are written by whoever sends the
+ * request, so they count only when the operator says a reverse proxy stands in front, and then
+ * only the last entry of `X-Forwarded-For`: the one that proxy added itself.
+ */
+function clientAddress(c: Context, trustProxy: boolean): string | null {
+  if (trustProxy) {
+    const forwarded = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim();
+    if (forwarded) return forwarded;
+  }
+  return (c.env as Partial<HttpBindings> | undefined)?.incoming?.socket.remoteAddress ?? null;
+}
+
 export function createApp(deps: Deps): Hono {
   const { db, auth, hub } = deps;
   const app = new Hono();
-
-  const requireUser = async (c: Context) => {
-    const user = await getSessionUser(auth, c.req.raw.headers);
-    if (!user) throw new ApiError(401, "Connexion requise.");
-    return user;
-  };
 
   app.onError((error, c) => {
     if (error instanceof ApiError) return c.json({ error: error.message }, error.status);
@@ -78,15 +99,14 @@ export function createApp(deps: Deps): Hono {
     }
     await next();
   });
-  app.use(
-    "/api/*",
-    bodyLimit({
-      maxSize: MAX_BODY_BYTES,
-      onError: () => {
-        throw new ApiError(413, "Requête trop volumineuse.");
-      },
-    }),
-  );
+  const limitBody = bodyLimit({
+    maxSize: MAX_BODY_BYTES,
+    onError: () => {
+      throw new ApiError(413, "Requête trop volumineuse.");
+    },
+  });
+  // File uploads carry their own, larger limit.
+  app.use("/api/*", (c, next) => (/^\/api\/workspaces\/[^/]+\/files$/.test(c.req.path) ? next() : limitBody(c, next)));
 
   app.get("/api/health", (c) => c.json({ ok: true }));
 
@@ -103,10 +123,17 @@ export function createApp(deps: Deps): Hono {
     await next();
   });
 
-  app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
+  app.on(["GET", "POST"], "/api/auth/*", (c) => {
+    // The authentication library limits attempts per address: give it the real one, never the client's claim.
+    const headers = new Headers(c.req.raw.headers);
+    const address = clientAddress(c, deps.config.trustProxy ?? false);
+    if (address) headers.set(CLIENT_IP_HEADER, address);
+    else headers.delete(CLIENT_IP_HEADER);
+    return auth.handler(new Request(c.req.raw, { headers }));
+  });
 
   app.get("/api/me", async (c) => {
-    const user = await requireUser(c);
+    const user = await requireUser(deps, c);
     const rows = await db
       .select({ id: workspaces.id, name: workspaces.name, role: members.role })
       .from(members)
@@ -120,8 +147,8 @@ export function createApp(deps: Deps): Hono {
 
   // First run: the first account creates the workspace and owns it.
   app.post("/api/setup", async (c) => {
-    const user = await requireUser(c);
-    const input = await body(c, z.object({ workspaceName: z.string().trim().min(1).max(100) }));
+    const user = await requireUser(deps, c);
+    const input = await jsonBody(c, z.object({ workspaceName: z.string().trim().min(1).max(100) }));
     const workspaceId = newId();
     await db.transaction(async (trx) => {
       await trx.execute(sql`select pg_advisory_xact_lock(1)`);
@@ -148,81 +175,212 @@ export function createApp(deps: Deps): Hono {
     return c.json({ workspace: { id: workspaceId, name: input.workspaceName, role: "owner" as Role } });
   });
 
+  const requireMember = async (c: Context) => {
+    const user = await requireUser(deps, c);
+    const workspaceId = idParam(c, "workspaceId");
+    const role = await memberRole(db, user.id, workspaceId);
+    if (!role) throw new ApiError(404, "Espace introuvable.");
+    return { user, workspaceId, role };
+  };
+
+  const requireAdmin = async (c: Context) => {
+    const found = await requireMember(c);
+    if (!isAdmin(found.role)) throw new ApiError(403, "Seuls les administrateurs gèrent les membres et les invitations.");
+    return found;
+  };
+
+  // An invitation makes a member, or a guest who sees only the page it names.
   app.post("/api/workspaces/:workspaceId/invites", async (c) => {
-    const user = await requireUser(c);
-    const workspaceId = param(c, "workspaceId");
-    if ((await workspaceAccess(db, user.id, workspaceId)) !== "admin") {
-      throw new ApiError(403, "Seuls les administrateurs peuvent inviter.");
+    const { user, workspaceId } = await requireAdmin(c);
+    const input = await jsonBody(
+      c,
+      z.object({
+        role: z.enum(["member", "guest"]).default("member"),
+        pageId: uuid.nullable().default(null),
+        singleUse: z.boolean().default(false),
+      }),
+      {},
+    );
+    if (input.role === "guest" && !input.pageId) throw new ApiError(400, "Une invitation d'invité doit désigner une page.");
+    if (input.pageId) {
+      const [page] = await db
+        .select({ databaseId: pages.databaseId })
+        .from(pages)
+        .where(and(eq(pages.id, input.pageId), eq(pages.workspaceId, workspaceId)))
+        .limit(1);
+      if (!page) throw new ApiError(404, "Page introuvable.");
+      if (page.databaseId) throw new ApiError(400, "Une ligne se partage par sa base de données.");
     }
     const token = randomBytes(24).toString("base64url");
-    await db.insert(invites).values({
-      token,
-      workspaceId,
-      role: "member",
-      createdBy: user.id,
-      expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+    const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
+    await db.insert(invites).values({ token, workspaceId, role: input.role, pageId: input.pageId, singleUse: input.singleUse, createdBy: user.id, expiresAt });
+    return c.json({ token, expiresAt: expiresAt.toISOString() });
+  });
+
+  // Invitations that still work, with their links: an administrator can copy one again or revoke it.
+  app.get("/api/workspaces/:workspaceId/invites", async (c) => {
+    const { workspaceId } = await requireAdmin(c);
+    const rows = await db
+      .select({
+        token: invites.token,
+        role: invites.role,
+        pageId: invites.pageId,
+        pageTitle: pages.title,
+        singleUse: invites.singleUse,
+        createdAt: invites.createdAt,
+        expiresAt: invites.expiresAt,
+      })
+      .from(invites)
+      .leftJoin(pages, eq(pages.id, invites.pageId))
+      .where(and(eq(invites.workspaceId, workspaceId), usableInvites()))
+      .orderBy(invites.createdAt);
+    return c.json({
+      invites: rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString(), expiresAt: row.expiresAt.toISOString() })),
     });
-    return c.json({ token });
+  });
+
+  app.delete("/api/workspaces/:workspaceId/invites/:token", async (c) => {
+    const { workspaceId } = await requireAdmin(c);
+    await db
+      .update(invites)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(invites.token, c.req.param("token")), eq(invites.workspaceId, workspaceId), isNull(invites.revokedAt)));
+    return c.json({ ok: true });
   });
 
   app.get("/api/invites/:token", async (c) => {
     const invite = await findValidInvite(db, c.req.param("token"));
     if (!invite) throw new ApiError(404, "Invitation invalide ou expirée.");
-    return c.json({ workspaceName: invite.workspaceName });
+    const [page] = invite.pageId ? await db.select({ title: pages.title }).from(pages).where(eq(pages.id, invite.pageId)).limit(1) : [];
+    return c.json({ workspaceName: invite.workspaceName, role: invite.role as Role, pageId: invite.pageId, pageTitle: page?.title ?? null });
   });
 
   app.post("/api/invites/:token/accept", async (c) => {
-    const user = await requireUser(c);
-    const invite = await findValidInvite(db, c.req.param("token"));
+    const user = await requireUser(deps, c);
+    const token = c.req.param("token");
+    // Read once to know which workspace to lock, and again under the lock, which decides.
+    const invite = await findValidInvite(db, token);
     if (!invite) throw new ApiError(404, "Invitation invalide ou expirée.");
-    await db
-      .insert(members)
-      .values({ workspaceId: invite.workspaceId, userId: user.id, role: invite.role })
-      .onConflictDoNothing();
-    return c.json({ workspaceId: invite.workspaceId });
+    // Joining and opening the page happen together or not at all, in the name of whoever invited:
+    // their own rights are not asked for, they may have left since.
+    await executeAsServer(db, hub, invite.createdBy, invite.workspaceId, async (trx) => {
+      // Transactions of a workspace run one at a time: two people cannot use a single-use invitation at once.
+      if (!(await findValidInvite(trx, token))) throw new ApiError(404, "Invitation invalide ou expirée.");
+      // Someone already in the workspace keeps their role: an invitation never demotes.
+      await trx.insert(members).values({ workspaceId: invite.workspaceId, userId: user.id, role: invite.role }).onConflictDoNothing();
+      if (invite.singleUse) await trx.update(invites).set({ usedAt: new Date() }).where(eq(invites.token, token));
+      return invite.pageId ? readGrantOps(trx, { workspaceId: invite.workspaceId, id: invite.pageId }, user.id) : [];
+    });
+    // Everyone reloads the list of people, which the journal does not carry.
+    void hub.accessChanged(invite.workspaceId);
+    return c.json({ workspaceId: invite.workspaceId, pageId: invite.pageId });
   });
 
   app.get("/api/workspaces/:workspaceId/snapshot", async (c) => {
-    const user = await requireUser(c);
-    const workspaceId = param(c, "workspaceId");
-    if (!canRead(await workspaceAccess(db, user.id, workspaceId))) throw new ApiError(404, "Espace introuvable.");
-    return c.json(await workspaceSnapshot(db, workspaceId));
+    const { user, workspaceId, role } = await requireMember(c);
+    return c.json(await workspaceSnapshot(db, workspaceId, { userId: user.id, role }));
   });
 
   app.get("/api/workspaces/:workspaceId/members", async (c) => {
-    const user = await requireUser(c);
-    const workspaceId = param(c, "workspaceId");
-    if (!canRead(await workspaceAccess(db, user.id, workspaceId))) throw new ApiError(404, "Espace introuvable.");
-    return c.json({ members: await listMembers(db, workspaceId) });
+    const { user, workspaceId, role } = await requireMember(c);
+    return c.json({ members: await listMembers(db, workspaceId, { userId: user.id, role }) });
   });
 
+  /**
+   * Gives someone a role, or removes them when `nextRole` is null. Owners decide about owners;
+   * administrators about everybody else. It runs as a transaction of the workspace, which makes
+   * the count of owners reliable (a workspace never ends up without one) and puts what a removal
+   * changes in the sharing settings in the journal, where every client finds it.
+   */
+  const changeMember = async (c: Context, nextRole: Role | null) => {
+    const user = await requireUser(deps, c);
+    const workspaceId = idParam(c, "workspaceId");
+    const targetId = c.req.param("userId") ?? "";
+    const prepare = async (trx: DbTx) => {
+      const actorRole = await memberRole(trx, user.id, workspaceId);
+      if (!actorRole) throw new ApiError(404, "Espace introuvable.");
+      const leaving = nextRole === null && targetId === user.id;
+      if (!isAdmin(actorRole) && !leaving) throw new ApiError(403, "Seuls les administrateurs gèrent les membres et les invitations.");
+      const targetRole = await memberRole(trx, targetId, workspaceId);
+      if (!targetRole) throw new ApiError(404, "Cette personne ne fait pas partie de l'espace.");
+      if ((targetRole === "owner" || nextRole === "owner") && actorRole !== "owner") {
+        throw new ApiError(403, "Seul un propriétaire peut modifier le rôle d'un propriétaire.");
+      }
+      if (targetRole === "owner" && nextRole !== "owner") {
+        const owners = await trx.select({ userId: members.userId }).from(members).where(and(eq(members.workspaceId, workspaceId), eq(members.role, "owner")));
+        if (owners.length <= 1) throw new ApiError(409, "L'espace doit garder au moins un propriétaire.");
+      }
+      const target = and(eq(members.workspaceId, workspaceId), eq(members.userId, targetId));
+      if (nextRole) {
+        await trx.update(members).set({ role: nextRole }).where(target);
+        return [];
+      }
+      await trx.delete(members).where(target);
+      // Their name leaves every sharing setting too: invited again later, they start from nothing.
+      return unnameOps(trx, workspaceId, targetId);
+    };
+    // Someone removed is not sent what their removal changes.
+    await executeAsServer(db, hub, user.id, workspaceId, prepare, { unseenBy: nextRole ? undefined : targetId });
+    // Everyone reloads the list of people, and the person concerned what they may now see.
+    void hub.accessChanged(workspaceId);
+    return c.json({ ok: true });
+  };
+
+  app.post("/api/workspaces/:workspaceId/members/:userId", async (c) => {
+    const input = await jsonBody(c, z.object({ role: z.enum(["owner", "admin", "member", "guest"]) }));
+    return changeMember(c, input.role);
+  });
+
+  // Removing someone from the workspace; anyone may also leave by removing themselves.
+  app.delete("/api/workspaces/:workspaceId/members/:userId", (c) => changeMember(c, null));
+
   app.get("/api/workspaces/:workspaceId/trash", async (c) => {
-    const user = await requireUser(c);
-    const workspaceId = param(c, "workspaceId");
-    if (!canRead(await workspaceAccess(db, user.id, workspaceId))) throw new ApiError(404, "Espace introuvable.");
-    return c.json({ pages: await trashedPages(db, workspaceId) });
+    const { user, workspaceId } = await requireMember(c);
+    return c.json({ pages: await trashedPages(db, workspaceId, user.id) });
+  });
+
+  // A public link: the page it names and nothing else, readable without an account.
+  app.get("/api/public/:token", async (c) => {
+    const token = c.req.param("token");
+    const page = await findPublicPage(db, token);
+    if (!page) throw new ApiError(404, "Page introuvable.");
+    setCookie(c, PUBLIC_COOKIE, token, {
+      path: "/api/files",
+      httpOnly: true,
+      sameSite: "Lax",
+      secure: new URL(c.req.url).protocol === "https:" || c.req.header("x-forwarded-proto") === "https",
+      maxAge: PUBLIC_COOKIE_MAX_AGE,
+    });
+    c.header("cache-control", "no-store");
+    c.header("referrer-policy", "no-referrer");
+    // Only what the page shows leaves: no sharing settings, no people, no position in the workspace.
+    return c.json({
+      page: { id: page.id, kind: page.kind, title: page.title, icon: page.icon, cover: page.cover, updatedAt: page.updatedAt },
+    });
   });
 
   app.get("/api/databases/:databaseId/snapshot", async (c) => {
-    const user = await requireUser(c);
-    const found = await pageAccess(db, user.id, param(c, "databaseId"));
+    const user = await requireUser(deps, c);
+    const found = await pageAccess(db, user.id, idParam(c, "databaseId"));
     if (!found || !canRead(found.access) || found.page.kind !== "database") throw new ApiError(404, "Base introuvable.");
     return c.json(await databaseSnapshot(db, found.page));
   });
 
   app.get("/api/pages/:pageId", async (c) => {
-    const user = await requireUser(c);
-    const found = await pageAccess(db, user.id, param(c, "pageId"));
+    const user = await requireUser(deps, c);
+    const found = await pageAccess(db, user.id, idParam(c, "pageId"));
     if (!found || !canRead(found.access)) throw new ApiError(404, "Page introuvable.");
     return c.json({ page: found.page });
   });
 
   app.post("/api/tx", async (c) => {
-    const user = await requireUser(c);
+    const user = await requireUser(deps, c);
     const parsed = txSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "Transaction invalide.");
     return c.json(await executeTx(db, hub, user.id, parsed.data));
   });
+
+  registerFeatures(app, deps);
 
   app.all("/api/*", () => {
     throw new ApiError(404, "Introuvable.");

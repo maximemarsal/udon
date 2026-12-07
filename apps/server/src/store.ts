@@ -3,8 +3,10 @@ import {
   channelOfPage,
   databaseChannel,
   emptyRecords,
+  newId,
   OpError,
   referencedIds,
+  resolveAccess,
   type Change,
   type DatabaseSnapshot,
   type EntityName,
@@ -19,15 +21,31 @@ import {
   type Tx,
   type View,
   type WorkspaceSnapshot,
+  writeTargets,
 } from "@app/shared";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db, DbTx } from "./db";
 import { changes, members, pages, properties, user, views } from "./db/schema";
 import { ApiError } from "./errors";
-import type { Hub } from "./hub";
+import type { AccessScope, Hub, Visibility } from "./hub";
 import { fromPage, toPage, toProperty, toView } from "./mapping";
-import { canWrite, workspaceAccess } from "./permissions";
+import {
+  accessOf,
+  canRead,
+  canWrite,
+  filterReadable,
+  loadChains,
+  memberRole,
+  MIN_PUBLIC_TOKEN_LENGTH,
+  pageAccess,
+  publicTokenIs,
+  readablePages,
+  type ChainNode,
+  type Chains,
+} from "./permissions";
 
+/** Enforced when rows are added; the client holds a whole database in memory. */
 const MAX_ROWS_PER_DATABASE = 20_000;
 const MAX_TRASH_LISTED = 500;
 export const MAX_CATCH_UP = 2_000;
@@ -41,12 +59,16 @@ async function loadRecords(trx: DbTx, workspaceId: ID, ops: Op[]): Promise<Recor
   const propertyIds = new Set<ID>();
   const viewIds = new Set<ID>();
   const walkUp = new Set<ID>();
+  const allRowsOf = new Set<ID>();
+  const allRowsOfProperty = new Set<ID>();
   for (const op of ops) {
     const refs = referencedIds(op);
     refs.pages.forEach((id) => pageIds.add(id));
     refs.properties.forEach((id) => propertyIds.add(id));
     refs.views.forEach((id) => viewIds.add(id));
     refs.ancestorsOf.forEach((id) => walkUp.add(id));
+    refs.rowsOfDatabase.forEach((id) => allRowsOf.add(id));
+    refs.rowsOfProperty.forEach((id) => allRowsOfProperty.add(id));
   }
 
   const loadPages = async (ids: ID[]) => {
@@ -110,6 +132,24 @@ async function loadRecords(trx: DbTx, workspaceId: ID, ops: Op[]): Promise<Recor
     for (const row of viewRows) records.views[row.id] = toView(row);
   }
 
+  // Operations that rewrite a whole column (a change of type, a deleted option) need every row.
+  for (const propertyId of allRowsOfProperty) {
+    const property = records.properties[propertyId];
+    if (property) allRowsOf.add(property.databaseId);
+  }
+  for (const databaseId of allRowsOf) {
+    const rows = await trx
+      .select()
+      .from(pages)
+      .where(and(eq(pages.workspaceId, workspaceId), eq(pages.databaseId, databaseId)))
+      .limit(MAX_ROWS_PER_DATABASE + 1);
+    // Rewriting only some of the rows would leave the others wrong without anyone knowing.
+    if (rows.length > MAX_ROWS_PER_DATABASE) {
+      throw new ApiError(413, `Cette base compte plus de ${MAX_ROWS_PER_DATABASE} lignes : la modification ne peut pas s'appliquer à toutes.`);
+    }
+    for (const row of rows) records.pages[row.id] ??= toPage(row);
+  }
+
   return records;
 }
 
@@ -119,109 +159,436 @@ interface JournalContext {
   actorId: ID;
 }
 
+/** A journal entry waiting for its sequence number. */
+type Entry = { channel: string; id: ID } & (
+  | { entity: "page"; op: "upsert"; record: Page }
+  | { entity: "property"; op: "upsert"; record: Property }
+  | { entity: "view"; op: "upsert"; record: View }
+  | { entity: EntityName; op: "delete"; record: null }
+);
+
+function numbered(entry: Entry, seq: number, ctx: Pick<Change, "workspaceId" | "txId" | "actorId">): Change {
+  const head = { workspaceId: ctx.workspaceId, txId: ctx.txId, actorId: ctx.actorId, seq, channel: entry.channel, id: entry.id };
+  if (entry.op === "delete") return { ...head, entity: entry.entity, op: "delete", record: null };
+  if (entry.entity === "page") return { ...head, entity: "page", op: "upsert", record: { ...entry.record, seq } };
+  if (entry.entity === "property") return { ...head, entity: "property", op: "upsert", record: { ...entry.record, seq } };
+  return { ...head, entity: "view", op: "upsert", record: { ...entry.record, seq } };
+}
+
+/** Rows per statement: the widest table has 17 columns, and Postgres takes at most 65 535 parameters. */
+const BATCH = 1_000;
+
+function batches<T>(items: T[]): T[][] {
+  const out: T[][] = [];
+  for (let offset = 0; offset < items.length; offset += BATCH) out.push(items.slice(offset, offset + BATCH));
+  return out;
+}
+
+/** Appends the entries to the journal, in order, and returns their sequence numbers. */
+async function journal(trx: DbTx, entries: Entry[], ctx: JournalContext): Promise<number[]> {
+  const seqs: number[] = [];
+  for (const batch of batches(entries)) {
+    const rows = await trx
+      .insert(changes)
+      .values(batch.map(({ channel, id, entity, op, record }) => ({ ...ctx, channel, entity, entityId: id, op, record })))
+      .returning({ seq: changes.seq });
+    // Postgres returns the rows of a multi-row insert in the order of its values.
+    seqs.push(...rows.map((row) => row.seq));
+  }
+  return seqs;
+}
+
+/**
+ * Writes records in batches, never outside the workspace of the transaction. Those it had loaded
+ * are updated in place; the others are new to it, and if one's id already exists anywhere, the
+ * insert is refused instead of overwriting.
+ */
+async function writeRecords<T extends typeof pages | typeof properties | typeof views>(
+  trx: DbTx,
+  table: T,
+  workspaceId: ID,
+  rows: { values: PgInsertValue<T>; loaded: boolean }[],
+): Promise<void> {
+  const columns = Object.entries(getTableColumns(table)).filter(([key]) => key !== "id");
+  // Each column takes the value proposed for its row.
+  const proposed = Object.fromEntries(columns.map(([key, column]) => [key, sql.raw(`excluded."${column.name}"`)])) as PgUpdateSetSource<T>;
+  for (const batch of batches(rows.filter((row) => row.loaded))) {
+    await trx
+      .insert(table)
+      .values(batch.map((row) => row.values))
+      .onConflictDoUpdate({ target: table.id, set: proposed, setWhere: eq(table.workspaceId, workspaceId) });
+  }
+  for (const batch of batches(rows.filter((row) => !row.loaded))) {
+    const inserted = await trx.insert(table).values(batch.map((row) => row.values)).onConflictDoNothing().returning({ id: table.id });
+    if (inserted.length < batch.length) throw new ApiError(409, "Cet identifiant est déjà utilisé.");
+  }
+}
+
 /** Writes every record that differs between `before` and `after`, and journals each write. */
 async function persistDiff(trx: DbTx, before: Records, after: Records, ctx: JournalContext): Promise<Change[]> {
-  const out: Change[] = [];
-
-  const journal = async (channel: string, entity: EntityName, id: ID, op: "upsert" | "delete", record: unknown) => {
-    const [row] = await trx
-      .insert(changes)
-      .values({ workspaceId: ctx.workspaceId, channel, entity, entityId: id, op, record, txId: ctx.txId, actorId: ctx.actorId })
-      .returning({ seq: changes.seq });
-    return row!.seq;
-  };
-  const base = { workspaceId: ctx.workspaceId, txId: ctx.txId, actorId: ctx.actorId };
-
-  // Writes never leave the workspace of the transaction. A record this workspace did not load is
-  // new to it: if its id already exists elsewhere, the insert is refused instead of overwriting.
-  const inWorkspace = (table: typeof pages | typeof properties | typeof views) => eq(table.workspaceId, ctx.workspaceId);
-  const taken = (inserted: unknown[]) => {
-    if (inserted.length === 0) throw new ApiError(409, "Cet identifiant est déjà utilisé.");
-  };
+  const entries: Entry[] = [];
+  const written = { pages: [] as Page[], properties: [] as Property[], views: [] as View[] };
+  const removed = { pages: [] as ID[], properties: [] as ID[], views: [] as ID[] };
+  /** Databases that gain rows, and so may reach their limit. */
+  const grown = new Set<ID>();
 
   for (const [id, page] of Object.entries(after.pages)) {
     const previous = before.pages[id];
     if (previous === page) continue;
     const channel = channelOfPage(page);
     // A page that changes container (page <-> database row) is announced on both sides.
-    const targets = previous && channelOfPage(previous) !== channel ? [channelOfPage(previous), channel] : [channel];
-    let seq = 0;
-    for (const target of targets) {
-      seq = await journal(target, "page", id, "upsert", page);
-      out.push({ ...base, seq, channel: target, id, entity: "page", op: "upsert", record: { ...page, seq } });
-    }
-    const values = fromPage(page, seq);
-    if (previous) await trx.update(pages).set(values).where(and(eq(pages.id, id), inWorkspace(pages)));
-    else taken(await trx.insert(pages).values(values).onConflictDoNothing().returning({ id: pages.id }));
+    if (previous && channelOfPage(previous) !== channel) entries.push({ channel: channelOfPage(previous), id, entity: "page", op: "upsert", record: page });
+    entries.push({ channel, id, entity: "page", op: "upsert", record: page });
+    written.pages.push(page);
+    if (page.databaseId && page.databaseId !== previous?.databaseId) grown.add(page.databaseId);
   }
-
+  for (const [id, page] of Object.entries(before.pages)) {
+    if (after.pages[id]) continue;
+    entries.push({ channel: channelOfPage(page), id, entity: "page", op: "delete", record: null });
+    removed.pages.push(id);
+  }
   for (const [id, property] of Object.entries(after.properties)) {
     if (before.properties[id] === property) continue;
-    const channel = databaseChannel(property.databaseId);
-    const seq = await journal(channel, "property", id, "upsert", property);
-    out.push({ ...base, seq, channel, id, entity: "property", op: "upsert", record: { ...property, seq } });
-    const values = { ...property, seq };
-    if (before.properties[id]) await trx.update(properties).set(values).where(and(eq(properties.id, id), inWorkspace(properties)));
-    else taken(await trx.insert(properties).values(values).onConflictDoNothing().returning({ id: properties.id }));
+    // Gone with its database in this same transaction.
+    if (!after.pages[property.databaseId] && before.pages[property.databaseId]) continue;
+    entries.push({ channel: databaseChannel(property.databaseId), id, entity: "property", op: "upsert", record: property });
+    written.properties.push(property);
   }
   for (const [id, property] of Object.entries(before.properties)) {
     if (after.properties[id]) continue;
-    const channel = databaseChannel(property.databaseId);
-    const seq = await journal(channel, "property", id, "delete", null);
-    out.push({ ...base, seq, channel, id, entity: "property", op: "delete", record: null });
-    await trx.delete(properties).where(and(eq(properties.id, id), inWorkspace(properties)));
+    entries.push({ channel: databaseChannel(property.databaseId), id, entity: "property", op: "delete", record: null });
+    removed.properties.push(id);
   }
-
   for (const [id, view] of Object.entries(after.views)) {
     if (before.views[id] === view) continue;
-    const channel = databaseChannel(view.databaseId);
-    const seq = await journal(channel, "view", id, "upsert", view);
-    out.push({ ...base, seq, channel, id, entity: "view", op: "upsert", record: { ...view, seq } });
-    const values = { ...view, seq };
-    if (before.views[id]) await trx.update(views).set(values).where(and(eq(views.id, id), inWorkspace(views)));
-    else taken(await trx.insert(views).values(values).onConflictDoNothing().returning({ id: views.id }));
+    entries.push({ channel: databaseChannel(view.databaseId), id, entity: "view", op: "upsert", record: view });
+    written.views.push(view);
   }
   for (const [id, view] of Object.entries(before.views)) {
     if (after.views[id]) continue;
-    const channel = databaseChannel(view.databaseId);
-    const seq = await journal(channel, "view", id, "delete", null);
-    out.push({ ...base, seq, channel, id, entity: "view", op: "delete", record: null });
-    await trx.delete(views).where(and(eq(views.id, id), inWorkspace(views)));
+    entries.push({ channel: databaseChannel(view.databaseId), id, entity: "view", op: "delete", record: null });
+    removed.views.push(id);
+  }
+
+  // The journal first: each record is stored with the sequence number of its last entry.
+  const seqs = await journal(trx, entries, ctx);
+  const out = entries.map((entry, index) => numbered(entry, seqs[index]!, ctx));
+  const seqOf = new Map(out.map((change) => [`${change.entity}:${change.id}`, change.seq]));
+  const seq = (entity: EntityName, id: ID) => seqOf.get(`${entity}:${id}`)!;
+
+  const { workspaceId } = ctx;
+  await writeRecords(trx, pages, workspaceId, written.pages.map((page) => ({ values: fromPage(page, seq("page", page.id)), loaded: page.id in before.pages })));
+  await writeRecords(trx, properties, workspaceId, written.properties.map((item) => ({ values: { ...item, seq: seq("property", item.id) }, loaded: item.id in before.properties })));
+  await writeRecords(trx, views, workspaceId, written.views.map((item) => ({ values: { ...item, seq: seq("view", item.id) }, loaded: item.id in before.views })));
+
+  for (const batch of batches(removed.views)) await trx.delete(views).where(and(eq(views.workspaceId, workspaceId), inArray(views.id, batch)));
+  for (const batch of batches(removed.properties)) {
+    await trx.delete(properties).where(and(eq(properties.workspaceId, workspaceId), inArray(properties.id, batch)));
+  }
+  // Everything inside a deleted page goes with it, whether or not this transaction had it loaded.
+  for (const batch of batches(removed.pages)) {
+    await trx.execute(sql`
+      with recursive subtree as (
+        select id from ${pages} where ${eq(pages.workspaceId, workspaceId)} and ${inArray(pages.id, batch)}
+        union
+        select child.id from ${pages} child join subtree on child.parent_id = subtree.id
+          where child.workspace_id = ${workspaceId}
+      )
+      delete from ${pages} where id in (select id from subtree)`);
+  }
+
+  if (grown.size > 0) {
+    const [full] = await trx
+      .select({ databaseId: pages.databaseId })
+      .from(pages)
+      .where(and(eq(pages.workspaceId, workspaceId), inArray(pages.databaseId, [...grown])))
+      .groupBy(pages.databaseId)
+      .having(sql`count(*) > ${MAX_ROWS_PER_DATABASE}`)
+      .limit(1);
+    if (full) throw new ApiError(413, `Une base de données ne peut pas dépasser ${MAX_ROWS_PER_DATABASE} lignes, corbeille comprise.`);
   }
 
   return out;
 }
 
 /**
- * Applies a client transaction: all operations succeed together or none does.
- * Transactions of one workspace run one at a time, so journal sequence order is commit order.
+ * Refuses the transaction unless its author may write everything it touches.
+ * Rights are those from before the transaction: an operation cannot grant itself what the next one
+ * needs. Pages created along the way inherit from where they are created.
+ * What the author may not even read is reported exactly like something that does not exist.
  */
-export async function executeTx(db: Db, hub: Hub, userId: ID, tx: Tx): Promise<{ seq: number; changes: Change[] }> {
-  if (!canWrite(await workspaceAccess(db, userId, tx.workspaceId))) {
-    throw new ApiError(403, "Vous n'avez pas le droit de modifier cet espace.");
+function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role: Role): void {
+  const created = new Map<ID, ChainNode>();
+  const lookup = (id: ID) => chains.get(id) ?? created.get(id);
+  for (const op of ops) {
+    const targets = writeTargets(op, before);
+    if (targets.root && role === "guest") throw new ApiError(403, "Seuls les membres de l'espace peuvent placer une page à la racine.");
+    for (const pageId of targets.pages) {
+      if (!lookup(pageId)) continue; // Unknown: applying the operation says so.
+      const access = accessOf(lookup, pageId, userId, role);
+      if (!canRead(access)) throw new ApiError(404, "Page introuvable.");
+      if (!canWrite(access)) throw new ApiError(403, "Vous avez un accès en lecture seule à cette page.");
+    }
+    // Dropped into a database, a page loses its own settings (a row is shared through its database):
+    // for a guest, that would be changing the sharing by another way.
+    const unshares = op.type === "page.move" && op.parentId !== null && before.pages[op.id]?.access && before.pages[op.parentId]?.kind === "database";
+    if ((op.type === "page.setAccess" || unshares) && role === "guest") throw new ApiError(403, "Les invités ne peuvent pas modifier le partage d'une page.");
+    if (op.type === "page.create") created.set(op.id, { parentId: op.parentId, access: null, deleted: false });
   }
-  const ctx: OpContext = { workspaceId: tx.workspaceId, userId, now: new Date().toISOString() };
+}
 
+/** Checks the new sharing settings themselves: who is named, the public link, and that the author stays in. */
+async function authorizeSharing(
+  trx: DbTx,
+  workspaceId: ID,
+  ops: Op[],
+  after: Records,
+  chains: Chains,
+  userId: ID,
+  role: Role,
+): Promise<void> {
+  for (const op of ops) {
+    if (op.type !== "page.setAccess") continue;
+    const page = after.pages[op.id];
+    if (!page?.access) continue;
+
+    const named = Object.keys(page.access.grants);
+    if (named.length > 0) {
+      const known = await trx
+        .select({ userId: members.userId })
+        .from(members)
+        .where(and(eq(members.workspaceId, workspaceId), inArray(members.userId, named)));
+      if (known.length !== named.length) throw new ApiError(400, "Le partage ne peut nommer que des membres de l'espace.");
+    }
+
+    const token = page.access.publicToken;
+    if (token) {
+      if (page.kind !== "page") throw new ApiError(400, "Seule une page peut avoir un lien public.");
+      if (token.length < MIN_PUBLIC_TOKEN_LENGTH) throw new ApiError(400, "Ce lien public est trop court pour rester secret.");
+      const [taken] = await trx
+        .select({ id: pages.id })
+        .from(pages)
+        .where(and(publicTokenIs(token), sql`${pages.id} <> ${page.id}`))
+        .limit(1);
+      if (taken) throw new ApiError(409, "Ce lien public est déjà utilisé.");
+    }
+
+    // Administrators keep access whatever the settings; anyone else could lock themselves out for good.
+    const lookup = (id: ID) => after.pages[id] ?? chains.get(id);
+    if (!canWrite(accessOf(lookup, page.id, userId, role))) {
+      throw new ApiError(400, "Vous ne pouvez pas vous retirer l'accès à cette page.");
+    }
+  }
+}
+
+/** Whether a chain of parents carries any sharing setting. */
+function hasSharing(chains: Chains, from: ID | null): boolean {
+  let cursor = from;
+  for (let guard = 0; cursor !== null && guard < 1_000; guard++) {
+    const node = chains.get(cursor);
+    if (!node) return false;
+    if (node.access) return true;
+    cursor = node.parentId;
+  }
+  return false;
+}
+
+/**
+ * Who may see something differently after the operations, or null when nobody may.
+ * - New sharing settings: for the people they start or stop naming (or name differently), and for
+ *   everyone when the page becomes restricted or stops being so; for holders of public links when
+ *   the link changes. Anyone else goes up past the page exactly as before.
+ * - A move across a shared boundary, or one that changes the page's own settings: everyone.
+ * - A page going to the trash, or deleted, or moved (perhaps under a page in the trash): holders
+ *   of public links, which may be anywhere inside.
+ */
+function accessScope(ops: Op[], before: Records, after: Records, chains: Chains): AccessScope | null {
+  const users = new Set<ID>();
+  let everyone = false;
+  let publicLinks = false;
+  for (const op of ops) {
+    if (op.type === "page.setAccess") {
+      const [was, now] = [before.pages[op.id]?.access ?? null, after.pages[op.id]?.access ?? null];
+      everyone ||= Boolean(was?.restricted) !== Boolean(now?.restricted);
+      publicLinks ||= (was?.publicToken ?? null) !== (now?.publicToken ?? null);
+      for (const userId of new Set([...Object.keys(was?.grants ?? {}), ...Object.keys(now?.grants ?? {})])) {
+        if (was?.grants[userId] !== now?.grants[userId]) users.add(userId);
+      }
+    } else if (op.type === "page.trash" || op.type === "page.delete") {
+      publicLinks = true;
+    } else if (op.type === "page.move") {
+      const page = before.pages[op.id];
+      if (!page || page.parentId === op.parentId) continue;
+      // Moved under a page in the trash, a public page inside goes with it: its link stops there.
+      publicLinks = true;
+      everyone ||= page.access !== (after.pages[op.id]?.access ?? null) || hasSharing(chains, page.parentId) || hasSharing(chains, op.parentId);
+    }
+  }
+  if (everyone) return { users: "all", publicLinks: true };
+  return users.size > 0 || publicLinks ? { users, publicLinks } : null;
+}
+
+/** Each connection receives a page of the tree only if its user may read it as it is now. */
+function visibleTo(lookup: (id: ID) => Pick<Page, "parentId" | "access"> | undefined): Visibility {
+  return (change, subscriber) => {
+    if (change.entity !== "page" || change.op !== "upsert" || !change.channel.startsWith("tree:")) return true;
+    const subscriberRole = subscriber.roles.get(change.workspaceId);
+    return subscriberRole !== undefined && canRead(resolveAccess(lookup, change.id, subscriber.userId, subscriberRole));
+  };
+}
+
+/**
+ * Applies operations to a workspace: all succeed together or none does.
+ * Transactions of one workspace run one at a time, so journal sequence order is commit order.
+ * `opsOf` runs once the workspace is locked, for operations that depend on what is stored.
+ * A `system` commit is the server acting by itself, in the name of `userId`: nobody's rights are
+ * checked, and the changes are not sent to `unseenBy`, someone the transaction itself removes.
+ */
+async function commit(
+  db: Db,
+  hub: Hub,
+  userId: ID,
+  target: { workspaceId: ID; txId: ID },
+  opsOf: (trx: DbTx) => Promise<Op[]>,
+  system: boolean,
+  unseenBy?: ID,
+): Promise<{ seq: number; changes: Change[] }> {
+  const { workspaceId, txId } = target;
+  const ctx: OpContext = { workspaceId, userId, now: new Date().toISOString() };
+
+  // Someone outside the workspace is turned away before queueing behind the writes of its members.
+  if (!system && !(await memberRole(db, userId, workspaceId))) throw new ApiError(403, "Vous n'avez pas le droit de modifier cet espace.");
   const published = await db.transaction(async (trx) => {
-    await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${tx.workspaceId}::text, 0))`);
+    await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${workspaceId}::text, 0))`);
+    // Read once the workspace is locked, like everything else: roles change under the same lock,
+    // so someone removed a moment ago no longer writes.
+    let role: Role | null = null;
+    if (!system) {
+      role = await memberRole(trx, userId, workspaceId);
+      if (!role) throw new ApiError(403, "Vous n'avez pas le droit de modifier cet espace.");
+    }
     // A client that lost the response retries with the same id: answer with what was already committed.
-    const already = await journalOfTx(trx, tx.workspaceId, tx.txId);
-    if (already.length > 0) return { replayed: true, changes: already };
-    const before = await loadRecords(trx, tx.workspaceId, tx.ops);
+    const already = await journalOfTx(trx, workspaceId, txId);
+    if (already.length > 0) {
+      // Only to its author: the answer holds records, and someone else may not be allowed to read them.
+      if (already.some((change) => change.actorId !== userId)) throw new ApiError(409, "Cet identifiant de transaction est déjà utilisé.");
+      return { replayed: true as const, changes: already };
+    }
+    const ops = await opsOf(trx);
+    const before = await loadRecords(trx, workspaceId, ops);
+    // The chain of parents of every page written to decides who may do it, and who sees the result.
+    const chains = await loadChains(trx, workspaceId, ops.flatMap((op) => writeTargets(op, before).pages));
+    if (role) authorize(ops, before, chains, userId, role);
     let after: Records;
     try {
-      after = applyOps(before, tx.ops, ctx);
+      after = applyOps(before, ops, ctx);
     } catch (error) {
       if (error instanceof OpError) throw new ApiError(opErrorStatus[error.code], error.message);
       throw error;
     }
-    const changes = await persistDiff(trx, before, after, { workspaceId: tx.workspaceId, txId: tx.txId, actorId: userId });
-    return { replayed: false, changes };
+    if (role) await authorizeSharing(trx, workspaceId, ops, after, chains, userId, role);
+    const changes = await persistDiff(trx, before, after, { workspaceId, txId, actorId: userId });
+
+    const readable = visibleTo((id) => after.pages[id] ?? chains.get(id));
+    const visible: Visibility = (change, subscriber) => subscriber.userId !== unseenBy && readable(change, subscriber);
+    return { replayed: false as const, changes, visible, scope: accessScope(ops, before, after, chains) };
   });
 
-  if (!published.replayed) hub.publish(published.changes);
+  if (!published.replayed) {
+    hub.publish(published.changes, published.visible);
+    // Not waited for: the author has nothing to wait for, and the hub reports its own failures.
+    if (published.scope) void hub.accessChanged(workspaceId, published.scope);
+  }
   // The author gets the confirmed records back directly, without depending on the live channel.
   return { seq: published.changes.at(-1)?.seq ?? 0, changes: published.changes };
+}
+
+/** Applies a client transaction, provided its author may write everything it touches. */
+export function executeTx(db: Db, hub: Hub, userId: ID, tx: Tx): Promise<{ seq: number; changes: Change[] }> {
+  return commit(db, hub, userId, tx, async () => tx.ops, false);
+}
+
+/** Records the server builds by itself, as the records it read and what they become. */
+export interface DirectWrite {
+  before: Records;
+  after: Records;
+  /** Runs in the same transaction once the records are stored, for what hangs off them (page bodies). */
+  finish?(trx: DbTx): Promise<void>;
+}
+
+/**
+ * Writes records that no sequence of operations describes (the copy of a page and of everything
+ * inside it), journalled and announced like any other change. `build` runs once the workspace is
+ * locked, so nothing it read can change before the result is stored. Rights are its business:
+ * nothing is checked here.
+ */
+export async function commitRecords(
+  db: Db,
+  hub: Hub,
+  actorId: ID,
+  workspaceId: ID,
+  build: (trx: DbTx) => Promise<DirectWrite>,
+): Promise<Change[]> {
+  const published = await db.transaction(async (trx) => {
+    await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${workspaceId}::text, 0))`);
+    const { before, after, finish } = await build(trx);
+    const changes = await persistDiff(trx, before, after, { workspaceId, txId: newId(), actorId });
+    await finish?.(trx);
+    const parents = Object.values(after.pages).flatMap((page) => (page.parentId ? [page.parentId] : []));
+    const chains = await loadChains(trx, workspaceId, parents);
+    return { changes, visible: visibleTo((id) => after.pages[id] ?? chains.get(id)) };
+  });
+  hub.publish(published.changes, published.visible);
+  return published.changes;
+}
+
+/**
+ * A transaction the server writes on its own authority, in the name of `actorId`: someone joining
+ * through an invitation, someone removed. `prepare` runs once the workspace is locked; it writes
+ * what lives outside the journal (who belongs to the workspace) and returns the operations that go
+ * with it, so both are committed together or not at all. Rights are the caller's business.
+ */
+export function executeAsServer(
+  db: Db,
+  hub: Hub,
+  actorId: ID,
+  workspaceId: ID,
+  prepare: (trx: DbTx) => Promise<Op[]>,
+  options: { unseenBy?: ID } = {},
+): Promise<{ seq: number; changes: Change[] }> {
+  return commit(db, hub, actorId, { workspaceId, txId: newId() }, prepare, true, options.unseenBy);
+}
+
+/**
+ * The operation that opens a page to someone invited to it, or none when there is nothing to open:
+ * the person reads it already (an invitation never narrows what a role or the page gives), the
+ * page names them, it is a row (shared through its database), or it no longer exists.
+ */
+export async function readGrantOps(trx: DbTx, page: { workspaceId: ID; id: ID }, userId: ID): Promise<Op[]> {
+  const found = await pageAccess(trx, userId, page.id);
+  if (!found || found.page.workspaceId !== page.workspaceId || found.page.databaseId !== null) return [];
+  const access = found.page.access ?? { restricted: false, grants: {} };
+  if (canRead(found.access) || access.grants[userId] !== undefined) return [];
+  return [{ type: "page.setAccess", id: page.id, access: { ...access, grants: { ...access.grants, [userId]: "read" } } }];
+}
+
+/** The operations that take a person's name out of every sharing setting of the workspace. */
+export async function unnameOps(trx: DbTx, workspaceId: ID, userId: ID): Promise<Op[]> {
+  // Rows refuse settings of their own now, yet some kept those they had before: the name goes from
+  // them directly. Nobody else sees the difference, and the person is no longer there to see it.
+  await trx
+    .update(pages)
+    .set({ access: sql`jsonb_set(${pages.access}, '{grants}', (${pages.access}->'grants') - ${userId}::text)` })
+    .where(and(eq(pages.workspaceId, workspaceId), isNotNull(pages.databaseId), sql`jsonb_exists(${pages.access}->'grants', ${userId}::text)`));
+  const named = await trx
+    .select({ id: pages.id, access: pages.access })
+    .from(pages)
+    .where(and(eq(pages.workspaceId, workspaceId), isNull(pages.databaseId), sql`jsonb_exists(${pages.access}->'grants', ${userId}::text)`));
+  return named.flatMap(({ id, access }): Op[] => {
+    if (!access) return [];
+    const { [userId]: _gone, ...grants } = access.grants;
+    return [{ type: "page.setAccess", id, access: { ...access, grants } }];
+  });
 }
 
 async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
@@ -232,26 +599,41 @@ async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
   return row?.seq ?? 0;
 }
 
-export async function listMembers(db: Db, workspaceId: ID): Promise<Member[]> {
+export interface Viewer {
+  userId: ID;
+  role: Role;
+}
+
+/** The people of a workspace. A guest gets the names, which pages show, but nobody else's address. */
+export async function listMembers(db: Db, workspaceId: ID, viewer: Viewer): Promise<Member[]> {
   const rows = await db
     .select({ userId: user.id, name: user.name, email: user.email, image: user.image, role: members.role })
     .from(members)
     .innerJoin(user, eq(user.id, members.userId))
     .where(eq(members.workspaceId, workspaceId))
     .orderBy(asc(members.createdAt));
-  return rows.map((row) => ({ ...row, role: row.role as Role }));
+  return rows.map((row) => ({
+    ...row,
+    email: viewer.role === "guest" && row.userId !== viewer.userId ? "" : row.email,
+    role: row.role as Role,
+  }));
 }
 
 // The sequence is read before the data: anything committed in between is replayed
 // by the client's catch-up, and replays are idempotent.
 
-export async function workspaceSnapshot(db: Db, workspaceId: ID): Promise<WorkspaceSnapshot> {
+/** The page tree of a workspace as one person sees it: only the pages they may read. */
+export async function workspaceSnapshot(db: Db, workspaceId: ID, viewer: Viewer): Promise<WorkspaceSnapshot> {
   const seq = await currentSeq(db, workspaceId);
   const rows = await db
     .select()
     .from(pages)
     .where(and(eq(pages.workspaceId, workspaceId), isNull(pages.databaseId)));
-  return { seq, pages: rows.map(toPage), members: await listMembers(db, workspaceId) };
+  return {
+    seq,
+    pages: await readablePages(db, workspaceId, rows.map(toPage), viewer.userId, viewer.role),
+    members: await listMembers(db, workspaceId, viewer),
+  };
 }
 
 export async function databaseSnapshot(db: Db, database: Page): Promise<DatabaseSnapshot> {
@@ -263,6 +645,8 @@ export async function databaseSnapshot(db: Db, database: Page): Promise<Database
       .select()
       .from(pages)
       .where(and(eq(pages.databaseId, database.id), isNull(pages.deletedAt)))
+      // Only a database filled before the limit was enforced can exceed it: it shows its first rows.
+      .orderBy(sql`${pages.position} collate "C"`, asc(pages.id))
       .limit(MAX_ROWS_PER_DATABASE),
   ]);
   return {
@@ -274,35 +658,54 @@ export async function databaseSnapshot(db: Db, database: Page): Promise<Database
   };
 }
 
-/** Everything in the trash, database rows included: rows are not part of the workspace snapshot. */
-export async function trashedPages(db: Db, workspaceId: ID): Promise<Page[]> {
-  const rows = await db
-    .select()
-    .from(pages)
-    .where(and(eq(pages.workspaceId, workspaceId), isNotNull(pages.deletedAt)))
-    .orderBy(desc(pages.deletedAt))
-    .limit(MAX_TRASH_LISTED);
+/** Rows read at a time, and at most, while looking for what a person may read. */
+const READ_BATCH = 500;
+const MAX_SCANNED = 5_000;
+
+/**
+ * The first `wanted` items a person may read, in the order `batchAt` reads them. Cutting a list
+ * first and filtering it after would leave someone who sees little of a large workspace with
+ * nothing, even when some of it is theirs; past `MAX_SCANNED` rows, the search stops.
+ * With `live`, what sits in the trash is left out.
+ */
+export async function firstReadable<T extends { id: ID }>(
+  db: Db,
+  reader: { userId: ID; workspaceId: ID },
+  wanted: number,
+  batchAt: (offset: number, size: number) => Promise<T[]>,
+  options: { live?: boolean } = {},
+): Promise<T[]> {
+  const found: T[] = [];
+  for (let offset = 0; found.length < wanted && offset < MAX_SCANNED; offset += READ_BATCH) {
+    const batch = await batchAt(offset, READ_BATCH);
+    const readable = new Set(await filterReadable(db, reader.userId, reader.workspaceId, batch.map((item) => item.id), options));
+    found.push(...batch.filter((item) => readable.has(item.id)));
+    if (batch.length < READ_BATCH) break;
+  }
+  return found.slice(0, wanted);
+}
+
+/**
+ * What the person may read in the trash, most recent first, database rows included: rows are not
+ * part of the workspace snapshot.
+ */
+export async function trashedPages(db: Db, workspaceId: ID, userId: ID): Promise<Page[]> {
+  const rows = await firstReadable(db, { userId, workspaceId }, MAX_TRASH_LISTED, (offset, size) =>
+    db
+      .select()
+      .from(pages)
+      .where(and(eq(pages.workspaceId, workspaceId), isNotNull(pages.deletedAt)))
+      .orderBy(desc(pages.deletedAt), asc(pages.id))
+      .limit(size)
+      .offset(offset),
+  );
   return rows.map(toPage);
 }
 
 function toChange(row: typeof changes.$inferSelect): Change {
-  {
-    const base = {
-      seq: row.seq,
-      workspaceId: row.workspaceId,
-      channel: row.channel,
-      id: row.entityId,
-      txId: row.txId,
-      actorId: row.actorId,
-    };
-    if (row.op === "delete") return { ...base, entity: row.entity as EntityName, op: "delete", record: null } as Change;
-    return {
-      ...base,
-      entity: row.entity,
-      op: "upsert",
-      record: { ...(row.record as Page | Property | View), seq: row.seq },
-    } as Change;
-  }
+  // The journal holds what `persistDiff` wrote: an entity name, and a record of that entity or nothing.
+  const entry = { channel: row.channel, id: row.entityId, entity: row.entity, op: row.op, record: row.record } as Entry;
+  return numbered(entry, row.seq, row);
 }
 
 async function journalOfTx(trx: DbTx, workspaceId: ID, txId: string): Promise<Change[]> {

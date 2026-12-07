@@ -1,3 +1,4 @@
+import type { ID } from "@app/shared";
 import { create } from "zustand";
 
 export interface Peer {
@@ -12,10 +13,25 @@ export function isNarrowScreen(): boolean {
 }
 
 /** Interface state that is not data: nothing here is ever sent to the server. */
-export const useUi = create<{ sidebarOpen: boolean; peers: Peer[] }>(() => ({
+export const useUi = create<{
+  sidebarOpen: boolean;
+  peers: Peer[];
+  /** The discussions panel beside the page, and the discussion to bring into view. */
+  comments: { open: boolean; threadId: ID | null };
+}>(() => ({
   sidebarOpen: !isNarrowScreen() && localStorage.getItem("sidebar") !== "closed",
   peers: [],
+  comments: { open: false, threadId: null },
 }));
+
+/** Opens the discussions panel, on one discussion when given. */
+export function openComments(threadId: ID | null = null): void {
+  useUi.setState({ comments: { open: true, threadId } });
+}
+
+export function closeComments(): void {
+  useUi.setState({ comments: { open: false, threadId: null } });
+}
 
 export function setSidebarOpen(open: boolean): void {
   if (!isNarrowScreen()) localStorage.setItem("sidebar", open ? "open" : "closed");

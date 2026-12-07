@@ -1,5 +1,7 @@
-import { MAX_OPTIONS, type Op } from "./ops";
-import { InvalidValueError, requirePropertyDef } from "./properties";
+import { convertColumn } from "./convert";
+import { MAX_OPTIONS } from "./limits";
+import type { Op } from "./ops";
+import { InvalidValueError, isIdList, isMirror, requirePropertyDef } from "./properties";
 import type { ID, Page, PropValue, Property, PropertyConfig, Records, SelectOption, View } from "./types";
 
 export interface OpContext {
@@ -45,16 +47,36 @@ function getView(records: Records, id: ID, ctx: OpContext): View {
   return view;
 }
 
+/**
+ * Collections created while a batch of operations is being applied. Nobody else holds them yet, so
+ * the next operations of the batch write into them instead of copying every entry again: importing
+ * a few thousand rows would otherwise copy the whole collection once per row.
+ */
+let ownCollections: WeakSet<object> | null = null;
+
+function write<T extends { id: ID }>(collection: Record<ID, T>, record: T): Record<ID, T> {
+  if (ownCollections?.has(collection)) {
+    collection[record.id] = record;
+    return collection;
+  }
+  const next = { ...collection, [record.id]: record };
+  ownCollections?.add(next);
+  return next;
+}
+
 function putPage(records: Records, page: Page): Records {
-  return { ...records, pages: { ...records.pages, [page.id]: page } };
+  const pages = write(records.pages, page);
+  return pages === records.pages ? records : { ...records, pages };
 }
 
 function putProperty(records: Records, property: Property): Records {
-  return { ...records, properties: { ...records.properties, [property.id]: property } };
+  const properties = write(records.properties, property);
+  return properties === records.properties ? records : { ...records, properties };
 }
 
 function putView(records: Records, view: View): Records {
-  return { ...records, views: { ...records.views, [view.id]: view } };
+  const views = write(records.views, view);
+  return views === records.views ? records : { ...records, views };
 }
 
 function touch(page: Page, ctx: OpContext): Page {
@@ -71,6 +93,12 @@ export function viewsOf(records: Records, databaseId: ID): View[] {
   return Object.values(records.views)
     .filter((view) => view.databaseId === databaseId)
     .sort(byPosition);
+}
+
+/** Views of one place a database is shown: the database itself (`null`), or one linked block. */
+export function viewsOfLink(views: View[], linkId: ID | null): View[] {
+  // Views recorded before links existed carry no `linkId` at all.
+  return views.filter((view) => (view.linkId ?? null) === linkId);
 }
 
 export function byPosition(a: { position: string; id: ID }, b: { position: string; id: ID }): number {
@@ -95,6 +123,7 @@ function normalizeProps(
     try {
       const def = requirePropertyDef(property.type);
       if (def.computed) throw new OpError("invalid", `property "${property.name}" cannot be written`);
+      if (isMirror(property)) throw new OpError("invalid", `property "${property.name}" mirrors a relation: change it from the other side`);
       result[propertyId] = def.normalize(raw, property.config);
     } catch (error) {
       if (error instanceof InvalidValueError) throw new OpError("invalid", error.message);
@@ -111,6 +140,23 @@ function mergeProps(current: Record<ID, PropValue>, patch: Record<ID, PropValue>
     else next[key] = value;
   }
   return next;
+}
+
+/** Gives a row its number for every identifier property of its database, and advances their counters. */
+function numberRow(records: Records, page: Page): Records {
+  let next = records;
+  let props = page.props;
+  for (const property of propertiesOf(records, page.databaseId!)) {
+    if (property.type !== "unique_id" || typeof props[property.id] === "number") continue;
+    const number = typeof property.config.next === "number" ? property.config.next : 1;
+    props = { ...props, [property.id]: number };
+    next = putProperty(next, { ...property, config: { ...property.config, next: number + 1 } });
+  }
+  return props === page.props ? next : putPage(next, { ...page, props });
+}
+
+function rowsOf(records: Records, databaseId: ID): Page[] {
+  return Object.values(records.pages).filter((page) => page.databaseId === databaseId);
 }
 
 function assertNoCycle(records: Records, pageId: ID, newParentId: ID | null): void {
@@ -162,6 +208,8 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         kind: op.kind,
         title: op.title ?? "",
         icon: op.icon ?? null,
+        cover: null,
+        access: null,
         props,
         position: op.position,
         createdAt: ctx.now,
@@ -171,7 +219,8 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         deletedAt: null,
         seq: 0,
       };
-      return putPage(records, page);
+      const created = putPage(records, page);
+      return databaseId ? numberRow(created, page) : created;
     }
 
     case "page.update": {
@@ -179,6 +228,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       const next = touch(page, ctx);
       if (op.patch.title !== undefined) next.title = op.patch.title;
       if (op.patch.icon !== undefined) next.icon = op.patch.icon;
+      if (op.patch.cover !== undefined) next.cover = op.patch.cover;
       return putPage(records, next);
     }
 
@@ -200,7 +250,13 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
           databaseId = parent.id;
         }
       }
-      return putPage(records, { ...touch(page, ctx), parentId: op.parentId, databaseId, position: op.position });
+      // A row is shared through its database: settings of its own could never be changed again
+      // (`page.setAccess` refuses rows) while its title and values would already show to every reader.
+      const access = databaseId ? null : page.access;
+      const moved = { ...touch(page, ctx), parentId: op.parentId, databaseId, access, position: op.position };
+      const next = putPage(records, moved);
+      // A page dropped into a database becomes a row of it.
+      return databaseId && databaseId !== page.databaseId ? numberRow(next, moved) : next;
     }
 
     case "page.trash": {
@@ -213,6 +269,21 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       const page = getPage(records, op.id, ctx);
       if (!page.deletedAt) return records;
       return putPage(records, { ...touch(page, ctx), deletedAt: null });
+    }
+
+    case "page.delete": {
+      const page = getPage(records, op.id, ctx);
+      if (!page.deletedAt) throw new OpError("invalid", "only a page in the trash can be deleted for good");
+      return removePageTree(records, page.id);
+    }
+
+    case "page.setAccess": {
+      const page = getPage(records, op.id, ctx);
+      if (page.databaseId) throw new OpError("invalid", "a database row is shared through its database");
+      const access = op.access && (op.access.restricted || Object.keys(op.access.grants).length > 0 || op.access.publicToken)
+        ? { restricted: op.access.restricted, grants: op.access.grants, publicToken: op.access.publicToken ?? null }
+        : null;
+      return putPage(records, { ...touch(page, ctx), access });
     }
 
     case "property.create": {
@@ -231,7 +302,15 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         position: op.position,
         seq: 0,
       };
-      return putProperty(records, property);
+      if (property.type !== "unique_id") return putProperty(records, property);
+      // The rows that already exist are numbered now; later ones as they are created.
+      const { config, values } = convertColumn(rowsOf(records, database.id), property, "unique_id", property.config);
+      let next = putProperty(records, { ...property, config });
+      for (const [rowId, value] of values) {
+        const row = next.pages[rowId]!;
+        next = putPage(next, { ...row, props: mergeProps(row.props, { [property.id]: value }) });
+      }
+      return next;
     }
 
     case "property.update": {
@@ -239,17 +318,27 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       const next: Property = { ...property };
       if (op.patch.name !== undefined) next.name = op.patch.name;
       if (op.patch.position !== undefined) next.position = op.patch.position;
+      let converted: Map<string, PropValue> | null = null;
       if (op.patch.propertyType !== undefined && op.patch.propertyType !== property.type) {
         if (property.type === "title" || op.patch.propertyType === "title") {
           throw new OpError("invalid", "the title property cannot change type");
         }
-        // Options survive a switch between select and multi_select; other configs reset.
-        const kept = property.config.options ? { options: property.config.options } : {};
+        // Options survive a switch between the option types; other settings start afresh.
+        const kept = property.config.options?.length ? { options: property.config.options } : {};
+        const config = { ...defaultConfigFor(op.patch.propertyType), ...kept, ...op.patch.config };
+        const result = convertColumn(rowsOf(records, property.databaseId), property, op.patch.propertyType, config);
         next.type = op.patch.propertyType;
-        next.config = { ...defaultConfigFor(op.patch.propertyType), ...kept };
+        next.config = result.config;
+        converted = result.values;
+      } else if (op.patch.config !== undefined) {
+        next.config = { ...next.config, ...op.patch.config };
       }
-      if (op.patch.config !== undefined) next.config = { ...next.config, ...op.patch.config };
-      return putProperty(records, next);
+      let result = putProperty(records, next);
+      for (const [rowId, value] of converted ?? []) {
+        const row = result.pages[rowId]!;
+        result = putPage(result, { ...row, props: mergeProps(row.props, { [property.id]: value }) });
+      }
+      return result;
     }
 
     case "property.delete": {
@@ -263,23 +352,42 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
     case "option.update":
     case "option.delete": {
       const property = getProperty(records, op.propertyId, ctx);
-      if (property.type !== "select" && property.type !== "multi_select") {
-        throw new OpError("invalid", "only select properties have options");
+      if (property.type !== "select" && property.type !== "multi_select" && property.type !== "status") {
+        throw new OpError("invalid", "only select and status properties have options");
       }
       const options = property.config.options ?? [];
       let next: SelectOption[];
+      let result = records;
       if (op.type === "option.create") {
         if (options.some((option) => option.id === op.option.id)) throw new OpError("conflict", "this option already exists");
         if (options.length >= MAX_OPTIONS) throw new OpError("invalid", "too many options");
         next = [...options, op.option];
       } else if (op.type === "option.update") {
-        if (!options.some((option) => option.id === op.optionId)) throw new OpError("not_found", "this option no longer exists");
-        next = options.map((option) => (option.id === op.optionId ? { ...option, ...definedOnly(op.patch) } : option));
+        const current = options.find((option) => option.id === op.optionId);
+        if (!current) throw new OpError("not_found", "this option no longer exists");
+        const { before, ...patch } = op.patch;
+        const updated = { ...current, ...definedOnly(patch) };
+        if (before === undefined) {
+          next = options.map((option) => (option.id === op.optionId ? updated : option));
+        } else {
+          const others = options.filter((option) => option.id !== op.optionId);
+          const index = before === null ? -1 : others.findIndex((option) => option.id === before);
+          next = index === -1 ? [...others, updated] : [...others.slice(0, index), updated, ...others.slice(index)];
+        }
       } else {
         // Deleting twice is fine: the second person wanted the same thing.
         next = options.filter((option) => option.id !== op.optionId);
+        // Rows that had the option lose it.
+        for (const row of rowsOf(records, property.databaseId)) {
+          const value = row.props[property.id];
+          if (value === op.optionId) result = putPage(result, { ...row, props: mergeProps(row.props, { [property.id]: null }) });
+          else if (isIdList(value) && value.includes(op.optionId)) {
+            const kept = value.filter((id) => id !== op.optionId);
+            result = putPage(result, { ...row, props: mergeProps(row.props, { [property.id]: kept.length ? kept : null }) });
+          }
+        }
       }
-      return putProperty(records, { ...property, config: { ...property.config, options: next } });
+      return putProperty(result, { ...property, config: { ...property.config, options: next } });
     }
 
     case "view.create": {
@@ -289,6 +397,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         id: op.id,
         workspaceId: ctx.workspaceId,
         databaseId: database.id,
+        linkId: op.linkId ?? null,
         name: op.name,
         type: op.viewType,
         config: op.config ?? {},
@@ -310,7 +419,8 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
 
     case "view.delete": {
       const view = getView(records, op.id, ctx);
-      if (viewsOf(records, view.databaseId).length <= 1) {
+      // The database and each of its linked blocks keep a view of their own to show.
+      if (viewsOfLink(viewsOf(records, view.databaseId), view.linkId ?? null).length <= 1) {
         throw new OpError("invalid", "a database keeps at least one view");
       }
       const { [view.id]: _removed, ...rest } = records.views;
@@ -319,17 +429,71 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
   }
 }
 
+/**
+ * Removes a page and everything known to be inside it: sub-pages, rows, and the schema of
+ * databases among them. Works on whatever part of the tree `records` holds.
+ */
+export function removePageTree(records: Records, rootId: ID): Records {
+  const doomed = new Set<ID>([rootId]);
+  // Children are found by repeated passes: the tree is shallow and this runs on deletions only.
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const page of Object.values(records.pages)) {
+      if (!doomed.has(page.id) && page.parentId !== null && doomed.has(page.parentId)) {
+        doomed.add(page.id);
+        grew = true;
+      }
+    }
+  }
+  const keep = <T extends { id: ID }>(collection: Record<ID, T>, gone: (item: T) => boolean): Record<ID, T> => {
+    let next: Record<ID, T> | null = null;
+    for (const item of Object.values(collection)) {
+      if (!gone(item)) continue;
+      next ??= { ...collection };
+      delete next[item.id];
+    }
+    return next ?? collection;
+  };
+  return {
+    pages: keep(records.pages, (page) => doomed.has(page.id)),
+    properties: keep(records.properties, (property) => doomed.has(property.databaseId)),
+    views: keep(records.views, (view) => doomed.has(view.databaseId)),
+  };
+}
+
 function definedOnly<T extends object>(patch: T): Partial<T> {
   return Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)) as Partial<T>;
 }
 
+/** Applies a batch in order. The records given are never modified: a batch that fails leaves no trace. */
 export function applyOps(records: Records, ops: Op[], ctx: OpContext): Records {
-  return ops.reduce((current, op) => applyOp(current, op, ctx), records);
+  ownCollections = new WeakSet();
+  try {
+    return ops.reduce((current, op) => applyOp(current, op, ctx), records);
+  } finally {
+    ownCollections = null;
+  }
 }
 
 /** Ids of the records an operation reads or writes, so the server can load exactly those. */
-export function referencedIds(op: Op): { pages: ID[]; properties: ID[]; views: ID[]; ancestorsOf: ID[] } {
-  const refs = { pages: [] as ID[], properties: [] as ID[], views: [] as ID[], ancestorsOf: [] as ID[] };
+export function referencedIds(op: Op): {
+  pages: ID[];
+  properties: ID[];
+  views: ID[];
+  ancestorsOf: ID[];
+  /** Databases whose rows must all be loaded. */
+  rowsOfDatabase: ID[];
+  /** Properties whose database must have all its rows loaded. */
+  rowsOfProperty: ID[];
+} {
+  const refs = {
+    pages: [] as ID[],
+    properties: [] as ID[],
+    views: [] as ID[],
+    ancestorsOf: [] as ID[],
+    rowsOfDatabase: [] as ID[],
+    rowsOfProperty: [] as ID[],
+  };
   switch (op.type) {
     case "page.create":
       refs.pages.push(op.id);
@@ -339,6 +503,8 @@ export function referencedIds(op: Op): { pages: ID[]; properties: ID[]; views: I
     case "page.update":
     case "page.trash":
     case "page.restore":
+    case "page.delete":
+    case "page.setAccess":
       refs.pages.push(op.id);
       break;
     case "page.setProps":
@@ -355,15 +521,25 @@ export function referencedIds(op: Op): { pages: ID[]; properties: ID[]; views: I
     case "property.create":
       refs.properties.push(op.id);
       refs.pages.push(op.databaseId);
+      // Numbering existing rows needs all of them.
+      if (op.propertyType === "unique_id") refs.rowsOfDatabase.push(op.databaseId);
       break;
     case "property.update":
+      refs.properties.push(op.id);
+      // A change of type converts the values every row holds.
+      if (op.patch.propertyType !== undefined) refs.rowsOfProperty.push(op.id);
+      break;
     case "property.delete":
       refs.properties.push(op.id);
       break;
     case "option.create":
     case "option.update":
+      refs.properties.push(op.propertyId);
+      break;
     case "option.delete":
       refs.properties.push(op.propertyId);
+      // Rows that used the option lose it.
+      refs.rowsOfProperty.push(op.propertyId);
       break;
     case "view.create":
       refs.views.push(op.id);

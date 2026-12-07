@@ -1,11 +1,20 @@
 import path from "node:path";
+import type { Assume } from "drizzle-orm";
 import type { PgDatabase, PgQueryResultHKT } from "drizzle-orm/pg-core";
 import * as schema from "./schema";
 
 export { schema };
 
+/** What raw queries return with both drivers: node-postgres and PGlite each give their rows as `rows`. */
+interface Rows<T> {
+  rows: T[];
+}
+interface QueryResult extends PgQueryResultHKT {
+  readonly type: Rows<Assume<this["row"], Record<string, unknown>>>;
+}
+
 /** Either a real Postgres or the embedded one: the rest of the server does not need to know. */
-export type Db = PgDatabase<PgQueryResultHKT, typeof schema>;
+export type Db = PgDatabase<QueryResult, typeof schema>;
 export type DbTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export interface Database {

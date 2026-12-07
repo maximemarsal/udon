@@ -11,7 +11,32 @@ export interface DateValue {
   includeTime?: boolean;
 }
 
-export type PropValue = string | number | boolean | string[] | DateValue | null;
+/** A file stored by the server: an upload in a page, or a value of a `files` property. */
+export interface FileRef {
+  id: ID;
+  name: string;
+  /** Address the file is served from, relative to the site. */
+  url: string;
+  size: number;
+  mime: string;
+}
+
+export type PropValue = string | number | boolean | string[] | DateValue | FileRef[] | null;
+
+export type AccessLevel = "none" | "read" | "write";
+
+/**
+ * Who reaches a page, when it differs from the rest of the workspace. Pages inside inherit it.
+ * Administrators always keep access, so a page can never be orphaned.
+ */
+export interface PageAccess {
+  /** When true, members reach the page only through an entry in `grants`. */
+  restricted: boolean;
+  /** Level per user id. An entry wins over the workspace role, for members and guests alike. */
+  grants: Record<ID, AccessLevel>;
+  /** Secret of the public read-only link, when one is enabled. */
+  publicToken?: string | null;
+}
 
 /**
  * A page, a database, or a database row.
@@ -25,6 +50,10 @@ export interface Page {
   kind: PageKind;
   title: string;
   icon: string | null;
+  /** Cover image address, or null. */
+  cover: string | null;
+  /** Sharing settings of this page, or null to inherit them from the parent. */
+  access: PageAccess | null;
   /** Row property values, keyed by property id. */
   props: Record<ID, PropValue>;
   /** Fractional index among siblings. */
@@ -79,17 +108,65 @@ export const OPTION_COLORS = [
 
 export type OptionColor = (typeof OPTION_COLORS)[number];
 
+export const STATUS_GROUPS = ["todo", "in_progress", "done"] as const;
+export type StatusGroup = (typeof STATUS_GROUPS)[number];
+
 export interface SelectOption {
   id: ID;
   name: string;
   color: OptionColor;
+  /** Status options only: the stage the option belongs to. */
+  group?: StatusGroup;
 }
 
 export type NumberFormat = "number" | "integer" | "percent" | "euro" | "dollar";
 
+export const ROLLUP_FUNCTIONS = [
+  "show",
+  "show_unique",
+  "count",
+  "count_values",
+  "count_unique",
+  "sum",
+  "average",
+  "min",
+  "max",
+  "percent_checked",
+  "percent_not_empty",
+  "earliest",
+  "latest",
+] as const;
+export type RollupFunction = (typeof ROLLUP_FUNCTIONS)[number];
+
+/** What a button does to its row when pressed. `@today` stands for the day it is pressed, `@me` for who presses it. */
+export interface ButtonAction {
+  propertyId: ID;
+  value: PropValue;
+}
+
 export interface PropertyConfig {
+  /** select, multi_select, status */
   options?: SelectOption[];
+  /** number, and formulas or rollups that produce a number */
   numberFormat?: NumberFormat;
+  /** relation: the database the rows point to */
+  databaseId?: ID;
+  /** relation: set on the mirror side; its values are read from that property of the other database */
+  reverseOf?: ID;
+  /** relation: the mirror property in the other database, when the relation shows on both sides */
+  pairedId?: ID;
+  /** rollup: the relation to follow, the property to read there, and how to combine the values */
+  relationId?: ID;
+  targetId?: ID;
+  aggregate?: RollupFunction;
+  /** formula */
+  expression?: string;
+  /** unique_id: optional prefix, and the number the next row receives */
+  prefix?: string;
+  next?: number;
+  /** button */
+  label?: string;
+  actions?: ButtonAction[];
   [key: string]: unknown;
 }
 
@@ -146,13 +223,42 @@ export interface ViewPropertySetting {
   width?: number;
 }
 
+export const CALCULATIONS = [
+  "count_all",
+  "count_values",
+  "count_unique",
+  "count_empty",
+  "percent_empty",
+  "percent_not_empty",
+  "sum",
+  "average",
+  "median",
+  "min",
+  "max",
+  "range",
+  "checked",
+  "unchecked",
+  "percent_checked",
+  "earliest",
+  "latest",
+] as const;
+export type Calculation = (typeof CALCULATIONS)[number];
+
 export interface ViewConfig {
   /** Column order and visibility. Properties missing from the list are appended, visible. */
   properties?: ViewPropertySetting[];
   sorts?: ViewSort[];
   filter?: FilterGroup | null;
-  /** Board: property to group by. Calendar: date property to lay out by. */
+  /** Board: the property whose values are the columns. Table: optional grouping. */
   groupBy?: ID | null;
+  /** Calendar: the date property rows are laid out by. */
+  dateBy?: ID | null;
+  /** Table: what the footer shows under each column. */
+  calculations?: Record<ID, Calculation>;
+  /** Board and table groups hidden by the person, by group key. */
+  hiddenGroups?: string[];
+  /** Table: groups without a row are left out. */
+  hideEmptyGroups?: boolean;
   [key: string]: unknown;
 }
 
@@ -160,6 +266,11 @@ export interface View {
   id: ID;
   workspaceId: ID;
   databaseId: ID;
+  /**
+   * Set when the view belongs to a linked block (the database shown in some other page) rather
+   * than to the database itself: each block has its own views over the same rows.
+   */
+  linkId: ID | null;
   name: string;
   type: ViewType;
   config: ViewConfig;

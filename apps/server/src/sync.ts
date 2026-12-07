@@ -1,19 +1,38 @@
-import { parseChannel, type ClientMessage, type ID, type ServerMessage } from "@app/shared";
+import { parseChannel, treeChannel, type ClientMessage, type ID, type Role, type ServerMessage } from "@app/shared";
 import type { WebSocket, WebSocketServer } from "ws";
+import { z } from "zod";
 import type { Db } from "./db";
 import type { Hub, Subscriber } from "./hub";
-import { canRead, pageAccess, workspaceAccess } from "./permissions";
+import { accessOf, canRead, filterVisibleChanges, loadChains, memberRole, pageAccess, rolesOf } from "./permissions";
 import { changesSince, MAX_CATCH_UP } from "./store";
 
 const HEARTBEAT_MS = 30_000;
 const MAX_CHANNELS = 200;
 
-async function mayRead(db: Db, userId: ID, channel: string): Promise<boolean> {
+const channelNames = z.array(z.string().max(100)).max(1_000);
+/** What a client may send. Anyone with an account can open this socket: nothing is taken on trust. */
+const clientMessage: z.ZodType<ClientMessage> = z.discriminatedUnion("t", [
+  z.object({ t: z.literal("sub"), channels: channelNames, since: z.number().int().min(0).nullable() }),
+  z.object({ t: z.literal("unsub"), channels: channelNames }),
+  z.object({ t: z.literal("ping") }),
+]);
+
+/**
+ * Whether the person may follow a channel, and in which workspace with which role.
+ * The tree of a workspace is open to all its members, guests included: what each one receives
+ * on it is filtered page by page. A database is followed as a whole or not at all.
+ */
+async function followable(db: Db, userId: ID, channel: string): Promise<{ workspaceId: ID; role: Role } | null> {
   const parsed = parseChannel(channel);
-  if (!parsed) return false;
-  if (parsed.kind === "tree") return canRead(await workspaceAccess(db, userId, parsed.id));
+  if (!parsed) return null;
+  if (parsed.kind === "tree") {
+    const role = await memberRole(db, userId, parsed.id);
+    return role ? { workspaceId: parsed.id, role } : null;
+  }
   const found = await pageAccess(db, userId, parsed.id);
-  return Boolean(found && found.page.kind === "database" && canRead(found.access));
+  if (!found || found.page.kind !== "database" || !canRead(found.access)) return null;
+  const role = await memberRole(db, userId, found.page.workspaceId);
+  return role ? { workspaceId: found.page.workspaceId, role } : null;
 }
 
 /** Live channel for structured data. The connection is already authenticated when it gets here. */
@@ -33,6 +52,32 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
   }, HEARTBEAT_MS);
   wss.on("close", () => clearInterval(heartbeat));
 
+  // Who sees what changed: the connections it may concern drop what they lost and are told to
+  // load their view of the page tree again, which is how they discover what they gained.
+  // Checked together: one query for the roles, one for the chains of every database followed.
+  hub.onAccessChanged(async (workspaceId, scope) => {
+    const concerned = [...hub.subscribersIn(workspaceId)].filter(([subscriber]) => scope.users === "all" || scope.users.has(subscriber.userId));
+    if (concerned.length === 0) return;
+    const roles = await rolesOf(db, workspaceId, concerned.map(([subscriber]) => subscriber.userId));
+    const databases = concerned.flatMap(([, channels]) => channels.map(parseChannel).flatMap((parsed) => (parsed?.kind === "db" ? [parsed.id] : [])));
+    const chains = await loadChains(db, workspaceId, databases);
+    for (const [subscriber, channels] of concerned) {
+      const role = roles.get(subscriber.userId);
+      if (role) subscriber.roles.set(workspaceId, role);
+      else subscriber.roles.delete(workspaceId);
+      const reload = [treeChannel(workspaceId)];
+      for (const channel of channels) {
+        const parsed = parseChannel(channel);
+        // The tree is open to every member; a database, to those who may read it (and while it exists).
+        const kept = role && parsed && (parsed.kind === "tree" || canRead(accessOf((id) => chains.get(id), parsed.id, subscriber.userId, role)));
+        if (kept) continue;
+        hub.unsubscribe(channel, subscriber);
+        if (!reload.includes(channel)) reload.push(channel);
+      }
+      subscriber.send({ t: "resync", channels: reload });
+    }
+  });
+
   wss.on("connection", (ws: WebSocket, _request: unknown, userId: ID) => {
     alive.set(ws, true);
     ws.on("pong", () => alive.set(ws, true));
@@ -45,6 +90,8 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
     let catchingUp = 0;
     const held: ServerMessage[] = [];
     const subscriber: Subscriber = {
+      userId,
+      roles: new Map(),
       send(message) {
         if (catchingUp > 0) held.push(message);
         else send(message);
@@ -57,7 +104,7 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
     ws.on("message", async (raw) => {
       let message: ClientMessage;
       try {
-        message = JSON.parse(raw.toString()) as ClientMessage;
+        message = clientMessage.parse(JSON.parse(raw.toString()));
       } catch {
         return send({ t: "error", message: "invalid message" });
       }
@@ -71,21 +118,30 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
 
         if (message.t === "sub") {
           const channels = message.channels.slice(0, MAX_CHANNELS);
-          const allowed: string[] = [];
+          const allowed: { channel: string; workspaceId: ID; role: Role }[] = [];
           for (const channel of channels) {
-            if (await mayRead(db, userId, channel)) allowed.push(channel);
+            const found = await followable(db, userId, channel);
+            if (found) allowed.push({ channel, ...found });
           }
           if (ws.readyState !== ws.OPEN) return; // closed while access was being checked
+          const names = allowed.map((item) => item.channel);
           // Go live first, then catch up: duplicates are harmless, gaps are not.
-          for (const channel of allowed) hub.subscribe(channel, subscriber);
+          for (const item of allowed) {
+            subscriber.roles.set(item.workspaceId, item.role);
+            hub.subscribe(item.channel, subscriber, item.workspaceId);
+          }
           catchingUp++;
           try {
-            if (message.since !== null && allowed.length > 0) {
-              const missed = await changesSince(db, allowed, message.since);
-              if (missed.length > MAX_CATCH_UP) send({ t: "resync", channels: allowed });
-              else if (missed.length > 0) send({ t: "changes", changes: missed });
+            if (message.since !== null && names.length > 0) {
+              const missed = await changesSince(db, names, message.since);
+              if (missed.length > MAX_CATCH_UP) send({ t: "resync", channels: names });
+              else {
+                // The journal holds every page of the tree: only those this person may see now leave.
+                const visible = await filterVisibleChanges(db, missed, userId, subscriber.roles);
+                if (visible.length > 0) send({ t: "changes", changes: visible });
+              }
             }
-            send({ t: "subscribed", channels: allowed });
+            send({ t: "subscribed", channels: names });
           } finally {
             catchingUp--;
             if (catchingUp === 0) for (const live of held.splice(0)) send(live);

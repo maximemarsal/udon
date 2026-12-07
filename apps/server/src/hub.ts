@@ -1,22 +1,50 @@
-import type { Change, ServerMessage } from "@app/shared";
+import type { Change, ID, Role, ServerMessage } from "@app/shared";
 
 export interface Subscriber {
+  userId: ID;
+  /** Role in each workspace the connection follows, as of its last subscription or access change. */
+  roles: Map<ID, Role>;
   send(message: ServerMessage): void;
 }
+
+/** Decides whether one subscriber may receive one change. Without it, a channel is all or nothing. */
+export type Visibility = (change: Change, subscriber: Subscriber) => boolean;
+
+/** Who may see something differently after a change: some people or everyone, and holders of public links or not. */
+export interface AccessScope {
+  users: ReadonlySet<ID> | "all";
+  publicLinks: boolean;
+}
+
+export const EVERYONE: AccessScope = { users: "all", publicLinks: true };
+
+function widened(scope: AccessScope, more: AccessScope): AccessScope {
+  const users = scope.users === "all" || more.users === "all" ? "all" : new Set([...scope.users, ...more.users]);
+  return { users, publicLinks: scope.publicLinks || more.publicLinks };
+}
+
+type AccessListener = (workspaceId: ID, scope: AccessScope) => Promise<void>;
 
 /**
  * In-process fan-out of committed changes to live connections.
  * To run several server instances, replace this with Postgres LISTEN/NOTIFY or Redis
- * behind the same three methods.
+ * behind the same methods.
  */
 export class Hub {
   private channels = new Map<string, Set<Subscriber>>();
   private subscriptions = new Map<Subscriber, Set<string>>();
+  /** Workspace each followed channel belongs to, so access can be re-checked workspace by workspace. */
+  private workspaces = new Map<string, ID>();
+  private accessListeners: AccessListener[] = [];
+  /** Per workspace, the re-check that waits for the running one, and the end of the queue. */
+  private waiting = new Map<ID, { scope: AccessScope; done: Promise<void> }>();
+  private queued = new Map<ID, Promise<void>>();
 
-  subscribe(channel: string, subscriber: Subscriber): void {
+  subscribe(channel: string, subscriber: Subscriber, workspaceId: ID): void {
     let set = this.channels.get(channel);
     if (!set) this.channels.set(channel, (set = new Set()));
     set.add(subscriber);
+    this.workspaces.set(channel, workspaceId);
     let own = this.subscriptions.get(subscriber);
     if (!own) this.subscriptions.set(subscriber, (own = new Set()));
     own.add(channel);
@@ -26,7 +54,10 @@ export class Hub {
     const set = this.channels.get(channel);
     if (set) {
       set.delete(subscriber);
-      if (set.size === 0) this.channels.delete(channel);
+      if (set.size === 0) {
+        this.channels.delete(channel);
+        this.workspaces.delete(channel);
+      }
     }
     this.subscriptions.get(subscriber)?.delete(channel);
   }
@@ -36,7 +67,26 @@ export class Hub {
     this.subscriptions.delete(subscriber);
   }
 
-  publish(changes: Change[]): void {
+  /** Every live connection following something in a workspace, with the channels it follows there. */
+  subscribersIn(workspaceId: ID): Map<Subscriber, string[]> {
+    const found = new Map<Subscriber, string[]>();
+    for (const [channel, owner] of this.workspaces) {
+      if (owner !== workspaceId) continue;
+      for (const subscriber of this.channels.get(channel) ?? []) {
+        const list = found.get(subscriber);
+        if (list) list.push(channel);
+        else found.set(subscriber, [channel]);
+      }
+    }
+    return found;
+  }
+
+  /** The people with a live connection on a channel. */
+  usersOn(channel: string): Set<ID> {
+    return new Set([...(this.channels.get(channel) ?? [])].map((subscriber) => subscriber.userId));
+  }
+
+  publish(changes: Change[], visible?: Visibility): void {
     const byChannel = new Map<string, Change[]>();
     for (const change of changes) {
       const list = byChannel.get(change.channel);
@@ -45,8 +95,52 @@ export class Hub {
     }
     for (const [channel, list] of byChannel) {
       for (const subscriber of this.channels.get(channel) ?? []) {
-        subscriber.send({ t: "changes", changes: list });
+        const allowed = visible ? list.filter((change) => visible(change, subscriber)) : list;
+        if (allowed.length > 0) subscriber.send({ t: "changes", changes: allowed });
       }
     }
+  }
+
+  /**
+   * Tells live connections that something outside the journal changed, optionally only to some users.
+   * The message carries no content: receivers fetch it, and the fetch checks their access.
+   */
+  emit(channel: string, name: string, payload: Record<string, unknown> = {}, onlyUsers?: ReadonlySet<ID>): void {
+    for (const subscriber of this.channels.get(channel) ?? []) {
+      if (!onlyUsers || onlyUsers.has(subscriber.userId)) subscriber.send({ t: "event", name, payload });
+    }
+  }
+
+  /** Registers what must be re-checked when who-sees-what changes in a workspace. Listeners run in order. */
+  onAccessChanged(listener: AccessListener): void {
+    this.accessListeners.push(listener);
+  }
+
+  /**
+   * Call after anything that changes who may see or edit what: sharing settings, a move across a
+   * shared boundary, a role, a removal. Live connections in `scope` are re-checked so nobody keeps
+   * receiving what they lost, and they load what they gained.
+   *
+   * Nobody needs to wait for it: the returned promise never fails, errors are logged. Re-checks of
+   * a workspace run one after the other, each reading access as it is when it starts, so an older
+   * one can never undo what a newer one decided; those waiting meanwhile are folded into one.
+   */
+  accessChanged(workspaceId: ID, scope: AccessScope = EVERYONE): Promise<void> {
+    const waiting = this.waiting.get(workspaceId);
+    if (waiting) {
+      waiting.scope = widened(waiting.scope, scope);
+      return waiting.done;
+    }
+    const entry = { scope, done: Promise.resolve() };
+    entry.done = (this.queued.get(workspaceId) ?? Promise.resolve()).then(async () => {
+      this.waiting.delete(workspaceId);
+      for (const listener of this.accessListeners) {
+        await listener(workspaceId, entry.scope).catch((error: unknown) => console.error("access re-check failed", error));
+      }
+      if (this.queued.get(workspaceId) === entry.done) this.queued.delete(workspaceId);
+    });
+    this.waiting.set(workspaceId, entry);
+    this.queued.set(workspaceId, entry.done);
+    return entry.done;
   }
 }

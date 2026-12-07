@@ -1,12 +1,14 @@
 import {
-  applyChange,
+  applyChanges as applyConfirmed,
   applyOps,
   databaseChannel,
   emptyRecords,
   newId,
   OpError,
   parseChannel,
+  resolveAccess,
   treeChannel,
+  writeTargets,
   type Change,
   type DatabaseSnapshot,
   type ID,
@@ -21,8 +23,9 @@ import {
   type WorkspaceSnapshot,
 } from "@app/shared";
 import { create } from "zustand";
+import { t } from "../i18n";
 import { api, ApiError } from "./api";
-import { closeCollab } from "./collab";
+import { closeCollab } from "./collab-state";
 import { createSyncClient } from "./sync";
 
 export interface User {
@@ -109,11 +112,11 @@ export function notify(message: string): void {
 
 // ---------------------------------------------------------------- confirmed data
 
-function applyChanges(changes: Change[]): void {
+/** Takes in changes the server confirmed, whichever way they arrived: the live channel, or the answer to a request. */
+export function applyChanges(changes: Change[]): void {
   if (changes.length === 0) return;
   const state = get();
-  let base = state.base;
-  for (const change of changes) base = applyChange(base, change, tombstones);
+  const base = applyConfirmed(state.base, changes, tombstones);
   if (base !== state.base) set({ base, records: overlay(base, state.pending) });
   if (changes.some((change) => !state.members[change.actorId])) void refreshMembers();
 }
@@ -144,24 +147,44 @@ function commitBase(base: Records, extra: Partial<State> = {}): void {
 const withoutKeys = <T,>(source: Record<ID, T>, keep: (value: T) => boolean): Record<ID, T> =>
   Object.fromEntries(Object.entries(source).filter(([, value]) => keep(value)));
 
+/**
+ * Loads the page tree as this person sees it. With `replace`, what the server no longer sends is
+ * dropped: pages deleted or no longer shared with them, and everything of the databases among them.
+ */
 async function loadWorkspace(workspaceId: ID, replace: boolean): Promise<void> {
   const snapshot = await api<WorkspaceSnapshot>("GET", `/api/workspaces/${workspaceId}/snapshot`);
-  const drop = replace
-    ? (records: Records): Records => ({
-        ...records,
-        pages: withoutKeys(records.pages, (page) => page.databaseId !== null || page.seq > snapshot.seq),
-        properties: { ...records.properties },
-        views: { ...records.views },
-      })
-    : undefined;
-  commitBase(mergeSnapshot(get().base, { pages: snapshot.pages }, drop), {
-    members: Object.fromEntries(snapshot.members.map((member) => [member.userId, member])),
-  });
+  if (get().workspace?.id !== workspaceId) return;
+  const members = Object.fromEntries(snapshot.members.map((member) => [member.userId, member]));
+  if (!replace) {
+    commitBase(mergeSnapshot(get().base, { pages: snapshot.pages }), { members });
+  } else {
+    const sent = new Set(snapshot.pages.map((page) => page.id));
+    // What arrived on the live channel after the snapshot was taken is newer than it, and stays.
+    const kept = (records: Records, pageId: ID) => sent.has(pageId) || (records.pages[pageId]?.seq ?? 0) > snapshot.seq;
+    const drop = (records: Records): Records => ({
+      pages: withoutKeys(records.pages, (page) => kept(records, page.databaseId ?? page.id)),
+      properties: withoutKeys(records.properties, (property) => kept(records, property.databaseId)),
+      views: withoutKeys(records.views, (view) => kept(records, view.databaseId)),
+    });
+    const base = mergeSnapshot(get().base, { pages: snapshot.pages }, drop);
+    // A database that is gone stops being followed; one that was refused and is back loads again.
+    const databases: State["databases"] = {};
+    for (const [databaseId, status] of Object.entries(get().databases)) {
+      const visible = Boolean(base.pages[databaseId]);
+      if (visible === (status !== "missing")) databases[databaseId] = status;
+      else sync.unsubscribe(databaseChannel(databaseId));
+    }
+    commitBase(base, { members, databases });
+  }
   sync.subscribe(treeChannel(workspaceId), snapshot.seq);
 }
 
 async function loadDatabase(databaseId: ID, replace: boolean): Promise<void> {
+  // `user` is a new object at every sign-in: comparing it tells a new session, even of the same person.
+  const { user, workspace } = get();
   const snapshot = await api<DatabaseSnapshot>("GET", `/api/databases/${databaseId}/snapshot`);
+  // Signed out, or moved to another workspace, meanwhile: these rows belong to a session that is gone.
+  if (!workspace || get().user !== user || get().workspace?.id !== workspace.id) return;
   const stale = <T extends { seq: number }>(record: T) => record.seq <= snapshot.seq;
   const drop = replace
     ? (records: Records): Records => ({
@@ -202,6 +225,8 @@ export function ensureDatabase(databaseId: ID): void {
 
 /** Fetches a page that is not in memory yet, typically a database row opened from a link. */
 export async function fetchPage(pageId: ID): Promise<Page | null> {
+  // Someone reading a public link has no session: the server would only refuse.
+  if (!get().workspace) return null;
   try {
     const { page } = await api<{ page: Page }>("GET", `/api/pages/${pageId}`);
     if (page.workspaceId !== get().workspace?.id) return null;
@@ -239,14 +264,59 @@ async function refreshMembers(): Promise<void> {
   }
 }
 
+/** Forgets a database this person may no longer read, with its rows, schema and views. */
+function forgetDatabase(databaseId: ID): void {
+  sync.unsubscribe(databaseChannel(databaseId));
+  const base = get().base;
+  commitBase(
+    {
+      pages: withoutKeys(base.pages, (page) => page.databaseId !== databaseId),
+      properties: withoutKeys(base.properties, (property) => property.databaseId !== databaseId),
+      views: withoutKeys(base.views, (view) => view.databaseId !== databaseId),
+    },
+    { databases: { ...get().databases, [databaseId]: "missing" } },
+  );
+}
+
+const RELOAD_ATTEMPTS = 4;
+
+/**
+ * Loads again what the server says changed wholesale: too much history was missed, or who may see
+ * what is no longer the same. For the page tree this starts with the person's own role, which
+ * may be what changed, down to no longer belonging to the workspace at all.
+ */
+async function reload(channel: string, attempt = 1): Promise<void> {
+  const parsed = parseChannel(channel);
+  const workspace = get().workspace;
+  if (!parsed || !workspace) return;
+  try {
+    if (parsed.kind === "db") return await loadDatabase(parsed.id, true);
+    if (parsed.id !== workspace.id) return;
+    const me = await api<{ workspaces: WorkspaceInfo[] }>("GET", "/api/me");
+    const current = me.workspaces.find((item) => item.id === workspace.id);
+    if (!current) {
+      resetSession("loading");
+      return await boot();
+    }
+    if (get().workspace?.id !== workspace.id) return;
+    set({ workspace: current });
+    await loadWorkspace(workspace.id, true);
+  } catch (error) {
+    if (get().workspace?.id !== workspace.id) return;
+    if (error instanceof ApiError && error.status === 401) return resetSession("anonymous");
+    if (error instanceof ApiError && error.status < 500) {
+      if (parsed.kind === "db") forgetDatabase(parsed.id);
+      return;
+    }
+    // The network or the server is having a moment; a reconnection of the live channel asks again anyway.
+    if (attempt < RELOAD_ATTEMPTS) setTimeout(() => void reload(channel, attempt + 1), 1_000 * 2 ** attempt);
+  }
+}
+
 const sync = createSyncClient({
   onChanges: applyChanges,
   onResync(channels) {
-    for (const channel of channels) {
-      const parsed = parseChannel(channel);
-      if (!parsed) continue;
-      void (parsed.kind === "tree" ? loadWorkspace(parsed.id, true) : loadDatabase(parsed.id, true)).catch(() => {});
-    }
+    for (const channel of channels) void reload(channel);
   },
   onStatus: (online) => set({ online }),
   onStruggling() {
@@ -259,6 +329,8 @@ const sync = createSyncClient({
 // ---------------------------------------------------------------- writes
 
 let flushing = false;
+/** Who waits to know whether the server accepted a transaction, by transaction id. */
+const verdicts = new Map<string, (accepted: boolean) => void>();
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -286,7 +358,7 @@ async function flush(): Promise<void> {
       } catch (error) {
         if (error instanceof ApiError && error.status === 401) {
           resetSession("anonymous");
-          notify("Votre session a expiré.");
+          notify(t("Votre session a expiré."));
           return;
         }
         if (!(error instanceof ApiError) || error.status >= 500) {
@@ -300,12 +372,19 @@ async function flush(): Promise<void> {
       failures = 0;
       const state = get();
       if (state.workspace?.id !== workspace.id) return;
-      let base = state.base;
-      for (const change of confirmed) base = applyChange(base, change, tombstones);
+      const base = applyConfirmed(state.base, confirmed, tombstones);
       // A later transaction that built on a refused one no longer applies; the server refuses it in turn.
       const pending = state.pending.filter((item) => item.txId !== tx.txId);
       set({ base, pending, records: overlay(base, pending), unsent: false });
-      if (refusal) notify(`Modification refusée : ${refusal}`);
+      if (refusal) notify(t("Modification refusée : {reason}", { reason: refusal }));
+      const settle = verdicts.get(tx.txId);
+      verdicts.delete(tx.txId);
+      try {
+        settle?.(refusal === null);
+      } catch (error) {
+        // A caller's mistake must not stop the rest of the queue from being sent.
+        console.error(error);
+      }
     }
   } finally {
     flushing = false;
@@ -316,12 +395,26 @@ async function flush(): Promise<void> {
 /**
  * Applies operations immediately on screen and sends them to the server.
  * Returns false when the operations are invalid, in which case nothing changes.
+ * `onVerdict` learns, once the server has answered, whether it accepted them; it is never called
+ * when this returns false, since nothing was sent.
  */
-export function mutate(ops: Op[]): boolean {
+export function mutate(ops: Op[], onVerdict?: (accepted: boolean) => void): boolean {
   const state = get();
   if (!state.user || !state.workspace || ops.length === 0) return false;
-  if (state.workspace.role === "guest") {
-    notify("Vous avez un accès en lecture seule.");
+  // The server decides; this only spares a change that would flash on screen before being refused.
+  const { id: userId } = state.user;
+  const { role } = state.workspace;
+  const refused = ops.some((op) => {
+    const targets = writeTargets(op, state.records);
+    const readOnly = (pageId: ID) => {
+      if (!state.records.pages[pageId]) return false; // created by this very batch, or checked by the server
+      const access = resolveAccess((id) => state.records.pages[id], pageId, userId, role);
+      return access !== "write" && access !== "admin";
+    };
+    return (targets.root && role === "guest") || targets.pages.some(readOnly);
+  });
+  if (refused) {
+    notify(t("Vous avez un accès en lecture seule."));
     return false;
   }
   const ctx: OpContext = { workspaceId: state.workspace.id, userId: state.user.id, now: new Date().toISOString() };
@@ -329,10 +422,12 @@ export function mutate(ops: Op[]): boolean {
   try {
     records = applyOps(state.records, ops, ctx);
   } catch (error) {
-    notify(error instanceof OpError ? `Action impossible : ${error.message}` : "Action impossible.");
+    notify(error instanceof OpError ? t("Action impossible : {reason}", { reason: error.message }) : t("Action impossible."));
     return false;
   }
-  set({ records, pending: [...state.pending, { txId: newId(), ops, ctx }] });
+  const txId = newId();
+  if (onVerdict) verdicts.set(txId, onVerdict);
+  set({ records, pending: [...state.pending, { txId, ops, ctx }] });
   void flush();
   return true;
 }
@@ -347,21 +442,25 @@ function resetSession(boot: BootStatus): void {
   sync.stop();
   closeCollab();
   tombstones.clear();
+  // What was waiting to be sent is dropped with the session: it will never be accepted.
+  for (const settle of verdicts.values()) settle(false);
+  verdicts.clear();
   set({ ...initial, instance: get().instance, boot, toasts: get().toasts });
 }
 
 /** Works out who is using the app and loads their workspace. */
 export async function boot(): Promise<void> {
   try {
-    const instance = await api<State["instance"]>("GET", "/api/instance");
+    // Asked together: who the person is does not depend on what the instance is called.
+    const [instance, me] = await Promise.all([
+      api<State["instance"]>("GET", "/api/instance"),
+      api<{ user: User; workspaces: WorkspaceInfo[] }>("GET", "/api/me").catch((error) => {
+        if (error instanceof ApiError && error.status === 401) return null;
+        throw error;
+      }),
+    ]);
     set({ instance });
-    let me: { user: User; workspaces: WorkspaceInfo[] };
-    try {
-      me = await api("GET", "/api/me");
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) return resetSession("anonymous");
-      throw error;
-    }
+    if (!me) return resetSession("anonymous");
     const workspace = me.workspaces[0];
     if (!workspace) {
       set({ user: me.user, workspace: null, boot: instance.setupRequired ? "setup" : "no-workspace" });
@@ -375,6 +474,17 @@ export async function boot(): Promise<void> {
     set({ boot: "error" });
   }
 }
+
+/**
+ * Lets someone without an account read a public page: the page body shows each reader to the
+ * others, so the reader needs a name. It gives no right to anything; a signed-in person keeps theirs.
+ */
+export function readAsVisitor(): void {
+  if (!get().user) set({ user: { id: VISITOR_ID, name: t("Visiteur"), email: "", image: null } });
+}
+
+/** The id of the stand-in for someone reading a public page without an account. */
+export const VISITOR_ID = "visitor";
 
 export async function signOut(): Promise<void> {
   await api("POST", "/api/auth/sign-out", {}).catch(() => {});

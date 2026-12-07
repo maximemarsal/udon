@@ -1,26 +1,36 @@
 import {
+  dayString,
   formatNumber,
-  newId,
-  OPTION_COLORS,
+  formatUniqueId,
+  formulaProblem,
   isDateValue,
+  isDerived,
+  isFileList,
+  isIdList,
+  isMirror,
+  optionsOf,
   readValue,
-  type DateValue,
-  type OptionColor,
+  type ID,
   type Page,
   type PropValue,
   type Property,
-  type SelectOption,
+  type ValueContext,
 } from "@app/shared";
-import { ArrowUpRight, Check, ChevronLeft, MoreHorizontal, Trash2, X } from "lucide-react";
-import { Popover } from "radix-ui";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import { ArrowUpRight, FileText, Paperclip, TriangleAlert } from "lucide-react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { locale, t, translateRemote } from "../i18n";
+import { isImage } from "../lib/files";
 import { mutate, notify, useStore } from "../lib/store";
-import { Avatar, cx, IconButton, menuItem, menuLabel, panel, TextInput } from "../ui";
-import { formatDate, formatMoment, isComputed, parseNumber, writeValue } from "./meta";
+import { Avatar, cx } from "../ui";
+import { DateEditor, FilesEditor, PersonEditor, RelationEditor, SelectEditor, Tag } from "./editors";
+import { editableNumber, formatDate, formatMoment, parseNumber, writeValue } from "./meta";
+import { Floating } from "./pickers";
 
 export interface ValueProps {
   page: Page;
   property: Property;
+  values: ValueContext;
   editing: boolean;
   /** A character typed on the selected cell, which starts the edit and replaces the content. */
   seed?: string | null;
@@ -29,37 +39,7 @@ export interface ValueProps {
   onTab?(backwards: boolean): void;
   /** `cell` inside a table, `field` in the property list of a row page. */
   variant: "cell" | "field";
-}
-
-const colorNames: Record<OptionColor, string> = {
-  gray: "Gris",
-  brown: "Marron",
-  orange: "Orange",
-  yellow: "Jaune",
-  green: "Vert",
-  blue: "Bleu",
-  purple: "Violet",
-  pink: "Rose",
-  red: "Rouge",
-};
-
-export function Tag({ option, onRemove }: { option: SelectOption; onRemove?: () => void }) {
-  return (
-    <span className="tag" style={{ background: `var(--tag-${option.color})` }}>
-      <span className="truncate">{option.name}</span>
-      {onRemove && (
-        <button
-          type="button"
-          aria-label={`Retirer ${option.name}`}
-          className="-mr-1 ml-0.5 flex size-4 items-center justify-center rounded-sm opacity-60 hover:opacity-100"
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={onRemove}
-        >
-          <X className="size-3" />
-        </button>
-      )}
-    </span>
-  );
+  readOnly?: boolean;
 }
 
 const textTypes = new Set(["title", "text", "url", "email", "phone", "number"]);
@@ -69,16 +49,207 @@ export function startsOnTyping(property: Property): boolean {
   return textTypes.has(property.type);
 }
 
+/** Whether clicking the value opens an editor (a checkbox or a button act at once instead). */
+export function opensEditor(property: Property): boolean {
+  if (property.type === "checkbox") return false;
+  return isMirror(property) || !isDerived(property);
+}
+
+function linkOf(property: Property, value: PropValue): string | null {
+  if (typeof value !== "string" || !value) return null;
+  if (property.type === "url") return /^[a-z][a-z0-9+.-]*:/i.test(value) ? (/^https?:/i.test(value) ? value : null) : `https://${value}`;
+  if (property.type === "email") return `mailto:${value}`;
+  if (property.type === "phone") return `tel:${value.replace(/[^\d+]/g, "")}`;
+  return null;
+}
+
+/** Presses a button property: applies its actions to the row, all at once. */
+export function pressButton(page: Page, property: Property): void {
+  const { records, user } = useStore.getState();
+  const props: Record<ID, PropValue> = {};
+  for (const action of property.config.actions ?? []) {
+    const target = records.properties[action.propertyId];
+    if (!target || target.databaseId !== property.databaseId || target.type === "title" || isDerived(target)) continue;
+    let value = action.value;
+    if (target.type === "date" && value === "@today") value = { start: dayString(new Date()) };
+    if (target.type === "person" && value === "@me") {
+      const current = page.props[target.id];
+      const people = isIdList(current) ? current : [];
+      value = !user || people.includes(user.id) ? people : [...people, user.id];
+    }
+    props[target.id] = value;
+  }
+  if (Object.keys(props).length === 0) notify(t("Ce bouton ne fait encore rien : ajoutez-lui une action dans ses réglages."));
+  else mutate([{ type: "page.setProps", id: page.id, props }]);
+}
+
+function PageChip({ id, values }: { id: ID; values: ValueContext }) {
+  const page = values.records?.pages[id];
+  if (!page || page.deletedAt) return null;
+  return (
+    <Link
+      to="/p/$pageId"
+      params={{ pageId: id }}
+      className="inline-flex h-[22px] min-w-0 max-w-full flex-none items-center gap-1 rounded px-1 text-sm underline decoration-line-strong underline-offset-2 hover:bg-active"
+      onClick={(event) => event.stopPropagation()}
+    >
+      {page.icon ? <span className="flex-none text-xs">{page.icon}</span> : <FileText className="size-3.5 flex-none text-faint" strokeWidth={1.75} />}
+      <span className={cx("truncate", !page.title && "text-faint")}>{page.title || t("Sans titre")}</span>
+    </Link>
+  );
+}
+
+function Person({ id, values }: { id: ID; values: ValueContext }) {
+  const member = values.members?.[id];
+  if (!member) return null;
+  return (
+    <span className="flex min-w-0 flex-none items-center gap-1.5">
+      <Avatar id={member.userId} name={member.name} size={18} />
+      <span className="truncate">{member.name}</span>
+    </span>
+  );
+}
+
+/** A value whose type is only known once computed: the result of a formula or a rollup. */
+function Computed({ value, property }: { value: PropValue; property: Property }) {
+  if (typeof value === "boolean") return <span role="img" aria-label={value ? t("Vrai") : t("Faux")} data-checked={value} className="check pointer-events-none" />;
+  if (typeof value === "number") {
+    const percent = property.type === "rollup" && (property.config.aggregate === "percent_checked" || property.config.aggregate === "percent_not_empty");
+    return <span className="truncate tabular-nums">{formatNumber(value, percent ? { numberFormat: "percent" } : property.config, locale)}</span>;
+  }
+  if (isDateValue(value)) return <span className="truncate">{formatDate(value)}</span>;
+  return typeof value === "string" ? <span className="truncate">{value}</span> : null;
+}
+
+/**
+ * What a value looks like when nobody is editing it. Returns null for an empty value,
+ * so that each place decides what emptiness looks like.
+ */
+export function ValueDisplay({ page, property, values, wrap, readOnly }: { page: Page; property: Property; values: ValueContext; wrap?: boolean; readOnly?: boolean }): ReactNode {
+  const value = readValue(page, property, values);
+  const line = wrap ? "whitespace-pre-wrap break-words" : "truncate";
+  switch (property.type) {
+    case "title":
+    case "text":
+    case "url":
+    case "email":
+    case "phone":
+      if (typeof value !== "string" || !value) return null;
+      return <span className={cx(line, property.type === "title" && "font-medium", linkOf(property, value) && "underline decoration-line-strong underline-offset-2")}>{value}</span>;
+    case "number":
+      return typeof value === "number" ? <span className="truncate tabular-nums">{formatNumber(value, property.config, locale)}</span> : null;
+    case "checkbox":
+      return (
+        <span
+          role="checkbox"
+          aria-checked={value === true}
+          aria-label={property.name}
+          aria-disabled={readOnly}
+          data-checked={value === true}
+          className={cx("check", readOnly && "pointer-events-none")}
+          onClick={(event) => {
+            event.stopPropagation();
+            writeValue(page, property, value !== true);
+          }}
+        />
+      );
+    case "select":
+    case "status":
+    case "multi_select": {
+      const ids = isIdList(value) ? value : typeof value === "string" ? [value] : [];
+      const options = optionsOf(property.config);
+      const chosen = ids.map((id) => options.find((option) => option.id === id)).filter((option) => option !== undefined);
+      return chosen.length ? chosen.map((option) => <Tag key={option.id} option={option} dot={property.type === "status"} />) : null;
+    }
+    case "date":
+      return isDateValue(value) ? <span className="truncate">{formatDate(value)}</span> : null;
+    case "person": {
+      const people = isIdList(value) ? value.filter((id) => values.members?.[id]) : [];
+      return people.length ? people.map((id) => <Person key={id} id={id} values={values} />) : null;
+    }
+    case "relation": {
+      const rows = isIdList(value) ? value.filter((id) => values.records?.pages[id] && !values.records.pages[id]!.deletedAt) : [];
+      return rows.length ? rows.map((id) => <PageChip key={id} id={id} values={values} />) : null;
+    }
+    case "files": {
+      const files = isFileList(value) ? value : [];
+      return files.length
+        ? files.map((file) => (
+            <a
+              key={file.id}
+              href={file.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={file.name}
+              className="inline-flex h-[22px] min-w-0 max-w-40 flex-none items-center gap-1 rounded bg-hover px-1.5 text-xs hover:bg-active"
+              onClick={(event) => event.stopPropagation()}
+            >
+              {isImage(file) ? <img src={file.url} alt="" className="size-4 flex-none rounded-sm object-cover" /> : <Paperclip className="size-3 flex-none text-muted" />}
+              <span className="truncate">{file.name}</span>
+            </a>
+          ))
+        : null;
+    }
+    case "created_time":
+    case "last_edited_time":
+      return <span className="truncate text-muted">{formatMoment(value)}</span>;
+    case "created_by":
+    case "last_edited_by":
+      return typeof value === "string" ? <Person id={value} values={values} /> : null;
+    case "unique_id":
+      return typeof value === "number" ? <span className="truncate tabular-nums text-muted">{formatUniqueId(value, property.config)}</span> : null;
+    case "formula": {
+      const failure = formulaProblem(page, property, values);
+      if (failure) {
+        const problem = translateRemote(failure);
+        return (
+          <span className="flex min-w-0 items-center gap-1 text-danger" title={problem}>
+            <TriangleAlert className="size-3.5 flex-none" />
+            <span className="truncate text-xs">{problem}</span>
+          </span>
+        );
+      }
+      return <Computed value={value} property={property} />;
+    }
+    case "rollup":
+      return <Computed value={value} property={property} />;
+    case "button":
+      return (
+        <button
+          type="button"
+          disabled={readOnly}
+          className="h-6 max-w-full flex-none truncate rounded-md border border-line-strong bg-bg px-2 text-xs font-medium hover:bg-hover disabled:opacity-50"
+          onClick={(event) => {
+            event.stopPropagation();
+            pressButton(page, property);
+          }}
+        >
+          {property.config.label || property.name}
+        </button>
+      );
+  }
+}
+
 /** Shows one value of a row and, when `editing`, the editor for its type. */
 export function PropertyValue(props: ValueProps) {
-  const { page, property, editing, onEditing, variant } = props;
-  const value = readValue(page, property);
-  const empty = variant === "field" ? <span className="text-faint">Vide</span> : null;
+  const { page, property, values, editing, onEditing, variant, readOnly } = props;
+  const value = readValue(page, property, values);
+  const wrap = variant === "field";
+  // A formula or a rollup that gives a number lines up with the number columns.
+  const numeric = variant === "cell" && (property.type === "number" || ((property.type === "formula" || property.type === "rollup") && typeof value === "number"));
   const box = cx(
-    "relative flex min-h-[33px] w-full min-w-0 items-center px-2 py-1 text-sm",
-    variant === "field" && "rounded-md hover:bg-hover",
-    variant === "field" && editing && "bg-hover",
+    "relative flex min-h-[33px] w-full min-w-0 items-center gap-1 px-2 py-1 text-sm",
+    wrap ? "flex-wrap rounded-md" : "overflow-hidden",
+    wrap && !readOnly && opensEditor(property) && "hover:bg-hover",
+    wrap && editing && "bg-hover",
+    numeric && "justify-end",
   );
+  // Called, not rendered: an empty value has to be known here to show the placeholder instead.
+  const shown = ValueDisplay({ page, property, values, wrap, readOnly });
+  const content = shown ?? (wrap ? <span className="text-faint">{t("Vide")}</span> : null);
+  const display = <div className={box}>{content}</div>;
+  const open = editing && !readOnly;
+  const close = () => onEditing(false);
 
   switch (property.type) {
     case "title":
@@ -87,35 +258,18 @@ export function PropertyValue(props: ValueProps) {
     case "email":
     case "phone":
     case "number": {
-      if (editing) return <TextEditor {...props} box={box} />;
-      const text =
-        property.type === "number" ? formatNumber(value, property.config) : typeof value === "string" ? value : "";
-      const href =
-        typeof value !== "string" || !value
-          ? null
-          : property.type === "url"
-            ? /^[a-z][a-z0-9+.-]*:/i.test(value) ? value : `https://${value}`
-            : property.type === "email"
-              ? `mailto:${value}`
-              : property.type === "phone"
-                ? `tel:${value.replace(/[^\d+]/g, "")}`
-                : null;
+      if (open) return <TextEditor {...props} box={box} />;
+      const href = linkOf(property, value);
       return (
-        <div className={cx(box, "group/value", property.type === "number" && variant === "cell" && "justify-end tabular-nums")}>
-          {text ? (
-            <span className={cx("truncate", property.type === "title" && "font-medium", href && "underline decoration-line-strong underline-offset-2")}>
-              {text}
-            </span>
-          ) : (
-            empty
-          )}
-          {href && /^(https?|mailto|tel):/i.test(href) && (
+        <div className={cx(box, "group/value")}>
+          {content}
+          {href && (
             <a
               href={href}
               target={property.type === "url" ? "_blank" : undefined}
               rel="noopener noreferrer"
-              aria-label="Ouvrir"
-              title="Ouvrir"
+              aria-label={t("Ouvrir")}
+              title={t("Ouvrir")}
               className="absolute right-1 top-1/2 flex size-6 -translate-y-1/2 items-center justify-center rounded bg-raised text-muted opacity-0 shadow-pop hover:text-ink group-hover/value:opacity-100"
               onClick={(event) => event.stopPropagation()}
             >
@@ -125,125 +279,52 @@ export function PropertyValue(props: ValueProps) {
         </div>
       );
     }
-
-    case "checkbox":
-      return (
-        <div className={box}>
-          <span
-            role="checkbox"
-            aria-checked={value === true}
-            aria-label={property.name}
-            data-checked={value === true}
-            className="check"
-            onClick={(event) => {
-              event.stopPropagation();
-              writeValue(page, property, value !== true);
-            }}
-          />
-        </div>
-      );
-
     case "select":
+    case "status":
     case "multi_select": {
-      const options = property.config.options ?? [];
-      const ids = Array.isArray(value) ? value : typeof value === "string" ? [value] : [];
+      const ids = isIdList(value) ? value : typeof value === "string" ? [value] : [];
+      const options = optionsOf(property.config);
       const chosen = ids.map((id) => options.find((option) => option.id === id)).filter((option) => option !== undefined);
       return (
-        <Floating open={editing} onOpenChange={onEditing} width={280} anchor={
-          <div className={cx(box, "gap-1 overflow-hidden")}>{chosen.length > 0 ? chosen.map((option) => <Tag key={option.id} option={option} />) : empty}</div>
-        }>
-          <SelectEditor page={page} property={property} selected={chosen} multi={property.type === "multi_select"} onClose={() => onEditing(false)} />
+        <Floating open={open} onOpenChange={onEditing} width={280} anchor={display}>
+          <SelectEditor page={page} property={property} selected={chosen} onClose={close} />
         </Floating>
       );
     }
-
     case "date":
       return (
-        <Floating open={editing} onOpenChange={onEditing} width={250} anchor={
-          <div className={box}>{isDateValue(value) ? <span className="truncate">{formatDate(value)}</span> : empty}</div>
-        }>
-          <DateEditor page={page} property={property} value={isDateValue(value) ? value : null} onClose={() => onEditing(false)} />
+        <Floating open={open} onOpenChange={onEditing} width={264} anchor={display}>
+          <DateEditor value={isDateValue(value) ? value : null} onChange={(next) => writeValue(page, property, next)} onClose={close} />
         </Floating>
       );
-
-    case "created_time":
-    case "last_edited_time":
+    case "person":
       return (
-        <div className={box}>
-          <span className="truncate text-muted">{formatMoment(value)}</span>
-        </div>
+        <Floating open={open} onOpenChange={onEditing} width={280} anchor={display}>
+          <PersonEditor page={page} property={property} selected={isIdList(value) ? value : []} />
+        </Floating>
       );
-
-    case "created_by":
-    case "last_edited_by":
+    case "relation":
       return (
-        <div className={box}>
-          <MemberName id={typeof value === "string" ? value : null} />
-        </div>
+        <Floating open={open} onOpenChange={onEditing} width={320} anchor={display}>
+          <RelationEditor page={page} property={property} selected={isIdList(value) ? value : []} values={values} />
+        </Floating>
       );
-
+    case "files":
+      return (
+        <Floating open={open} onOpenChange={onEditing} width={320} anchor={display}>
+          <FilesEditor page={page} property={property} files={isFileList(value) ? value : []} />
+        </Floating>
+      );
     default:
-      return <div className={cx(box, "text-faint")}>Bientôt disponible</div>;
+      return display;
   }
 }
 
-function MemberName({ id }: { id: string | null }) {
-  const member = useStore((state) => (id ? state.members[id] : undefined));
-  if (!member) return null;
-  return (
-    <span className="flex min-w-0 items-center gap-1.5">
-      <Avatar id={member.userId} name={member.name} size={18} />
-      <span className="truncate">{member.name}</span>
-    </span>
-  );
-}
-
-function Floating({
-  open,
-  onOpenChange,
-  anchor,
-  width,
-  children,
-}: {
-  open: boolean;
-  onOpenChange(open: boolean): void;
-  anchor: ReactNode;
-  width: number;
-  children: ReactNode;
-}) {
-  const anchorRef = useRef<HTMLDivElement>(null);
-  return (
-    <Popover.Root open={open} onOpenChange={onOpenChange}>
-      <Popover.Anchor asChild>
-        <div ref={anchorRef} className="w-full min-w-0">
-          {anchor}
-        </div>
-      </Popover.Anchor>
-      <Popover.Portal>
-        <Popover.Content
-          align="start"
-          sideOffset={2}
-          collisionPadding={8}
-          className={cx(panel, "overflow-hidden")}
-          style={{ width }}
-          // A click on the cell that owns the editor must not close and immediately reopen it.
-          onInteractOutside={(event) => {
-            if (anchorRef.current?.contains(event.target as Node)) event.preventDefault();
-          }}
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-        >
-          {children}
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
-  );
-}
-
-function TextEditor({ page, property, seed, onEditing, onTab, variant, box }: ValueProps & { box: string }) {
-  const stored = readValue(page, property);
-  // Numbers are edited the way they are displayed here: with a decimal comma.
-  const initial = stored === null ? "" : property.type === "number" ? String(stored).replace(".", ",") : String(stored);
+function TextEditor({ page, property, values, seed, onEditing, onTab, variant, box }: ValueProps & { box: string }) {
+  const stored = readValue(page, property, values);
+  const percent = property.config.numberFormat === "percent";
+  // Numbers are edited the way the language writes them: "1,5" in French, "1.5" in English.
+  const initial = stored === null ? "" : typeof stored === "number" ? editableNumber(stored, percent) : String(stored);
   const [text, setText] = useState(seed ?? initial);
   const done = useRef(false);
   const input = useRef<HTMLInputElement>(null);
@@ -258,9 +339,12 @@ function TextEditor({ page, property, seed, onEditing, onTab, variant, box }: Va
   const commit = () => {
     if (done.current) return;
     done.current = true;
+    // Opened and left as it was: nothing is written, not even the value rounded the way it was shown.
+    if (text === initial) return onEditing(false);
     if (property.type === "number") {
-      const number = parseNumber(text, property.config.numberFormat === "percent");
-      if (number === undefined) notify("Ce n'est pas un nombre valide.");
+      // In a percentage column, "12" means 12 %, as it reads.
+      const number = parseNumber(percent && !text.includes("%") ? `${text}%` : text, percent);
+      if (number === undefined) notify(t("Ce n'est pas un nombre valide."));
       else writeValue(page, property, number);
     } else {
       writeValue(page, property, text.trim() === "" ? null : text);
@@ -297,246 +381,6 @@ function TextEditor({ page, property, seed, onEditing, onTab, variant, box }: Va
           }
         }}
       />
-    </div>
-  );
-}
-
-const plain = (text: string) => text.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase().trim();
-
-function SelectEditor({
-  page,
-  property,
-  selected,
-  multi,
-  onClose,
-}: {
-  page: Page;
-  property: Property;
-  selected: SelectOption[];
-  multi: boolean;
-  onClose(): void;
-}) {
-  const options = property.config.options ?? [];
-  const [query, setQuery] = useState("");
-  const [index, setIndex] = useState(0);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const selectedIds = selected.map((option) => option.id);
-  const needle = plain(query);
-  const matches = options.filter((option) => plain(option.name).includes(needle));
-  const canCreate = needle !== "" && !options.some((option) => plain(option.name) === needle);
-  const count = matches.length + (canCreate ? 1 : 0);
-
-  useEffect(() => setIndex(0), [query]);
-
-  const write = (ids: string[]) => writeValue(page, property, multi ? (ids.length ? ids : null) : (ids[0] ?? null));
-
-  const pick = (id: string) => {
-    if (multi) write(selectedIds.includes(id) ? selectedIds.filter((item) => item !== id) : [...selectedIds, id]);
-    else {
-      write(selectedIds[0] === id ? [] : [id]);
-      onClose();
-    }
-    setQuery("");
-  };
-
-  const create = () => {
-    const option: SelectOption = {
-      id: newId(),
-      name: query.trim(),
-      color: OPTION_COLORS[(options.length + 1) % OPTION_COLORS.length]!,
-    };
-    // The new option and its use on this row travel together: both happen or neither.
-    mutate([
-      { type: "option.create", propertyId: property.id, option },
-      { type: "page.setProps", id: page.id, props: { [property.id]: multi ? [...selectedIds, option.id] : option.id } },
-    ]);
-    setQuery("");
-    if (!multi) onClose();
-  };
-
-  const editingOption = options.find((option) => option.id === editingId);
-  if (editingOption) {
-    return (
-      <OptionEditor
-        option={editingOption}
-        onBack={() => setEditingId(null)}
-        onChange={(patch) => mutate([{ type: "option.update", propertyId: property.id, optionId: editingOption.id, patch }])}
-        onDelete={() => {
-          mutate([{ type: "option.delete", propertyId: property.id, optionId: editingOption.id }]);
-          setEditingId(null);
-        }}
-      />
-    );
-  }
-
-  return (
-    <div>
-      <div className="flex flex-wrap items-center gap-1 border-b border-line bg-side px-2 py-1.5">
-        {selected.map((option) => (
-          <Tag key={option.id} option={option} onRemove={() => write(selectedIds.filter((id) => id !== option.id))} />
-        ))}
-        <input
-          autoFocus
-          value={query}
-          placeholder={selected.length === 0 ? "Rechercher ou créer une option" : ""}
-          aria-label="Rechercher ou créer une option"
-          className="h-6 min-w-16 flex-1 bg-transparent text-sm placeholder:text-faint"
-          onChange={(event) => setQuery(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "ArrowDown") setIndex((index + 1) % Math.max(1, count));
-            else if (event.key === "ArrowUp") setIndex((index - 1 + Math.max(1, count)) % Math.max(1, count));
-            else if (event.key === "Enter") {
-              const match = matches[index];
-              if (match) pick(match.id);
-              else if (canCreate) create();
-            } else if (event.key === "Backspace" && query === "" && selectedIds.length > 0) write(selectedIds.slice(0, -1));
-            else return;
-            event.preventDefault();
-          }}
-        />
-      </div>
-      <div className="max-h-64 overflow-y-auto p-1">
-        <div className={menuLabel}>{options.length === 0 ? "Tapez un nom pour créer une option" : "Choisissez une option ou créez-en une"}</div>
-        {matches.map((option, position) => (
-          <div
-            key={option.id}
-            role="option"
-            aria-selected={selectedIds.includes(option.id)}
-            className={cx("group/option flex h-7 cursor-pointer items-center gap-2 rounded px-2", position === index && "bg-hover")}
-            onMouseEnter={() => setIndex(position)}
-            onClick={() => pick(option.id)}
-          >
-            <span className="min-w-0 flex-1">
-              <Tag option={option} />
-            </span>
-            {selectedIds.includes(option.id) && <Check className="size-3.5 text-muted" />}
-            <IconButton
-              label="Modifier l'option"
-              className="size-5 opacity-0 group-hover/option:opacity-100"
-              onClick={(event) => {
-                event.stopPropagation();
-                setEditingId(option.id);
-              }}
-            >
-              <MoreHorizontal className="size-3.5" />
-            </IconButton>
-          </div>
-        ))}
-        {canCreate && (
-          <div
-            role="option"
-            aria-selected={false}
-            className={cx("flex h-7 cursor-pointer items-center gap-2 rounded px-2", index === matches.length && "bg-hover")}
-            onMouseEnter={() => setIndex(matches.length)}
-            onClick={create}
-          >
-            <span className="text-muted">Créer</span>
-            <Tag option={{ id: "new", name: query.trim(), color: OPTION_COLORS[(options.length + 1) % OPTION_COLORS.length]! }} />
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function OptionEditor({
-  option,
-  onBack,
-  onChange,
-  onDelete,
-}: {
-  option: SelectOption;
-  onBack(): void;
-  onChange(patch: { name?: string; color?: SelectOption["color"] }): void;
-  onDelete(): void;
-}) {
-  const [name, setName] = useState(option.name);
-  const rename = () => {
-    const next = name.trim();
-    if (next && next !== option.name) onChange({ name: next });
-    else setName(option.name);
-  };
-  return (
-    <div className="p-1">
-      <div className="flex items-center gap-1 p-1">
-        <IconButton label="Retour" onClick={onBack}>
-          <ChevronLeft className="size-4" />
-        </IconButton>
-        <TextInput
-          autoFocus
-          value={name}
-          aria-label="Nom de l'option"
-          className="h-7"
-          onChange={(event) => setName(event.target.value)}
-          onBlur={rename}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              rename();
-              onBack();
-            }
-          }}
-        />
-      </div>
-      <button type="button" className={menuItem} onClick={onDelete}>
-        <Trash2 className="size-4 text-muted" /> Supprimer l'option
-      </button>
-      <div className={menuLabel}>Couleur</div>
-      {OPTION_COLORS.map((color) => (
-        <button key={color} type="button" className={menuItem} onClick={() => onChange({ color })}>
-          <span className="size-4 rounded" style={{ background: `var(--tag-${color})` }} />
-          <span className="flex-1">{colorNames[color]}</span>
-          {option.color === color && <Check className="size-3.5 text-muted" />}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function DateEditor({ page, property, value, onClose }: { page: Page; property: Property; value: DateValue | null; onClose(): void }) {
-  const [withEnd, setWithEnd] = useState(Boolean(value?.end));
-  const day = (text: string | null | undefined) => (text ? text.slice(0, 10) : "");
-  const save = (next: { start?: string; end?: string | null }) => {
-    const start = next.start ?? day(value?.start);
-    if (!start) return;
-    const end = next.end === undefined ? (withEnd ? day(value?.end) : "") : next.end;
-    const result: PropValue = end && end >= start ? { start, end } : { start };
-    writeValue(page, property, result);
-  };
-  const field = "h-8 w-full rounded-md border border-line-strong bg-bg px-2 text-sm focus:border-accent";
-  return (
-    <div className="space-y-2 p-2.5">
-      <label className="block">
-        <span className="mb-1 block text-xs text-muted">{withEnd ? "Début" : "Date"}</span>
-        <input type="date" autoFocus className={field} value={day(value?.start)} onChange={(event) => save({ start: event.target.value })} />
-      </label>
-      {withEnd && (
-        <label className="block">
-          <span className="mb-1 block text-xs text-muted">Fin</span>
-          <input type="date" className={field} min={day(value?.start)} value={day(value?.end)} onChange={(event) => save({ end: event.target.value || null })} />
-        </label>
-      )}
-      <label className="flex h-7 cursor-pointer items-center justify-between gap-2 text-sm">
-        Date de fin
-        <input
-          type="checkbox"
-          className="check"
-          checked={withEnd}
-          onChange={(event) => {
-            setWithEnd(event.target.checked);
-            if (!event.target.checked) save({ end: null });
-          }}
-        />
-      </label>
-      <button
-        type="button"
-        className={cx(menuItem, "-mx-1 w-[calc(100%+8px)] text-muted")}
-        onClick={() => {
-          writeValue(page, property, null);
-          onClose();
-        }}
-      >
-        Effacer
-      </button>
     </div>
   );
 }

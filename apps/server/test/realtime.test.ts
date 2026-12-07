@@ -323,6 +323,28 @@ describe("real-time data", () => {
     expect(config.properties).toEqual([{ id: amountId, visible: true, width: 220 }]);
   });
 
+  it("stores the views of a linked block with the database, apart from its own", async () => {
+    const linkId = newId();
+    const viewId = newId();
+    const bobLive = await bob.live([databaseChannel(database.databaseId)]);
+    const created = await alice.tx(workspaceId, [
+      { type: "view.create", id: viewId, databaseId: database.databaseId, linkId, name: "Suivi", viewType: "table", position: "a5", config: { hideEmptyGroups: true } },
+    ]);
+    expect(created.status).toBe(200);
+    await bobLive.waitFor((changes) => changes.some((change) => change.id === viewId));
+    bobLive.close();
+
+    const snapshot = await bob.request<DatabaseSnapshot>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    const stored = snapshot.data.views.find((view) => view.id === viewId)!;
+    expect(stored.linkId).toBe(linkId);
+    expect(stored.config.hideEmptyGroups).toBe(true);
+    expect(snapshot.data.views.filter((view) => view.linkId === null).map((view) => view.id)).toEqual([database.viewId]);
+
+    // Each is the last view of its place, whatever the other place holds.
+    expect((await alice.tx(workspaceId, [{ type: "view.delete", id: viewId }])).status).toBe(400);
+    expect((await alice.tx(workspaceId, [{ type: "view.delete", id: database.viewId }])).status).toBe(400);
+  });
+
   it("does not let a stranger subscribe or write", async () => {
     const stranger = new Client("stranger");
     const invite = await alice.request<{ token: string }>("POST", `/api/workspaces/${workspaceId}/invites`);

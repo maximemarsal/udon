@@ -15,6 +15,27 @@
       "when": 1796597255909,
       "tag": "0001_keen_mastermind",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796600293294,
+      "tag": "0002_romantic_red_hulk",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796649059203,
+      "tag": "0003_yielding_hulk",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796656254364,
+      "tag": "0004_messy_loners",
+      "breakpoints": true
     }
   ]
 }
