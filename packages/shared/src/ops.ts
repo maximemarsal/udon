@@ -52,23 +52,34 @@ const option = z.object({
   group: z.enum(STATUS_GROUPS).optional(),
 });
 
-const propertyConfig = z
-  .object({
-    options: z.array(option).max(MAX_OPTIONS).optional(),
-    numberFormat: z.enum(["number", "integer", "percent", "euro", "dollar"]).optional(),
-    databaseId: id.optional(),
-    reverseOf: id.optional(),
-    pairedId: id.optional(),
-    relationId: id.optional(),
-    targetId: id.optional(),
-    aggregate: z.enum(ROLLUP_FUNCTIONS).optional(),
-    expression: z.string().max(MAX_FORMULA_LENGTH).optional(),
-    prefix: z.string().max(20).optional(),
-    label: z.string().max(100).optional(),
-    actions: z.array(z.object({ propertyId: id, value: propValue })).max(20).optional(),
-  })
-  .loose()
-  .refine(bounded, "configuration too large");
+/**
+ * A change to a configuration: what it names is set, what it sets to `null` is taken away, and the
+ * rest stays. Taking a setting away is how undoing gives back a configuration that did not have it.
+ */
+function patchOf<S extends Record<string, z.ZodType>>(shape: S) {
+  const nullable = Object.fromEntries(Object.entries(shape).map(([key, schema]) => [key, schema.nullable()]));
+  return z
+    .object(nullable as { [K in keyof S]: z.ZodNullable<S[K]> })
+    .loose()
+    .refine(bounded, "configuration too large");
+}
+
+const propertyConfigShape = {
+  options: z.array(option).max(MAX_OPTIONS).optional(),
+  numberFormat: z.enum(["number", "integer", "percent", "euro", "dollar"]).optional(),
+  databaseId: id.optional(),
+  reverseOf: id.optional(),
+  pairedId: id.optional(),
+  relationId: id.optional(),
+  targetId: id.optional(),
+  aggregate: z.enum(ROLLUP_FUNCTIONS).optional(),
+  expression: z.string().max(MAX_FORMULA_LENGTH).optional(),
+  prefix: z.string().max(20).optional(),
+  label: z.string().max(100).optional(),
+  actions: z.array(z.object({ propertyId: id, value: propValue })).max(20).optional(),
+};
+const propertyConfig = z.object(propertyConfigShape).loose().refine(bounded, "configuration too large");
+const propertyConfigPatch = patchOf(propertyConfigShape);
 
 const filterCondition = z.object({
   propertyId: id,
@@ -90,23 +101,22 @@ function filterGroupOfDepth(depth: number): z.ZodType<FilterGroupInput> {
 }
 const filterGroup = filterGroupOfDepth(MAX_FILTER_DEPTH);
 
-const viewConfig = z
-  .object({
-    properties: z
-      .array(z.object({ id, visible: z.boolean(), width: z.number().min(40).max(2_000).optional() }))
-      .max(500)
-      .optional(),
-    sorts: z.array(z.object({ propertyId: id, direction: z.enum(["asc", "desc"]) })).max(20).optional(),
-    filter: filterGroup.nullable().optional(),
-    groupBy: id.nullable().optional(),
-    dateBy: id.nullable().optional(),
-    calculations: z.record(id, z.enum(CALCULATIONS)).optional(),
-    hiddenGroups: z.array(z.string().max(200)).max(500).optional(),
-    hideEmptyGroups: z.boolean().optional(),
-    defaultTemplate: id.nullable().optional(),
-  })
-  .loose()
-  .refine(bounded, "configuration too large");
+const viewConfigShape = {
+  properties: z
+    .array(z.object({ id, visible: z.boolean(), width: z.number().min(40).max(2_000).optional() }))
+    .max(500)
+    .optional(),
+  sorts: z.array(z.object({ propertyId: id, direction: z.enum(["asc", "desc"]) })).max(20).optional(),
+  filter: filterGroup.nullable().optional(),
+  groupBy: id.nullable().optional(),
+  dateBy: id.nullable().optional(),
+  calculations: z.record(id, z.enum(CALCULATIONS)).optional(),
+  hiddenGroups: z.array(z.string().max(200)).max(500).optional(),
+  hideEmptyGroups: z.boolean().optional(),
+  defaultTemplate: id.nullable().optional(),
+};
+const viewConfig = z.object(viewConfigShape).loose().refine(bounded, "configuration too large");
+const viewConfigPatch = patchOf(viewConfigShape);
 
 const pageAccess = z.object({
   restricted: z.boolean(),
@@ -158,7 +168,7 @@ export const opSchema = z.discriminatedUnion("type", [
     patch: z.object({
       name: name.optional(),
       propertyType: z.enum(PROPERTY_TYPES).optional(),
-      config: propertyConfig.optional(),
+      config: propertyConfigPatch.optional(),
       position: position.optional(),
     }),
   }),
@@ -194,7 +204,7 @@ export const opSchema = z.discriminatedUnion("type", [
     patch: z.object({
       name: name.optional(),
       viewType: z.enum(VIEW_TYPES).optional(),
-      config: viewConfig.optional(),
+      config: viewConfigPatch.optional(),
       position: position.optional(),
     }),
   }),

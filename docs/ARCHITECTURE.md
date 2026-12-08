@@ -51,6 +51,32 @@ définie et validée dans `packages/shared`. Le même réducteur pur `applyOp` t
 
 Client et serveur ne peuvent donc pas diverger sur le sens d'une opération.
 
+Dans une configuration (`property.update`, `view.update`), une clé mise à `null` est retirée, comme une
+valeur de ligne : c'est ce qui permet de revenir à une configuration qui ne l'avait pas.
+
+## Annuler et rétablir
+
+⌘Z / Ctrl+Z annule la dernière modification faite dans l'onglet, ⌘⇧Z / Ctrl+Maj+Z ou Ctrl+Y la rétablit :
+valeurs, lignes, pages, propriétés, options, vues. Là où l'on tape du texte (corps de page, titre, cellule en
+cours d'édition), les touches restent à ce texte, qui a son propre historique.
+
+- L'annulation n'est pas tirée des opérations mais de ce qu'elles ont changé (`inverseOf` dans
+  `packages/shared/src/undo.ts`) : la différence entre l'état d'avant et celui d'après donne les opérations qui
+  ramènent le premier. Elle couvre donc ce que le réducteur fait en cascade : lignes numérotées, valeurs
+  converties avec un changement de type, valeurs vidées avec une option. Annuler l'annulation donne de quoi
+  rétablir. Toutes ces opérations passent par la file d'envoi et la validation du serveur, comme les autres.
+- Une page créée part à la corbeille, avec ce qui a été fait dedans (une base créée avec ses propriétés,
+  ses vues et ses lignes : une seule opération). Une page supprimée définitivement ne revient pas : rien ne
+  s'enregistre pour elle, et ce qui avait été annulé ne peut plus être rétabli.
+- Une action est une modification, même envoyée en plusieurs transactions (import CSV) : ce qui est enregistré
+  dans le même moment de travail s'annule ensemble, et repart en transactions de 500 opérations au plus. Les
+  modifications successives d'une même valeur à moins d'une seconde d'écart (un titre tapé) n'en font qu'une.
+- Une modification que le serveur refuse n'a pas eu lieu : elle sort de l'historique. Une annulation que ce
+  qui a changé depuis rend impossible (propriété supprimée par quelqu'un d'autre) le dit et passe la main
+  à la précédente. Si quelqu'un a modifié la même valeur entre-temps, annuler la remet comme elle était ici.
+- Une copie ou une ligne faite d'un modèle par le serveur s'annule aussi : elle part à la corbeille.
+- L'historique (100 modifications) vit dans l'onglet et disparaît avec la session.
+
 ## Synchronisation des données
 
 1. Le client envoie une transaction (`POST /api/tx`) : une liste d'opérations et un identifiant.
@@ -61,7 +87,13 @@ Client et serveur ne peuvent donc pas diverger sur le sens d'une opération.
    (`tree:<espace>` pour l'arbre des pages, `db:<base>` pour les lignes d'une base).
 4. Chaque client applique un changement seulement si sa séquence dépasse celle qu'il connaît
    pour cet enregistrement. L'application est donc idempotente et insensible à l'ordre.
-5. À la reconnexion, le client redemande les changements depuis sa dernière séquence.
+5. À la reconnexion, le client redemande les changements depuis sa dernière séquence. S'il en a trop manqué
+   (plus de 2 000), ou si le journal ne remonte plus jusque-là, le serveur lui dit de recharger.
+
+Le journal garde 30 jours (`purgeJournal`, une minute après le démarrage puis toutes les six heures, par
+paquets de 5 000). Chaque espace de travail retient la dernière séquence purgée (`journal_floor`) : un
+onglet qui revient de plus loin recharge ses données au lieu de recevoir un historique troué, et un espace
+dont tout le journal est parti donne cette séquence à ses instantanés, pour ne pas faire recharger en boucle.
 
 Le verrou par espace de travail garantit que l'ordre des séquences est l'ordre de validation.
 Le serveur traite les messages d'une connexion dans l'ordre où ils arrivent : un abonnement vérifie l'accès
@@ -73,7 +105,7 @@ de qui peut écrire dans la base, et envoie à ceux qui la suivent la liste comp
 regroupée par tranches de 50 ms. Rien n'est écrit en base : se désabonner, fermer l'onglet, perdre le droit
 d'écrire retire l'annonce, et un nouvel abonné reçoit la liste du moment. Le client la garde à part des
 données (`apps/web/src/lib/presence.ts`) et dessine un cadre à la couleur de la personne, avec son nom.
-Le journal `changes` servira aussi à l'historique, aux webhooks et au futur mode hors-ligne.
+Le journal `changes` servira aussi aux webhooks et au futur mode hors-ligne, dans la limite de sa durée.
 
 ## Registres
 
@@ -180,7 +212,6 @@ Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce cont
   chargement est paginé, pas la mémoire. Filtrer, trier et calculer se font sur toutes les lignes, dans le
   navigateur.
 - Les valeurs calculées ne sont pas indexées côté serveur (voir ci-dessus).
-- Le journal `changes` garde chaque version de chaque enregistrement, sans purge.
 - Un fichier téléversé est rattaché à l'espace de travail, pas à une page : tout membre ou invité de l'espace
   qui en connaît l'adresse (un identifiant aléatoire) peut le lire, même s'il n'a plus accès à la page qui
   le contenait. Le rattacher à une page demande de décider ce que devient un fichier cité par une page dupliquée.

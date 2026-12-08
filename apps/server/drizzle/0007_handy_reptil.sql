@@ -1,0 +1,1 @@
+ALTER TABLE "workspaces" ADD COLUMN "journal_floor" bigint DEFAULT 0 NOT NULL;

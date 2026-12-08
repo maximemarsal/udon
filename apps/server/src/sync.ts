@@ -166,8 +166,10 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
           catchingUp++;
           try {
             if (message.since !== null && names.length > 0) {
-              const missed = await changesSince(db, names, message.since);
-              if (missed.length > MAX_CATCH_UP) send({ t: "resync", channels: names });
+              const workspaceIds = [...new Set(allowed.map((item) => item.workspaceId))];
+              const missed = await changesSince(db, workspaceIds, names, message.since);
+              // Too much was missed, or the journal no longer goes back that far: the data is loaded again.
+              if (missed === null || missed.length > MAX_CATCH_UP) send({ t: "resync", channels: names });
               else {
                 // The journal holds every page of the tree: only those this person may see now leave.
                 const visible = await filterVisibleChanges(db, missed, userId, subscriber.roles);

@@ -133,6 +133,16 @@ function normalizeProps(
   return result;
 }
 
+/** A configuration with a change applied: `null` takes a setting away. */
+function mergeConfig<T extends Record<string, unknown>>(current: T, patch: Record<string, unknown> | undefined): T {
+  const next: Record<string, unknown> = { ...current };
+  for (const [key, value] of Object.entries(patch ?? {})) {
+    if (value === null) delete next[key];
+    else if (value !== undefined) next[key] = value;
+  }
+  return next as T;
+}
+
 function mergeProps(current: Record<ID, PropValue>, patch: Record<ID, PropValue>): Record<ID, PropValue> {
   const next = { ...current };
   for (const [key, value] of Object.entries(patch)) {
@@ -330,7 +340,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         }
         // Options survive a switch between the option types; other settings start afresh.
         const kept = property.config.options?.length ? { options: property.config.options } : {};
-        const config = { ...defaultConfigFor(op.patch.propertyType), ...kept, ...op.patch.config };
+        const config = mergeConfig({ ...defaultConfigFor(op.patch.propertyType), ...kept }, op.patch.config);
         // Templates keep their values through a conversion, but are not numbered: a row made from one is.
         const numbered = op.patch.propertyType === "unique_id";
         const rows = rowsOf(records, property.databaseId, { templates: !numbered });
@@ -342,7 +352,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
           for (const row of rowsOf(records, property.databaseId)) if (row.template && row.props[property.id] !== undefined) converted.set(row.id, null);
         }
       } else if (op.patch.config !== undefined) {
-        next.config = { ...next.config, ...op.patch.config };
+        next.config = mergeConfig(next.config, op.patch.config);
       }
       let result = putProperty(records, next);
       for (const [rowId, value] of converted ?? []) {
@@ -424,7 +434,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       if (op.patch.name !== undefined) next.name = op.patch.name;
       if (op.patch.viewType !== undefined) next.type = op.patch.viewType;
       if (op.patch.position !== undefined) next.position = op.patch.position;
-      if (op.patch.config !== undefined) next.config = { ...view.config, ...op.patch.config };
+      if (op.patch.config !== undefined) next.config = mergeConfig(view.config, op.patch.config);
       return putView(records, next);
     }
 

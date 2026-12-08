@@ -17,12 +17,13 @@ import {
   type WorkspaceSnapshot,
 } from "@app/shared";
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
-import { pages, workspaces } from "../src/db/schema";
+import { changes, pages, workspaces } from "../src/db/schema";
 import { startServer } from "../src/server";
+import { JOURNAL_RETENTION_MS, purgeJournal } from "../src/store";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let server: Awaited<ReturnType<typeof startServer>>;
@@ -82,6 +83,8 @@ class Client {
   async live(channels: string[], since: number | null = null) {
     const ws = new WebSocket(`ws://localhost:${server.port}/api/sync`, { headers: { cookie: this.cookie } });
     const received: Change[] = [];
+    /** Channels the server said to load again. */
+    const resynced: string[] = [];
     /** The last list of editors received, per channel. */
     const editors = new Map<string, CellEditor[]>();
     const waiters: (() => void)[] = [];
@@ -94,6 +97,7 @@ class Client {
         const message = JSON.parse(raw.toString()) as ServerMessage;
         if (message.t === "subscribed") resolve(message.channels);
         if (message.t === "changes") received.push(...message.changes);
+        if (message.t === "resync") resynced.push(...message.channels);
         if (message.t === "focus") editors.set(message.channel, message.editors);
         waiters.splice(0).forEach((wake) => wake());
       });
@@ -111,6 +115,7 @@ class Client {
     return {
       allowed,
       received,
+      resynced,
       send: (message: ClientMessage) => ws.send(JSON.stringify(message)),
       close: () => ws.close(),
       waitFor: (predicate: (changes: Change[]) => boolean, timeoutMs?: number) => until(() => predicate(received), `changes (${received.length} received)`, timeoutMs),
@@ -335,6 +340,18 @@ describe("real-time data", () => {
     expect(config.properties).toEqual([{ id: amountId, visible: true, width: 220 }]);
   });
 
+  it("takes a view setting away with null, keeping the others: undoing gives back a view without it", async () => {
+    const before = await alice.request<DatabaseSnapshot>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    const view = before.data.views[0]!;
+    await alice.tx(workspaceId, [{ type: "view.update", id: view.id, patch: { config: { sorts: [{ propertyId: amountId, direction: "asc" }], groupBy: amountId } } }]);
+    const cleared = await alice.tx(workspaceId, [{ type: "view.update", id: view.id, patch: { config: { sorts: null, groupBy: null } } }]);
+    expect(cleared.status).toBe(200);
+    const after = await alice.request<DatabaseSnapshot>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    const config = after.data.views.find((item) => item.id === view.id)!.config;
+    expect("sorts" in config || "groupBy" in config).toBe(false);
+    expect(config.properties).toEqual([{ id: amountId, visible: true, width: 220 }]);
+  });
+
   it("stores the views of a linked block with the database, apart from its own", async () => {
     const linkId = newId();
     const viewId = newId();
@@ -355,6 +372,33 @@ describe("real-time data", () => {
     // Each is the last view of its place, whatever the other place holds.
     expect((await alice.tx(workspaceId, [{ type: "view.delete", id: viewId }])).status).toBe(400);
     expect((await alice.tx(workspaceId, [{ type: "view.delete", id: database.viewId }])).status).toBe(400);
+  });
+
+  it("purges the journal past its retention, and has a tab away for longer load its data again", async () => {
+    const away = await bob.request<DatabaseSnapshot>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    await alice.tx(workspaceId, [{ type: "page.update", id: rowId, patch: { title: "Dupont & fils" } }]);
+    // Every entry of the workspace is older than the retention; another workspace's are not touched.
+    await server.db.update(changes).set({ createdAt: new Date(Date.now() - JOURNAL_RETENTION_MS - 60_000) }).where(eq(changes.workspaceId, workspaceId));
+    const [otherBefore] = await server.db.select({ n: sql<number>`count(*)`.mapWith(Number) }).from(changes).where(sql`${changes.workspaceId} <> ${workspaceId}`);
+    expect(await purgeJournal(server.db, new Date(Date.now() - JOURNAL_RETENTION_MS))).toBeGreaterThan(0);
+    const [left] = await server.db.select({ n: sql<number>`count(*)`.mapWith(Number) }).from(changes).where(eq(changes.workspaceId, workspaceId));
+    const [otherAfter] = await server.db.select({ n: sql<number>`count(*)`.mapWith(Number) }).from(changes).where(sql`${changes.workspaceId} <> ${workspaceId}`);
+    expect([left!.n, otherAfter!.n]).toEqual([0, otherBefore!.n]);
+
+    // The change it missed is gone from the journal: it is told to load again, not sent nothing.
+    const stale = await bob.live([databaseChannel(database.databaseId)], away.data.seq);
+    expect(stale.resynced).toEqual([databaseChannel(database.databaseId)]);
+    expect(stale.received).toEqual([]);
+    stale.close();
+
+    // Loaded again, the tab follows from where the journal stands, though nothing is left in it.
+    const fresh = await bob.request<DatabaseSnapshot>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    expect(fresh.data.seq).toBeGreaterThan(away.data.seq);
+    const live = await bob.live([databaseChannel(database.databaseId)], fresh.data.seq);
+    expect(live.resynced).toEqual([]);
+    await alice.tx(workspaceId, [{ type: "page.update", id: rowId, patch: { title: "Dupont SARL" } }]);
+    await live.waitFor((received) => received.some((change) => change.entity === "page" && change.op === "upsert" && change.record.title === "Dupont SARL"));
+    live.close();
   });
 
   it("does not let a stranger subscribe or write", async () => {

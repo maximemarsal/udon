@@ -84,9 +84,10 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Dupliquer une page, avec ses sous-pages, ses bases et leurs lignes
 - [x] Cellule en cours d'édition visible par les autres (table et page de la ligne)
 
-Vérifié par : 58 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
-filtres, tris, accès, CSV), 126 tests d'intégration du serveur (synchronisation, permissions, commentaires,
-historique, recherche, fichiers, duplication, modèles, blocs synchronisés, montée en charge, pagination, présence dans les cellules), 6 tests de traduction et 6 du client, joués sur la base
+Vérifié par : 74 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
+filtres, tris, accès, CSV, annulation), 128 tests d'intégration du serveur (synchronisation, permissions,
+commentaires, historique, recherche, fichiers, duplication, modèles, blocs synchronisés, montée en charge,
+pagination, présence dans les cellules, purge du journal), 6 tests de traduction et 17 du client, joués sur la base
 embarquée et sur Postgres 14 ; essais dans le navigateur à deux comptes plus un invité et un visiteur sans
 compte, en français et en anglais.
 
@@ -97,10 +98,10 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 
 - [x] Interface traduisible : français et anglais, dates et nombres compris
 - [ ] Avertir avant de publier une page qui garde le contenu de blocs synchronisés retirés de la page
-- [~] Tests du client : le canal temps réel (reconnexion, annonces d'édition) et la présence le sont ;
-      la file d'envoi et l'annulation pas encore
-- [ ] Purge du journal `changes`
-- [ ] Annuler / rétablir sur les données structurées (l'éditeur de texte l'a déjà)
+- [x] Tests du client : canal temps réel (reconnexion, annonces d'édition), présence, file d'envoi
+      (ordre, réseau coupé, refus, session expirée), annuler et rétablir
+- [x] Purge du journal `changes` après 30 jours ; un onglet absent plus longtemps recharge ses données
+- [x] Annuler / rétablir sur les données structurées (⌘Z, ⌘⇧Z), effets en cascade compris
 - [~] Bundle du front découpé : l'éditeur, les bases, KaTeX et la coloration du code sont chargés à la
       demande ; le premier écran pèse encore 655 Ko avant compression (210 Ko compressés)
 

@@ -12,6 +12,7 @@ import type { Config } from "./config";
 import { openDatabase } from "./db";
 import { Hub } from "./hub";
 import { diskStore, s3Store, type S3Settings } from "./storage";
+import { JOURNAL_RETENTION_MS, purgeJournal } from "./store";
 import { attachSync } from "./sync";
 
 export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "secret" | "migrationsDir" | "webDist"> & {
@@ -49,6 +50,19 @@ export async function startServer(options: ServerOptions) {
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
   attachSync(syncWss, { db, hub });
+
+  // The journal is kept as long as a tab may stay away and catch up; older entries are removed
+  // a minute after start, then four times a day.
+  let purging: Promise<unknown> = Promise.resolve();
+  const purge = () => {
+    purging = purging
+      .then(() => purgeJournal(db, new Date(Date.now() - JOURNAL_RETENTION_MS)))
+      .catch((error: unknown) => console.error("journal purge failed", error));
+  };
+  const firstPurge = setTimeout(purge, 60_000);
+  const purges = setInterval(purge, 6 * 60 * 60 * 1000);
+  firstPurge.unref();
+  purges.unref();
 
   const http = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const server = serve({ fetch: app.fetch, port: options.port, hostname: "0.0.0.0" }, () => resolve(server));
@@ -93,6 +107,9 @@ export async function startServer(options: ServerOptions) {
     db,
     databaseKind: database.kind,
     async close() {
+      clearTimeout(firstPurge);
+      clearInterval(purges);
+      await purging;
       // Writers go first, so that nothing is typed while the pages are saved, then every page waiting
       // to be saved is written, those their last reader just left included.
       collabWss.close();

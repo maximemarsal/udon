@@ -3,6 +3,7 @@ import {
   applyOps,
   databaseChannel,
   emptyRecords,
+  inverseOf,
   newId,
   OpError,
   parseChannel,
@@ -28,6 +29,7 @@ import { create } from "zustand";
 import { t } from "../i18n";
 import { api, ApiError } from "./api";
 import { closeCollab } from "./collab-state";
+import { createHistory, runKey, type Direction } from "./history";
 import { clearEditors, setEditors } from "./presence";
 import { createSyncClient } from "./sync";
 
@@ -488,13 +490,19 @@ async function flush(): Promise<void> {
   }
 }
 
+const history = createHistory();
+
 /**
  * Applies operations immediately on screen and sends them to the server.
  * Returns false when the operations are invalid, in which case nothing changes.
  * `onVerdict` learns, once the server has answered, whether it accepted them; it is never called
- * when this returns false, since nothing was sent.
+ * when this returns false, since nothing was sent. What they did can be undone.
  */
 export function mutate(ops: Op[], onVerdict?: (accepted: boolean) => void): boolean {
+  return perform(ops, "change", onVerdict);
+}
+
+function perform(ops: Op[], origin: "change" | Direction, onVerdict?: (accepted: boolean) => void): boolean {
   const state = get();
   if (!state.user || !state.workspace || ops.length === 0) return false;
   // The server decides; this only spares a change that would flash on screen before being refused.
@@ -518,14 +526,44 @@ export function mutate(ops: Op[], onVerdict?: (accepted: boolean) => void): bool
   try {
     records = applyOps(state.records, ops, ctx);
   } catch (error) {
-    notify(error instanceof OpError ? t("Action impossible : {reason}", { reason: error.message }) : t("Action impossible."));
+    if (origin !== "change") notify(origin === "undo" ? t("Impossible d'annuler : ce qui a changé depuis l'empêche.") : t("Impossible de rétablir : ce qui a changé depuis l'empêche."));
+    else notify(error instanceof OpError ? t("Action impossible : {reason}", { reason: error.message }) : t("Action impossible."));
     return false;
   }
   const txId = newId();
-  if (onVerdict) verdicts.set(txId, onVerdict);
+  history.record(origin, txId, inverseOf(state.records, records), origin === "change" ? runKey(ops) : null);
+  verdicts.set(txId, (accepted) => {
+    if (!accepted) history.forget(txId);
+    onVerdict?.(accepted);
+  });
   set({ records, pending: [...state.pending, { txId, ops, ctx }] });
   void flush();
   return true;
+}
+
+/** The most operations the server takes in one transaction. */
+const MAX_OPS = 500;
+
+/**
+ * Takes back the latest change made in this tab (`undo`), or does again the latest one taken back
+ * (`redo`). Someone else may have changed the same values since: the values come back as they were
+ * here, as if typed again. Returns false when there was nothing to do, or it could not be done.
+ */
+export function step(direction: Direction): boolean {
+  const ops = history.take(direction);
+  if (!ops) return false;
+  for (let start = 0; start < ops.length; start += MAX_OPS) {
+    if (!perform(ops.slice(start, start + MAX_OPS), direction)) return false;
+  }
+  return true;
+}
+
+/**
+ * Records a page the server made at the person's request (a copy, a row from a template), so that
+ * undoing sends it to the trash like any page they made here.
+ */
+export function madePage(pageId: ID): void {
+  history.record("change", null, { ops: [{ type: "page.trash", id: pageId }], complete: true });
 }
 
 window.addEventListener("beforeunload", (event) => {
@@ -545,6 +583,7 @@ function resetSession(boot: BootStatus): void {
   // What was waiting to be sent is dropped with the session: it will never be accepted.
   for (const settle of verdicts.values()) settle(false);
   verdicts.clear();
+  history.clear();
   set({ ...initial, instance: get().instance, boot, toasts: get().toasts });
 }
 

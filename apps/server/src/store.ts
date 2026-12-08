@@ -24,10 +24,10 @@ import {
   type WorkspaceSnapshot,
   writeTargets,
 } from "@app/shared";
-import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db, DbTx } from "./db";
-import { changes, members, pages, properties, user, views } from "./db/schema";
+import { changes, members, pages, properties, user, views, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
 import type { AccessScope, Hub, Visibility } from "./hub";
 import { fromPage, toPage, toProperty, toView } from "./mapping";
@@ -592,11 +592,14 @@ export async function unnameOps(trx: DbTx, workspaceId: ID, userId: ID): Promise
   });
 }
 
+/** Where the journal of a workspace stands: its last entry, or the last one purged if none is left. */
 async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
   const [row] = await db
-    .select({ seq: sql<number>`coalesce(max(${changes.seq}), 0)`.mapWith(Number) })
-    .from(changes)
-    .where(eq(changes.workspaceId, workspaceId));
+    .select({
+      seq: sql<number>`greatest(${workspaces.journalFloor}, coalesce((select max(${changes.seq}) from ${changes} where ${changes.workspaceId} = ${workspaceId}), 0))`.mapWith(Number),
+    })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId));
   return row?.seq ?? 0;
 }
 
@@ -791,8 +794,12 @@ async function journalOfTx(trx: DbTx, workspaceId: ID, txId: string): Promise<Ch
   return rows.map(toChange);
 }
 
-/** Journal entries after `since` for the given channels, oldest first. Returns one extra row past the limit. */
-export async function changesSince(db: Db, channels: string[], since: number): Promise<Change[]> {
+/**
+ * Journal entries after `since` for the given channels of these workspaces, oldest first, with one
+ * extra row past the limit. `null` when the purge took entries after `since`: what was missed can no
+ * longer be told, and the data must be loaded again.
+ */
+export async function changesSince(db: Db, workspaceIds: ID[], channels: string[], since: number): Promise<Change[] | null> {
   if (channels.length === 0) return [];
   const rows = await db
     .select()
@@ -800,5 +807,44 @@ export async function changesSince(db: Db, channels: string[], since: number): P
     .where(and(inArray(changes.channel, channels), gt(changes.seq, since)))
     .orderBy(asc(changes.seq))
     .limit(MAX_CATCH_UP + 1);
-  return rows.map(toChange);
+  // Read after the entries: a purge in between makes this say they are gone, never the reverse.
+  const [floor] = await db
+    .select({ seq: sql<number>`coalesce(max(${workspaces.journalFloor}), 0)`.mapWith(Number) })
+    .from(workspaces)
+    .where(inArray(workspaces.id, workspaceIds));
+  return since < (floor?.seq ?? 0) ? null : rows.map(toChange);
+}
+
+/** How long the journal keeps a change. A tab away for longer loads its data again when it comes back. */
+export const JOURNAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const PURGE_BATCH = 5_000;
+
+/**
+ * Removes journal entries written before `before`, a batch at a time, and returns how many went.
+ * Each workspace keeps the last sequence number removed (its floor): a client that asks for what came
+ * after an older one is told to load its data again, rather than sent a history with a hole in it.
+ * Retried transactions are recognised by their entries: a client retries within minutes, not weeks.
+ */
+export async function purgeJournal(db: Db, before: Date): Promise<number> {
+  let removed = 0;
+  for (;;) {
+    const batch = await db.transaction(async (trx) => {
+      // The oldest entries have the lowest numbers: walking the key in order stops at the first recent one.
+      const old = await trx
+        .select({ seq: changes.seq, workspaceId: changes.workspaceId })
+        .from(changes)
+        .where(lt(changes.createdAt, before))
+        .orderBy(asc(changes.seq))
+        .limit(PURGE_BATCH);
+      const floors = new Map<ID, number>();
+      for (const entry of old) floors.set(entry.workspaceId, Math.max(floors.get(entry.workspaceId) ?? 0, entry.seq));
+      for (const [workspaceId, seq] of floors) {
+        await trx.update(workspaces).set({ journalFloor: sql`greatest(${workspaces.journalFloor}, ${seq})` }).where(eq(workspaces.id, workspaceId));
+      }
+      if (old.length > 0) await trx.delete(changes).where(inArray(changes.seq, old.map((entry) => entry.seq)));
+      return old.length;
+    });
+    removed += batch;
+    if (batch < PURGE_BATCH) return removed;
+  }
 }

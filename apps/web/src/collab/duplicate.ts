@@ -2,7 +2,7 @@ import type { Change, ID, Page, PropValue } from "@app/shared";
 import { t } from "../i18n";
 import { api } from "../lib/api";
 import { useCanEdit, usePage } from "../lib/hooks";
-import { applyChanges, mutate, notify, useStore } from "../lib/store";
+import { applyChanges, madePage, mutate, notify, useStore } from "../lib/store";
 import { router } from "../router";
 
 /**
@@ -26,6 +26,7 @@ export async function duplicatePage(page: Page): Promise<void> {
   try {
     const copy = await api<{ pageId: ID; changes: Change[] }>("POST", `/api/pages/${page.id}/duplicate`, {});
     applyChanges(copy.changes);
+    madePage(copy.pageId);
     if (page.databaseId) notify(t("Ligne dupliquée."));
     else void router.navigate({ to: "/p/$pageId", params: { pageId: copy.pageId } });
   } catch (error) {
@@ -46,6 +47,7 @@ export async function rowFromTemplate(template: Page, props: Record<ID, PropValu
   try {
     const made = await api<{ pageId: ID; changes: Change[] }>("POST", `/api/pages/${template.id}/duplicate`, { as: "row" });
     applyChanges(made.changes);
+    madePage(made.pageId);
     if (Object.keys(props).length > 0) mutate([{ type: "page.setProps", id: made.pageId, props }]);
     return made.pageId;
   } catch (error) {

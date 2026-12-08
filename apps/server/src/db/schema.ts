@@ -80,6 +80,8 @@ export const workspaces = pgTable("workspaces", {
   id: uuid("id").primaryKey(),
   name: text("name").notNull(),
   createdAt: timestamptz("created_at").notNull().defaultNow(),
+  /** The last journal entry removed by the purge: what came before it can no longer be caught up on. */
+  journalFloor: bigint("journal_floor", { mode: "number" }).notNull().default(0),
 });
 
 export const members = pgTable(

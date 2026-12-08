@@ -14,6 +14,7 @@ import {
   type DragMoveEvent,
 } from "@dnd-kit/core";
 import { copyText } from "../lib/clipboard";
+import { useUndoKeys } from "./undo-keys";
 import { createDatabaseOps, newId, positionBetween, type ID, type Page } from "@app/shared";
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import {
@@ -78,6 +79,7 @@ export function Shell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (pageId) trackVisit(pageId);
   }, [pageId]);
+  useUndoKeys();
   return (
     <div className="flex h-full">
       {open && (

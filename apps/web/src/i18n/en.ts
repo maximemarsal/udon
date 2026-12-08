@@ -57,6 +57,8 @@ export const en: Record<string, string> = {
   "Vous avez un accès en lecture seule.": "You have read-only access.",
   "Action impossible : {reason}": "Can't do that: {reason}",
   "Action impossible.": "Can't do that.",
+  "Impossible d'annuler : ce qui a changé depuis l'empêche.": "Can't undo: something changed since then.",
+  "Impossible de rétablir : ce qui a changé depuis l'empêche.": "Can't redo: something changed since then.",
   // Files
   "Connexion requise.": "You need to log in.",
   "Ce fichier dépasse la taille maximale de 50 Mo.": "This file is larger than the 50 MB limit.",
