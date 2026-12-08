@@ -5,9 +5,10 @@ import { Dialog } from "radix-ui";
 import { useEffect, useRef } from "react";
 import { t } from "../i18n";
 import { useCanEdit, usePage } from "../lib/hooks";
+import { formatClass, isLocked } from "../page/format";
 import { Editor } from "../page/LazyEditor";
 import { PageHeader } from "../page/PageHeader";
-import { IconButton } from "../ui";
+import { cx, IconButton } from "../ui";
 import { RowProperties } from "./RowProperties";
 import { TemplateBanner } from "./TemplateBanner";
 
@@ -18,6 +19,7 @@ import { TemplateBanner } from "./TemplateBanner";
 export function RowPeek({ rowId, onClose }: { rowId: ID; onClose(): void }) {
   const page = usePage(rowId);
   const canEdit = useCanEdit(page);
+  const editable = canEdit && !isLocked(page);
   const navigate = useNavigate();
   const body = useRef<HTMLDivElement>(null);
   const gone = !page || page.deletedAt !== null;
@@ -62,12 +64,12 @@ export function RowPeek({ rowId, onClose }: { rowId: ID; onClose(): void }) {
             </button>
           </div>
           <TemplateBanner page={page} />
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-24 md:px-12" data-page-scroller>
-            <PageHeader key={page.id} page={page} editable={canEdit} compact onEnter={() => body.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
+          <div className={cx("min-h-0 flex-1 overflow-y-auto px-6 pb-24 md:px-12", formatClass(page.format))} data-page-scroller>
+            <PageHeader key={page.id} page={page} editable={editable} compact onEnter={() => body.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
             <RowProperties page={page} />
             <div ref={body} className="mt-3">
               {/* The body lives on the server: it opens once the row itself is confirmed there. */}
-              {page.seq > 0 && <Editor key={page.id} pageId={page.id} editable={canEdit} />}
+              {page.seq > 0 && <Editor key={page.id} pageId={page.id} editable={editable} />}
             </div>
           </div>
         </Dialog.Content>

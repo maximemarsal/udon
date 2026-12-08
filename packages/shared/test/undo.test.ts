@@ -91,6 +91,13 @@ describe("undoing and redoing", () => {
     roundTrip(records, [{ type: "page.update", id: folder, patch: { title: "Archives", icon: "📁", cover: "/c.jpg" } }]);
   });
 
+  it("gives back the format of a page, setting by setting", () => {
+    const { records, folder } = setup();
+    const { after } = roundTrip(records, [{ type: "page.update", id: folder, patch: { format: { fullWidth: true, font: "serif", locked: true } } }]);
+    expect(after.pages[folder]!.format).toEqual({ fullWidth: true, font: "serif", locked: true });
+    roundTrip(after, [{ type: "page.update", id: folder, patch: { format: { font: "default", smallText: true, locked: false } } }]);
+  });
+
   it("puts a page back where it was, with its sharing settings", () => {
     const { records, folder, databaseId } = setup();
     const shared = applyOps(records, [{ type: "page.setAccess", id: folder, access: { restricted: true, grants: { "user-1": "write" } } }], ctx);

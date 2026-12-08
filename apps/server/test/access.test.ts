@@ -740,6 +740,13 @@ describe("public link", () => {
     expect((await visitor.request("GET", `/api/pages/${published}`)).status).toBe(401);
     expect((await visitor.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).status).toBe(401);
 
+    // The layout of the page comes with it; whether it is locked is for those who edit it.
+    expect((await alice.tx([{ type: "page.update", id: published, patch: { format: { fullWidth: true, font: "serif", locked: true } } }])).status).toBe(200);
+    expect((await alice.request<{ page: Page }>("GET", `/api/pages/${published}`)).data.page.format).toEqual({ fullWidth: true, font: "serif", locked: true });
+    expect((await visitor.request<{ page: Record<string, unknown> }>("GET", `/api/public/${token}`)).data.page.format).toEqual({ fullWidth: true, font: "serif" });
+    expect((await alice.tx([{ type: "page.update", id: published, patch: { format: { fullWidth: false, font: "default", locked: false } } }])).status).toBe(200);
+    expect((await alice.request<{ page: Page }>("GET", `/api/pages/${published}`)).data.page.format).toBeUndefined();
+
     const author = alice.collab(published);
     const reader = visitor.collab(published, `public:${token}`);
     expect(await Promise.all([author.synced, reader.synced])).toEqual([true, true]);

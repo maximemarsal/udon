@@ -1,6 +1,6 @@
 import type { Op } from "./ops";
 import { isMirror, requirePropertyDef } from "./properties";
-import type { ID, Property, PropValue, Records, SelectOption, View } from "./types";
+import { revertFormat, type ID, type Property, type PropValue, type Records, type SelectOption, type View } from "./types";
 
 export interface Inverse {
   /** The operations that bring back the records as they were, in the order they apply. */
@@ -138,6 +138,8 @@ export function inverseOf(before: Records, after: Records): Inverse {
     if (was.title !== now.title) patch.title = was.title;
     if (was.icon !== now.icon) patch.icon = was.icon;
     if (was.cover !== now.cover) patch.cover = was.cover;
+    const format = revertFormat(was.format, now.format);
+    if (Object.keys(format).length) patch.format = format;
     if (Object.keys(patch).length) rows.push({ type: "page.update", id: was.id, patch });
     if (was.databaseId) {
       const props: Record<ID, PropValue> = {};

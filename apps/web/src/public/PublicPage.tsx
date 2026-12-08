@@ -6,11 +6,12 @@ import { api, ApiError } from "../lib/api";
 import { setPublicToken } from "../lib/collab-state";
 import { readAsVisitor, useStore } from "../lib/store";
 import { Cover } from "../page/Cover";
+import { formatClass, titleSize, widthClass } from "../page/format";
 import { Editor } from "../page/LazyEditor";
 import { cx, Spinner } from "../ui";
 
 /** What the server gives of a page to the holder of its public link. */
-type PublicPageData = Pick<Page, "id" | "kind" | "title" | "icon" | "cover" | "updatedAt">;
+type PublicPageData = Pick<Page, "id" | "kind" | "title" | "icon" | "cover" | "format" | "updatedAt">;
 
 /** The rest of a page record, which a public reader never receives and the page does not show. */
 const hidden: Omit<Page, keyof PublicPageData> = {
@@ -108,9 +109,9 @@ export function PublicPage() {
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto" data-page-scroller>
         <Cover page={page} editable={false} />
-        <main className={cx("mx-auto w-full max-w-[788px] px-6 pb-24 md:px-10", page.cover ? "pt-2" : "pt-14")}>
+        <main className={cx("mx-auto w-full pb-24", widthClass(page), formatClass(page.format), page.cover ? "pt-2" : "pt-14")}>
           {page.icon && <div className="pb-2 text-[58px] leading-none">{page.icon}</div>}
-          <h1 className={cx("text-[40px] font-bold leading-[1.2] tracking-tight", !page.title && "text-faint")}>{page.title || t("Sans titre")}</h1>
+          <h1 className={cx("page-title font-bold leading-[1.2] tracking-tight", titleSize(false, page.format?.smallText), !page.title && "text-faint")}>{page.title || t("Sans titre")}</h1>
           <div className="mt-3">
             {reader && <Editor key={page.id} pageId={page.id} editable={false} />}
           </div>

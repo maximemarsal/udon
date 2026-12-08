@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { CommentMention, Page, PageAccess, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
+import type { CommentMention, Page, PageAccess, PageFormat, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -188,6 +188,8 @@ export const pages = pgTable(
     deletedAt: timestamptz("deleted_at"),
     /** A template of its database: a row new rows are copied from, shown nowhere rows are. */
     template: boolean("template").notNull().default(false),
+    /** Layout and lock; null while everything is as by default. */
+    format: jsonb("format").$type<PageFormat>(),
     seq: bigint("seq", { mode: "number" }).notNull().default(0),
   },
   (table) => [

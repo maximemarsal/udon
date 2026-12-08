@@ -51,6 +51,58 @@ export interface PageAccess {
  * A page, a database, or a database row.
  * A row is a page whose `databaseId` is set (and whose parent is that database).
  */
+/** The fonts a page can be written in: the interface's own, a serif or a monospaced one. */
+export const PAGE_FONTS = ["default", "serif", "mono"] as const;
+export type PageFont = (typeof PAGE_FONTS)[number];
+
+/**
+ * How a page is laid out, and whether it is locked against changes made by accident. Only what
+ * differs from the default is kept. Locking is a safeguard, not a permission: whoever may edit the
+ * page may unlock it. A locked database keeps its rows editable; its properties and views are fixed.
+ */
+export interface PageFormat {
+  fullWidth?: true;
+  smallText?: true;
+  font?: Exclude<PageFont, "default">;
+  locked?: true;
+}
+
+/** A change of format: each setting given is set, `false` or `"default"` going back to the default. */
+export interface PageFormatPatch {
+  fullWidth?: boolean;
+  smallText?: boolean;
+  font?: PageFont;
+  locked?: boolean;
+}
+
+/** A format with a change applied, or undefined when everything is back to the default. */
+export function applyFormat(format: PageFormat | undefined, patch: PageFormatPatch): PageFormat | undefined {
+  const next: PageFormat = { ...format };
+  if (patch.fullWidth !== undefined) setFlag(next, "fullWidth", patch.fullWidth);
+  if (patch.smallText !== undefined) setFlag(next, "smallText", patch.smallText);
+  if (patch.locked !== undefined) setFlag(next, "locked", patch.locked);
+  if (patch.font !== undefined) {
+    if (patch.font === "default") delete next.font;
+    else next.font = patch.font;
+  }
+  return Object.keys(next).length ? next : undefined;
+}
+
+function setFlag(format: PageFormat, key: "fullWidth" | "smallText" | "locked", on: boolean) {
+  if (on) format[key] = true;
+  else delete format[key];
+}
+
+/** What sets `before` again once `after` holds: the settings that differ, back to their earlier value. */
+export function revertFormat(before: PageFormat | undefined, after: PageFormat | undefined): PageFormatPatch {
+  const patch: PageFormatPatch = {};
+  if (Boolean(before?.fullWidth) !== Boolean(after?.fullWidth)) patch.fullWidth = Boolean(before?.fullWidth);
+  if (Boolean(before?.smallText) !== Boolean(after?.smallText)) patch.smallText = Boolean(before?.smallText);
+  if (Boolean(before?.locked) !== Boolean(after?.locked)) patch.locked = Boolean(before?.locked);
+  if ((before?.font ?? "default") !== (after?.font ?? "default")) patch.font = before?.font ?? "default";
+  return patch;
+}
+
 export interface Page {
   id: ID;
   workspaceId: ID;
@@ -77,6 +129,8 @@ export interface Page {
    * are rows for everything that stores them, and for nothing that shows or counts rows.
    */
   template?: true;
+  /** Layout and lock of the page; absent while everything is as by default. */
+  format?: PageFormat;
   /** Sequence number of the last change applied to this record. 0 while optimistic. */
   seq: number;
 }

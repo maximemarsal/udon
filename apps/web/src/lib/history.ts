@@ -96,7 +96,8 @@ export function runKey(ops: Op[]): string | null {
   const keys = (value: object | undefined) => Object.keys(value ?? {}).sort().join(",");
   switch (op.type) {
     case "page.update":
-      return `page:${op.id}:${keys(op.patch)}`;
+      // Each setting of the format is undone on its own: two toggles in a row are two changes.
+      return `page:${op.id}:${keys(op.patch)}:${keys(op.patch.format)}`;
     case "page.setProps":
       return `props:${op.id}:${keys(op.props)}`;
     case "view.update":

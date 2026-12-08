@@ -1,4 +1,5 @@
 import {
+  applyFormat,
   emptyRecords,
   newId,
   positionBetween,
@@ -312,6 +313,8 @@ export function createCopier(deps: Deps) {
         parentId: isRoot ? parentId : ids.get(page.parentId!)!,
         databaseId: page.databaseId ? (ids.get(page.databaseId) ?? page.databaseId) : null,
         title: isRoot && page.title && placement === "beside" ? `${page.title} (copie)` : page.title,
+        // A template is often locked to keep it as it is: what is made from it is a new page, to be written in.
+        ...(isRoot && placement !== "beside" ? { format: applyFormat(page.format, { locked: false }) } : {}),
         // A row is shared through its database. Whoever makes the copy may do with it what a copy is
         // for, even of a page they could only read: they decide about it, without anyone else gaining.
         // A page made from a template is shared as a new page of the top level is.

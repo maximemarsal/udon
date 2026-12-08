@@ -27,6 +27,7 @@ import { DropdownMenu, Popover } from "radix-ui";
 import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
 import { formatCount, t } from "../i18n";
 import { useCanEdit, useDatabase, useLocalStorage, type LoadedDatabase } from "../lib/hooks";
+import { isLocked } from "../page/format";
 import { mutate, notify, useStore } from "../lib/store";
 import { cx, IconButton, menuItem, menuLabel, panel, Spinner, TextInput } from "../ui";
 import { BoardView } from "./BoardView";
@@ -49,6 +50,8 @@ export interface ViewProps {
   columns: (ViewPropertySetting & { property: Property })[];
   values: ValueContext;
   canEdit: boolean;
+  /** Whether the properties and views may change: not while the database is locked, though its rows may. */
+  canShape: boolean;
   /** Shown inside a page rather than as a page of its own. */
   embedded: boolean;
   update: UpdateView;
@@ -109,6 +112,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
   const complete = useRelatedDatabases(database.id);
   const values = useValues(database.id);
   const canEdit = useCanEdit(database);
+  const canShape = canEdit && !isLocked(database);
   const navigate = useNavigate();
   const views = useMemo(() => {
     const own = viewsOfLink(db.views, linkId);
@@ -189,6 +193,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
     columns,
     values,
     canEdit,
+    canShape,
     embedded,
     update,
     // Beside the database when there is room for both, as a page of its own on a narrow screen.
@@ -208,9 +213,9 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
       <div className="flex min-h-9 flex-wrap items-center gap-x-1 border-b border-line">
         <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto" role="tablist" aria-label={t("Vues")}>
           {views.map((item) => (
-            <ViewTab key={item.id} view={item} properties={db.properties} last={views.length <= 1} active={item.id === view.id} canEdit={canEdit} onSelect={() => setStoredViewId(item.id)} />
+            <ViewTab key={item.id} view={item} properties={db.properties} last={views.length <= 1} active={item.id === view.id} canEdit={canShape} onSelect={() => setStoredViewId(item.id)} />
           ))}
-          {canEdit && (
+          {canShape && (
             <DropdownMenu.Root>
               <DropdownMenu.Trigger asChild>
                 <IconButton label={t("Ajouter une vue")} className="ml-1">
@@ -263,7 +268,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               </IconButton>
             </div>
           )}
-          {canEdit && view.type === "board" && (
+          {canShape && view.type === "board" && (
             <Picker
               label={t("Colonnes du tableau")}
               className="max-w-40 border-transparent bg-transparent text-muted"
@@ -273,7 +278,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               onChange={(groupBy) => update({ groupBy, hiddenGroups: [] })}
             />
           )}
-          {canEdit && view.type === "calendar" && (
+          {canShape && view.type === "calendar" && (
             <Picker
               label={t("Date du calendrier")}
               className="max-w-40 border-transparent bg-transparent text-muted"
@@ -283,12 +288,12 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               onChange={(dateBy) => update({ dateBy })}
             />
           )}
-          {canEdit && view.type === "table" && (
+          {canShape && view.type === "table" && (
             <ToolButton icon={toolIcons.group} label={t("Grouper")} active={groupable.some((property) => property.id === view.config.groupBy)} width={300}>
               <GroupPanel view={view} properties={groupable} rows={rows} values={values} update={update} />
             </ToolButton>
           )}
-          {canEdit && (
+          {canShape && (
             <>
               <ToolButton icon={toolIcons.filter} label={t("Filtrer")} active={filters > 0} count={filters} open={filterOpen} onOpenChange={setFilterOpen} width={600}>
                 <FilterPanel view={view} properties={db.properties} values={values} update={update} />

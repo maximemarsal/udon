@@ -119,6 +119,7 @@
   --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif,
     "Apple Color Emoji", "Segoe UI Emoji";
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-serif: ui-serif, "Iowan Old Style", "Palatino Linotype", Georgia, Cambria, "Times New Roman", serif;
 }
 
 html,
@@ -269,6 +270,19 @@ textarea:focus-visible,
 }
 .editor p {
   padding: 3px 0;
+}
+
+/* The settings of a page (`page/format.ts`): its font, title and body alike, and the size of its text. */
+.page-font-serif,
+.page-font-serif .page-title {
+  font-family: var(--font-serif);
+}
+.page-font-mono,
+.page-font-mono .page-title {
+  font-family: var(--font-mono);
+}
+.page-small .editor .ProseMirror {
+  font-size: 14px;
 }
 .editor h1,
 .editor h2,

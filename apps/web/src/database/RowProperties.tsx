@@ -9,6 +9,7 @@ import { cx, panel } from "../ui";
 import { opensEditor, OthersEditing, PropertyValue } from "./cells";
 import { newPropertyOp, propertyMeta, useRelatedDatabases, useValues } from "./meta";
 import { PropertyMenu } from "./PropertyMenu";
+import { isLocked } from "../page/format";
 import { AddProperty } from "./TableView";
 
 /** The properties of a database row, listed above the body of its page. */
@@ -17,8 +18,10 @@ export function RowProperties({ page }: { page: Page }) {
   useRelatedDatabases(page.databaseId);
   const values = useValues(page.databaseId);
   const canEdit = useCanEdit(page);
-  // Changing the schema is a change to the database, which may be shared more narrowly than the row.
-  const canEditSchema = useCanEdit(usePage(page.databaseId)) && canEdit;
+  // Changing the schema is a change to the database, which may be shared more narrowly than the row,
+  // and which may be locked.
+  const parent = usePage(page.databaseId);
+  const canEditSchema = useCanEdit(parent) && canEdit && !isLocked(parent);
   const [editingId, setEditingId] = useState<ID | null>(null);
   const [menuId, setMenuId] = useState<ID | null>(null);
   const properties = database.properties.filter((property) => property.type !== "title");

@@ -131,7 +131,7 @@ interface RowActions {
   trash(rowId: ID): void;
 }
 
-export function TableView({ database, view, db, rows, columns: allColumns, values, canEdit, embedded, update, openRow, addRow, fresh, onFreshHandled, onFilter }: ViewProps) {
+export function TableView({ database, view, db, rows, columns: allColumns, values, canEdit, canShape, embedded, update, openRow, addRow, fresh, onFreshHandled, onFilter }: ViewProps) {
   const columns = useMemo(() => allColumns.filter((column) => column.visible), [allColumns]);
   const [active, setActive] = useState<CellRef | null>(null);
   const [editing, setEditing] = useState<{ seed: string | null } | null>(null);
@@ -370,7 +370,7 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
                   key={column.id}
                   property={column.property}
                   properties={db.properties}
-                  canEdit={canEdit}
+                  canEdit={canShape}
                   initiallyOpen={column.id === justAdded}
                   width={widths[index]!}
                   actions={{
@@ -387,7 +387,7 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
                 />
               );
             })}
-            {canEdit && <AddProperty onAdd={addProperty} />}
+            {canShape && <AddProperty onAdd={addProperty} />}
           </div>
 
           <div ref={body} role="rowgroup" className="relative" style={{ height }}>
@@ -443,7 +443,7 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
               return (
                 <div key={column.id} style={{ width: widths[index] }} className="group/calc flex-none">
                   <DropdownMenu.Root>
-                    <DropdownMenu.Trigger asChild disabled={!canEdit || choices.length === 0}>
+                    <DropdownMenu.Trigger asChild disabled={!canShape || choices.length === 0}>
                       <button type="button" className="flex h-8 w-full items-center justify-end gap-1.5 px-2 hover:bg-hover data-[state=open]:bg-hover disabled:hover:bg-transparent">
                         {total ? (
                           <>
@@ -455,7 +455,7 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
                             {plural(counted.length, "{count} ligne", "{count} lignes")}
                           </span>
                         ) : (
-                          canEdit && choices.length > 0 && <span className="text-faint opacity-0 group-hover/calc:opacity-100 group-has-[[data-state=open]]/calc:opacity-100 pointer-coarse:opacity-100">{t("Calculer")}</span>
+                          canShape && choices.length > 0 && <span className="text-faint opacity-0 group-hover/calc:opacity-100 group-has-[[data-state=open]]/calc:opacity-100 pointer-coarse:opacity-100">{t("Calculer")}</span>
                         )}
                       </button>
                     </DropdownMenu.Trigger>

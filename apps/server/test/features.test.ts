@@ -915,6 +915,8 @@ describe("page templates", () => {
   it("offers a page of the workspace as a template, to those who may read it", async () => {
     const [model, inside] = [newId(), newId()];
     await alice.tx(workspaceId, [page(model, "Devis type"), page(inside, "Conditions", model)]);
+    // Locked to keep it as it is, in its own font.
+    await alice.tx(workspaceId, [{ type: "page.update", id: model, patch: { format: { locked: true, font: "serif" } } }]);
     expect((await offer(alice, model)).status).toBe(200);
     expect((await offer(alice, model)).status).toBe(200);
     expect((await list(bob)).data.templates.map((item) => item.title)).toContain("Devis type");
@@ -931,6 +933,9 @@ describe("page templates", () => {
     const after = await pagesOf(bob);
     const created = after.find((item) => item.id === used.data.pageId)!;
     expect(created).toMatchObject({ title: "Devis type", parentId: null, access: null });
+    // What is made from it keeps its look, and is open to writing.
+    expect(created.format).toEqual({ font: "serif" });
+    expect(after.find((item) => item.id === model)!.format).toEqual({ locked: true, font: "serif" });
     expect(after.filter((item) => item.parentId === created.id).map((item) => item.title)).toEqual(["Conditions"]);
     const topLevel = after.filter((item) => item.parentId === null && !item.deletedAt).sort((a, b) => (a.position < b.position ? -1 : 1));
     expect(topLevel.at(-1)!.id).toBe(created.id);

@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { mutate } from "../lib/store";
 import { Button, cx, panel } from "../ui";
 import { AddCoverButton } from "./Cover";
+import { titleSize } from "./format";
 
 const EMOJIS =
   "📄 📝 📌 📎 📚 📖 🗂️ 🗒️ 📅 📊 📈 💡 ✅ ⭐ 🔥 🎯 🚀 🧭 🏠 🏢 🛠️ ⚙️ 🔒 🔑 💼 💰 🧾 🛒 📦 🚚 ☎️ ✉️ 💬 👋 👥 🤝 🧑‍💻 🎨 🖼️ 🎬 🎵 📷 🍽️ ☕ 🌱 🌍 ☀️ 🌙 ❤️ 💙 💚 💛 🧡 💜 ⚠️ ❓ 🔍 🧪 🩺 🎓 ✈️ 🏖️ 🏆 🎉".split(
@@ -105,7 +106,7 @@ export function PageHeader({ page, editable, compact, onEnter }: { page: Page; e
         aria-label={t("Titre de la page")}
         data-page-title
         readOnly={!editable}
-        className={cx("block w-full resize-none overflow-hidden bg-transparent font-bold leading-[1.2] tracking-tight placeholder:text-faint/70", compact ? "text-[30px]" : "text-[40px]")}
+        className={cx("page-title block w-full resize-none overflow-hidden bg-transparent font-bold leading-[1.2] tracking-tight placeholder:text-faint/70", titleSize(compact, page.format?.smallText))}
         onChange={(event) => {
           setDraft(event.target.value.replace(/\n/g, " "));
           dirty.current = true;

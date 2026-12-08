@@ -9,6 +9,7 @@ import { t } from "../../../i18n";
 import { mutate } from "../../../lib/store";
 import { PageIcon } from "../../../shell/Shell";
 import { Button } from "../../../ui";
+import { isLocked } from "../../format";
 import { fillBlock, useJustInserted } from "../blocks";
 import { pageIdOf, useEditable } from "../context";
 import { EmptyBlock, useDraft } from "../fields";
@@ -101,7 +102,7 @@ function DatabaseBlockView({ node, editor, updateAttributes }: ReactNodeViewProp
     <NodeViewWrapper className="block-database">
       <div className="flex h-9 items-center gap-2">
         <PageIcon page={page} className="text-lg" />
-        {editable && page.parentId === pageIdOf(editor) && !page.deletedAt ? (
+        {editable && page.parentId === pageIdOf(editor) && !page.deletedAt && !isLocked(page) ? (
           <DatabaseTitle database={page} />
         ) : (
           <span className="min-w-0 flex-1 truncate text-lg font-semibold">{titleOf(page)}</span>

@@ -1,6 +1,6 @@
 import type { Page } from "@app/shared";
 import { Link } from "@tanstack/react-router";
-import { ChevronsRight, CloudOff } from "lucide-react";
+import { ChevronsRight, CloudOff, Lock } from "lucide-react";
 import { Fragment, useEffect, useRef, useState } from "react";
 import { DatabaseView, RowProperties } from "../database/lazy";
 import { TemplateBanner } from "../database/TemplateBanner";
@@ -13,6 +13,7 @@ import { PageIcon } from "../shell/Shell";
 import { Avatar, Button, cx, IconButton, Spinner } from "../ui";
 import { Backlinks } from "./Backlinks";
 import { Cover } from "./Cover";
+import { formatClass, isLocked, setFormat, widthClass } from "./format";
 import { Editor } from "./LazyEditor";
 import { PageHeader } from "./PageHeader";
 import { PageSidePanel, PageTools } from "./PageTools";
@@ -109,6 +110,7 @@ function Topbar({ page }: { page?: Page }) {
           ))}
         </div>
       )}
+      {page && <LockedButton page={page} />}
       {page && (
         <>
           <ShareButton page={page} />
@@ -116,6 +118,23 @@ function Topbar({ page }: { page?: Page }) {
         </>
       )}
     </header>
+  );
+}
+
+/** Says that the page is locked, to those who could change it, and unlocks it in one click. */
+function LockedButton({ page }: { page: Page }) {
+  const canEdit = useCanEdit(page);
+  if (!canEdit || !isLocked(page) || page.deletedAt) return null;
+  return (
+    <button
+      type="button"
+      title={t("Déverrouiller")}
+      className="flex h-7 flex-none items-center gap-1 rounded-md px-1.5 text-sm text-muted hover:bg-hover hover:text-ink"
+      onClick={() => setFormat(page, { locked: false })}
+    >
+      <Lock className="size-3.5" strokeWidth={1.75} />
+      {page.kind === "database" ? t("Base verrouillée") : t("Page verrouillée")}
+    </button>
   );
 }
 
@@ -131,6 +150,8 @@ function trashedAncestor(page: Page, pages: Record<string, Page>): Page | undefi
 
 function PageView({ page }: { page: Page }) {
   const canEdit = useCanEdit(page);
+  // A locked page keeps its title and body as they are; a locked database keeps its rows editable.
+  const editable = canEdit && !isLocked(page);
   // The page itself, or a parent, may be in the trash. Only that page is followed: a change anywhere
   // else in the workspace does not draw the page and its editor again.
   const trashed = useStore((state) => trashedAncestor(page, state.records.pages));
@@ -151,9 +172,9 @@ function PageView({ page }: { page: Page }) {
       )}
       <div className="flex min-h-0 flex-1 print:block">
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto" data-page-scroller>
-          <Cover page={page} editable={canEdit} />
-          <div className={cx("mx-auto w-full", page.cover ? "pt-2" : "pt-14", isDatabase ? "px-6 md:px-16" : "max-w-[788px] px-6 md:px-10")}>
-            <PageHeader page={page} editable={canEdit} onEnter={() => bodyRef.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
+          <Cover page={page} editable={editable} />
+          <div className={cx("mx-auto w-full", page.cover ? "pt-2" : "pt-14", widthClass(page), formatClass(page.format))}>
+            <PageHeader page={page} editable={editable} onEnter={() => bodyRef.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
             <Backlinks page={page} />
             {page.databaseId && <RowProperties page={page} />}
             <div ref={bodyRef} className="mt-3">
@@ -161,7 +182,7 @@ function PageView({ page }: { page: Page }) {
                 <DatabaseView database={page} />
               ) : (
                 // The body lives on the server: it opens once the page itself is confirmed there.
-                page.seq > 0 && <Editor key={page.id} pageId={page.id} editable={canEdit} />
+                page.seq > 0 && <Editor key={page.id} pageId={page.id} editable={editable} />
               )}
             </div>
           </div>

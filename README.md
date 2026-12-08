@@ -12,7 +12,8 @@ pas de fonctions verrouillées.
 
 - **Pages** : imbriquées, icône et couverture, déplaçables dans la barre latérale, duplication, corbeille,
   historique des versions, recherche plein texte, favoris, pages récentes, rétroliens, export en Markdown,
-  HTML ou PDF et impression, galerie de modèles (modèles proposés et pages de l'espace)
+  HTML ou PDF et impression, galerie de modèles (modèles proposés et pages de l'espace), pleine largeur,
+  petit texte, police et verrouillage
 - **Éditeur de blocs** : titres, listes, tâches, encadrés, blocs dépliants, colonnes, tableaux, code coloré,
   équations, images et fichiers, signets, intégrations, sous-pages, table des matières, mentions,
   blocs synchronisés entre pages ; menu « / », poignée de bloc, sélection de plusieurs blocs,

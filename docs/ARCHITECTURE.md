@@ -368,6 +368,14 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   propre à la copie, qui garde les lignes qu'il montrait : la copie et ses agrégations montrent ce que montrait
   l'original.
   Avec `{ as: "row" }`, un modèle de ligne devient une ligne : même titre, placée en fin de base, numérotée.
+- Réglages de page (`PageFormat` dans `packages/shared/src/types.ts`, `apps/web/src/page/format.ts`) : pleine
+  largeur, petit texte, police (par défaut, serif, mono) et verrouillage, dans la colonne `pages.format`, qui ne
+  garde que ce qui diffère du réglage par défaut. `page.update` les fusionne réglage par réglage : deux
+  personnes qui en changent deux en même temps gardent chacune le sien. Le verrou protège des erreurs, pas des
+  personnes : qui peut modifier la page peut la déverrouiller, et le serveur ne le vérifie pas. Une page
+  verrouillée garde son titre, son icône, sa couverture et son corps ; une base verrouillée garde ses
+  propriétés et ses vues, mais ses lignes restent modifiables. Une page faite à partir d'un modèle naît
+  déverrouillée. Le lien public montre la mise en page, pas le verrou.
 - `templates.ts` : modèles de pages. La galerie offre deux sortes de modèles. Les modèles proposés par
   l'application (`apps/web/src/shell/builtin-templates.ts`, écrits dans chaque langue) sont décrits par le client :
   un titre, une icône, un corps en Markdown et, s'il y a lieu, une base et ses propriétés ; le serveur les valide,

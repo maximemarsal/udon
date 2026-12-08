@@ -2,7 +2,7 @@ import { convertColumn } from "./convert";
 import { MAX_OPTIONS } from "./limits";
 import type { Op } from "./ops";
 import { InvalidValueError, isIdList, isMirror, requirePropertyDef } from "./properties";
-import type { ID, Page, PropValue, Property, PropertyConfig, Records, SelectOption, View } from "./types";
+import { applyFormat, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View } from "./types";
 
 export interface OpContext {
   workspaceId: ID;
@@ -267,6 +267,11 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       if (op.patch.title !== undefined) next.title = op.patch.title;
       if (op.patch.icon !== undefined) next.icon = op.patch.icon;
       if (op.patch.cover !== undefined) next.cover = op.patch.cover;
+      if (op.patch.format !== undefined) {
+        const format = applyFormat(page.format, op.patch.format);
+        if (format) next.format = format;
+        else delete next.format;
+      }
       return putPage(records, next);
     }
 

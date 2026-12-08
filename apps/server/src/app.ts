@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { APP_NAME, newId, positionBetween, type Op, type Role } from "@app/shared";
+import { APP_NAME, newId, positionBetween, type Op, type PageFormat, type Role } from "@app/shared";
 import { txSchema } from "@app/shared/schema";
 import type { HttpBindings } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -480,7 +480,7 @@ export function createApp(deps: Deps): Hono {
     c.header("referrer-policy", "no-referrer");
     // Only what the page shows leaves: no sharing settings, no people, no position in the workspace.
     return c.json({
-      page: { id: page.id, kind: page.kind, title: page.title, icon: page.icon, cover: page.cover, updatedAt: page.updatedAt },
+      page: { id: page.id, kind: page.kind, title: page.title, icon: page.icon, cover: page.cover, format: publicFormat(page.format), updatedAt: page.updatedAt },
     });
   });
 
@@ -534,4 +534,11 @@ export function createApp(deps: Deps): Hono {
   }
 
   return app;
+}
+
+/** The layout of a page as a visitor of its public link sees it: the lock concerns only those who edit. */
+function publicFormat(format: PageFormat | undefined): PageFormat | undefined {
+  if (!format) return undefined;
+  const { locked: _locked, ...shown } = format;
+  return Object.keys(shown).length ? shown : undefined;
 }

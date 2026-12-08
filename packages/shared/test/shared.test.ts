@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { opSchema } from "../src/ops";
 import {
   applyChange,
   applyChanges,
@@ -276,6 +277,20 @@ describe("batches", () => {
     expect(before.pages).toEqual(frozen);
     expect(Object.keys(after.pages)).toHaveLength(3);
     expect(after.pages[a]!.title).toBe("renamed");
+  });
+
+  it("merges a change of format into the page's, and keeps nothing once all is back to the default", () => {
+    const a = newId();
+    let records = applyOps(emptyRecords(), [create(a, "a1")], ctx);
+    expect(records.pages[a]!.format).toBeUndefined();
+    // Two people change two settings, each sending only theirs: both are kept.
+    records = applyOps(records, [{ type: "page.update", id: a, patch: { format: { fullWidth: true } } }], ctx);
+    records = applyOps(records, [{ type: "page.update", id: a, patch: { format: { font: "mono", locked: true } } }], ctx);
+    expect(records.pages[a]!.format).toEqual({ fullWidth: true, font: "mono", locked: true });
+    records = applyOps(records, [{ type: "page.update", id: a, patch: { format: { fullWidth: false, font: "default", locked: false } } }], ctx);
+    expect(records.pages[a]!.format).toBeUndefined();
+    expect(opSchema.safeParse({ type: "page.update", id: a, patch: { format: { width: "wide" } } }).success).toBe(false);
+    expect(opSchema.safeParse({ type: "page.update", id: a, patch: { format: { font: "comic" } } }).success).toBe(false);
   });
 
   it("leaves no trace of a batch that fails halfway", () => {

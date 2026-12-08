@@ -5,6 +5,7 @@ import {
   CALCULATIONS,
   FILTER_OPERATORS,
   OPTION_COLORS,
+  PAGE_FONTS,
   PROPERTY_TYPES,
   ROLLUP_FUNCTIONS,
   STATUS_GROUPS,
@@ -146,6 +147,11 @@ export const opSchema = z.discriminatedUnion("type", [
       title: title.optional(),
       icon: z.string().max(64).nullable().optional(),
       cover: z.string().max(2_000).nullable().optional(),
+      // Merged into the page's format: two people changing two settings at once both see theirs kept.
+      format: z
+        .object({ fullWidth: z.boolean().optional(), smallText: z.boolean().optional(), font: z.enum(PAGE_FONTS).optional(), locked: z.boolean().optional() })
+        .strict()
+        .optional(),
     }),
   }),
   z.object({ type: z.literal("page.setProps"), id, props: z.record(id, propValue) }),

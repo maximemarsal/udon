@@ -132,7 +132,8 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 - [x] Favoris, pages récentes (suivies sur tous les appareils), rétroliens
 - [x] Export d'une page (Markdown, HTML ; PDF par la fenêtre d'impression) et impression
 - [x] Modèles de pages : six modèles proposés (avec leurs bases) et pages de l'espace proposées comme modèles
-- [ ] Réglages de page : pleine largeur, petit texte, police, verrouillage
+- [x] Réglages de page : pleine largeur, petit texte, police (par défaut, serif, mono), verrouillage
+      (une base verrouillée garde ses lignes modifiables)
 - [ ] Rappels sur les dates
 - [ ] Plusieurs espaces par instance, espaces d'équipe
 - [ ] Vues galerie, liste, timeline, graphiques, formulaires
