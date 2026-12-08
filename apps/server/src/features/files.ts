@@ -50,6 +50,8 @@ async function mayUpload(db: Db, userId: ID, workspaceId: ID): Promise<boolean> 
 /**
  * Records a file for the workspace, then stores its content. In that order, a process stopped
  * in between leaves a record nothing refers to, which the purge removes, never content no record names.
+ * A store that fails may still have kept part of the content (a full disk, a lost answer): the record
+ * goes only once the content is gone, and otherwise stays for the purge to remove both.
  */
 async function storeFile(deps: Deps, file: { workspaceId: ID; userId: ID; name: string; mime: string; bytes: Buffer }): Promise<FileRef> {
   const id = newId();
@@ -58,7 +60,10 @@ async function storeFile(deps: Deps, file: { workspaceId: ID; userId: ID; name: 
   try {
     await deps.files.put(id, file.bytes, file.mime);
   } catch (error) {
-    await deps.db.delete(files).where(eq(files.id, id)).catch(() => undefined);
+    await deps.files
+      .remove(id)
+      .then(() => deps.db.delete(files).where(eq(files.id, id)))
+      .catch(() => undefined);
     throw error;
   }
   return { id, name, url: fileUrl(id, name), size: file.bytes.length, mime: file.mime };
@@ -183,14 +188,15 @@ export function registerFileRoutes(app: Hono, deps: Deps): void {
   });
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+/** How long after its upload a file may first be found unused: it is sent before the body that shows it is saved. */
+export const FILE_GRACE_MS = 24 * HOUR_MS;
 /**
- * How long a file nothing refers to is kept: from its upload, since a file is sent before the body
- * that shows it is saved, and again from the purge that first finds it unused, since a reference may
- * move from a row not yet read to one already read while the purge reads them (a block cut from one
- * page and pasted into another). A file goes only once two purges this far apart found it unused.
+ * How often unused files are looked for, at most: their purge reads every body. A file goes only
+ * once two purges at least this far apart found it unused, since a reference may move from a row not
+ * yet read to one already read while a purge reads them (a block cut from one page and pasted into another).
  */
-export const FILE_GRACE_MS = DAY_MS;
+export const FILE_PURGE_EVERY_MS = 20 * HOUR_MS;
 const ANY_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 /** Rows of pages read at a time. */
 const PAGE_BATCH = 500;
@@ -271,16 +277,28 @@ function* chunks<T>(items: T[], size: number): Generator<T[]> {
   for (let index = 0; index < items.length; index += size) yield items.slice(index, index + size);
 }
 
+export interface PurgeOptions {
+  now?: number;
+  /** Stops the purge between two batches, as the server stops. */
+  signal?: AbortSignal;
+  /**
+   * The bodies open for editing, as they are in memory: what was typed or pasted in the last seconds
+   * is not saved yet, and a file it shows again must stay.
+   */
+  live?: () => Iterable<Uint8Array>;
+}
+
 /**
  * Removes the uploaded files nothing refers to any more, content and record, and returns how many.
  * A file is referred to by its id, in the address it is served at: from the body of a page, a value
  * of a row, a cover, or a version of a body kept by the history, since restoring it brings the file
  * back. Pages in the trash count, as they may come back; a page deleted for good takes its body and
  * versions with it, and so lets go of its files. Any id found counts, whatever holds it: a file is
- * kept when in doubt. Runs once a day with the purge of the journal; `signal` stops it between two
- * batches, when the server stops, leaving everything as a later purge expects to find it.
+ * kept when in doubt. Runs once a day with the purge of the journal; stopped between two batches, it
+ * leaves everything as a later purge expects to find it.
  */
-export async function purgeFiles(db: Db, store: FileStore, now = Date.now(), signal?: AbortSignal): Promise<number> {
+export async function purgeFiles(db: Db, store: FileStore, options: PurgeOptions = {}): Promise<number> {
+  const { now = Date.now(), signal, live } = options;
   const cutoff = new Date(now - FILE_GRACE_MS);
 
   // Files old enough to go, with when they were first found unused.
@@ -345,13 +363,16 @@ export async function purgeFiles(db: Db, store: FileStore, now = Date.now(), sig
     done,
     signal,
   );
+  // Read last, the closest to the removals: the open bodies, unsaved edits included.
+  for (const state of live?.() ?? []) see(bytesAsText(state));
   signal?.throwIfAborted();
 
-const usedAgain = [...candidates].filter(([id, since]) => since !== null && !unused.has(id)).map(([id]) => id);
+  const usedAgain = [...candidates].filter(([id, since]) => since !== null && !unused.has(id)).map(([id]) => id);
   const newlyUnused = [...unused].filter((id) => candidates.get(id) === null);
+  const markedBefore = new Date(now - FILE_PURGE_EVERY_MS);
   const due = [...unused].filter((id) => {
     const since = candidates.get(id);
-    return since != null && since < cutoff;
+    return since != null && since < markedBefore;
   });
 
   for (const batch of chunks(usedAgain, FILE_BATCH)) {

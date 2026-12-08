@@ -17,7 +17,7 @@ import {
   type PropValue,
   type Role,
 } from "@app/shared";
-import { markdownToBlocks } from "@app/shared/markdown";
+import { MarkdownLimitError, markdownToBlocks } from "@app/shared/markdown";
 import { blocksToDocState } from "@app/shared/ydoc";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { Hono, type Context } from "hono";
@@ -243,7 +243,15 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     return stored ? bodyText(documentFromState(new Uint8Array(stored.state))) : "";
   };
 
-  const blocksOf = (markdown: string) => markdownToBlocks(markdown);
+  /** The body a Markdown text describes, refused before anything is written when it is past the limits. */
+  const stateOf = (markdown: string): Uint8Array => {
+    try {
+      return blocksToDocState(markdownToBlocks(markdown));
+    } catch (error) {
+      if (error instanceof MarkdownLimitError) throw new ApiFieldError(422, "Ce texte est trop long ou trop imbriqué pour une page.", "markdown");
+      throw error;
+    }
+  };
 
   api.get("/me", async (c) => {
     const key = c.get("key");
@@ -293,14 +301,12 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
       ...(input.icon !== undefined ? { icon: input.icon } : {}),
       ...(Object.keys(values.props).length ? { props: values.props } : {}),
     };
-    const blocks = input.markdown ? blocksOf(input.markdown) : null;
+    const state = input.markdown ? stateOf(input.markdown) : null;
     const { changes } = await executeTx(db, hub, key.userId, { workspaceId: key.workspaceId, txId: newId(), ops: [op] }, async (trx) => {
-      if (!blocks) return;
-      const state = blocksToDocState(blocks);
-      await trx.insert(pageDocs).values({ pageId: id, state, text: bodyText(documentFromState(state)) });
+      if (state) await trx.insert(pageDocs).values({ pageId: id, state, text: bodyText(documentFromState(state)) });
     });
     const created = changes.find((change) => change.entity === "page" && change.id === id)!.record as Page;
-    return c.json({ page: { ...pageOut(c, created, false, props.length ? props : undefined), text: blocks ? await textOf(id) : "" } }, 201);
+    return c.json({ page: { ...pageOut(c, created, false, props.length ? props : undefined), text: state ? await textOf(id) : "" } }, 201);
   };
 
   api.post("/pages", async (c) => create(c, await bodyOf(c, createInput)));
@@ -315,6 +321,8 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     if (input.properties && !page.databaseId) throw new ApiFieldError(422, "Seules les lignes d'une base ont des propriétés.", "properties");
     if (input.markdown !== undefined && page.kind === "database") throw new ApiFieldError(422, "Une base n'a pas de texte.", "markdown");
     const values = propsIn(input.properties ?? {}, props);
+    // Read before anything is written: a text refused changes nothing, title included.
+    const source = input.markdown !== undefined ? documentFromState(stateOf(input.markdown)) : null;
     const title = values.title ?? input.title;
     const ops: Op[] = [];
     if (title !== undefined || input.icon !== undefined) {
@@ -326,14 +334,13 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
       const { changes } = await executeTx(db, hub, key.userId, { workspaceId: key.workspaceId, txId: newId(), ops });
       current = (changes.findLast((change) => change.entity === "page" && change.id === page.id)?.record as Page | undefined) ?? page;
     }
-    if (input.markdown !== undefined) {
+    if (source) {
       // An edit of the live document, seen by whoever has the page open; what it replaces is kept as a version.
       const connection = await deps.collab.hocuspocus.openDirectConnection(`page.${page.id}`, { userId: key.userId });
       try {
         if (!connection.document) throw new ApiError(409, "Cette page ne peut pas être modifiée pour le moment.");
         const writers = takeAuthors(page.id);
         await saveVersion(db, { pageId: page.id, state: Y.encodeStateAsUpdate(connection.document), contributors: writers.length > 0 ? writers : [key.userId] });
-        const source = documentFromState(blocksToDocState(blocksOf(input.markdown)));
         await connection.transact((document) => replaceBody(document, source));
       } finally {
         await connection.disconnect();

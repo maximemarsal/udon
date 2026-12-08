@@ -6,7 +6,6 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { newId, positionBetween, type FileRef, type ID } from "@app/shared";
 import { opSchema } from "@app/shared/schema";
-import { blocksToDocState } from "@app/shared/ydoc";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Deps } from "../app";
@@ -16,10 +15,9 @@ import { ApiError } from "../errors";
 import { MAX_ATTACHMENT_BYTES, NotionImportError, planNotionImport, type ArchiveFile } from "../notion";
 import { memberRole } from "../permissions";
 import { executeTx } from "../store";
-import { openZip, ZipError, type ZipArchive } from "../zip";
+import { MAX_ZIP_ENTRIES, openZip, ZipError, type ZipArchive } from "../zip";
 import { cleanName, fileUrl } from "./files";
 import { idParam, requireUser } from "./http";
-import { bodyText, documentFromState } from "./text";
 
 /** The largest export accepted, as sent. */
 export const MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
@@ -81,7 +79,7 @@ function zipFailure(error: ZipError): ApiError {
     case "method":
       return new ApiError(422, "Cette archive est compressée d'une façon non prise en charge.");
     case "too-large":
-      return new ApiError(422, "Une page de cette exportation est trop volumineuse.");
+      return new ApiError(422, "Un fichier de cette exportation est trop volumineux.");
     case "damaged":
       return new ApiError(422, "Cette archive est abîmée : téléchargez l'exportation de nouveau.");
     default:
@@ -101,6 +99,8 @@ function importFailure(error: NotionImportError): ApiError {
       return new ApiError(422, "Cette exportation contient trop de texte pour un seul import : importez-la en plusieurs fois.");
     case "too-many-files":
       return new ApiError(422, "Les fichiers joints de cette exportation dépassent 8 Go : importez-la en plusieurs fois.");
+    case "too-complex":
+      return new ApiError(422, `La page « ${error.page ?? ""} » est trop longue ou trop imbriquée pour être importée.`);
     default:
       return new ApiError(422, "Une page de cette exportation est trop volumineuse.");
   }
@@ -137,11 +137,9 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
     if (!body) throw new ApiError(400, "Aucun fichier reçu.");
     const title = (c.req.query("title") ?? "").trim().slice(0, 200) || "Import Notion";
     if (running >= MAX_RUNNING_IMPORTS) throw new ApiError(429, "D'autres imports sont en cours : réessayez dans quelques minutes.");
-    running++;
 
     // Next to the data, where there is room for it; the system's temporary folder for a server without one.
     const folder = path.join(deps.config.dataDir ?? tmpdir(), "tmp");
-    await mkdir(folder, { recursive: true });
     const temporary: string[] = [];
     const archives: ZipArchive[] = [];
     const storedFiles: (FileRef & { name: string })[] = [];
@@ -151,12 +149,17 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
       return file;
     };
 
+    // Taken from here to the `finally` that gives it back, whatever fails in between.
+    running++;
     try {
+      await mkdir(folder, { recursive: true });
       const received = temp();
       await pipeline(Readable.fromWeb(body as import("node:stream/web").ReadableStream<Uint8Array>), limit(MAX_IMPORT_BYTES), createWriteStream(received));
 
       const entries: ArchiveFile[] = [];
+      // Every part counts towards the entries of one archive: each costs memory while the import is read.
       const add = (archive: ZipArchive) => {
+        if (entries.length + archive.entries.length > MAX_ZIP_ENTRIES) throw new ZipError("too-many");
         for (const entry of archive.entries) {
           if (!entry.directory) entries.push({ path: entry.name, size: entry.size, read: (max) => archive.read(entry, max) });
         }
@@ -171,7 +174,7 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
         for (const entry of top.entries) {
           if (entry.directory || !/\.zip$/i.test(entry.name) || /(^|\/)__MACOSX\//.test(entry.name)) continue;
           extracted += entry.size;
-          if (extracted > MAX_NESTED_BYTES) throw new ApiError(413, "Cette archive dépasse la taille maximale de 1 Go.");
+          if (extracted > MAX_NESTED_BYTES) throw new ApiError(413, "Les archives de cette exportation dépassent 4 Go une fois décompressées : importez-la en plusieurs fois.");
           const file = temp();
           await top.extract(entry, file, MAX_NESTED_BYTES);
           const part = await openZip(file);
@@ -217,10 +220,7 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
         }
       }
 
-      const bodies = [...plan.bodies].map(([pageId, blocks]) => {
-        const state = blocksToDocState(blocks);
-        return { pageId, state, text: bodyText(documentFromState(state)) };
-      });
+      const bodies = [...plan.bodies].map(([pageId, body]) => ({ pageId, ...body }));
       await executeTx(db, hub, user.id, { workspaceId, txId: newId(), ops: plan.ops }, async (trx) => {
         for (let offset = 0; offset < storedFiles.length; offset += INSERT_CHUNK) {
           const batch = storedFiles.slice(offset, offset + INSERT_CHUNK).map((file) => file.id);

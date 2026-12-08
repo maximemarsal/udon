@@ -14,10 +14,9 @@ fois, à sa création : Udon n'en garde que l'empreinte SHA-256 et les premiers 
 reconnaître dans la liste.
 
 Une clé **agit au nom de la personne qui l'a créée**, dans son espace, avec ce que cette personne
-peut faire _maintenant_ :
-
-- si elle passe de administrateur à membre, la clé ne voit plus les pages réservées ;
-- si elle quitte l'espace, la clé ne donne plus accès à rien (`401`).
+peut faire _maintenant_ (une page qu'on ne lui partage plus, la clé ne la voit plus). Seul un
+administrateur crée des clés : quand son créateur cesse d'être administrateur ou quitte l'espace, la
+clé est supprimée (`401` ensuite, même s'il revient), et ses webhooks sont arrêtés.
 
 Elle s'envoie dans l'en-tête `Authorization` :
 
@@ -44,7 +43,7 @@ Les réponses sont en JSON. Une erreur a un statut HTTP et un message en frança
 | 404    | Page introuvable, d'un autre espace, ou que la clé ne peut pas lire.          |
 | 409    | Page dans la corbeille, ou qui ne peut pas être modifiée pour le moment.      |
 | 422    | Une valeur ne convient pas ; `field` nomme le champ en cause.                 |
-| 429    | Trop de requêtes : attendre un peu.                                           |
+| 429    | Trop de requêtes (600 par minute et par clé) : attendre `Retry-After` secondes. |
 
 ## Objets
 
@@ -70,7 +69,8 @@ Une page, une base ou une ligne de base :
 - `object` vaut `page`, `database` ou `row` (une ligne de base, dont `databaseId` est la base).
 - Une ligne a en plus `properties`, ses valeurs **par nom de propriété**.
 - Lue seule (`GET /pages/:id`, création, modification), une page a aussi `text` : son contenu en
-  texte brut.
+  texte brut. Le contenu ne se relit pas en Markdown : réécrire une page avec `markdown` à partir de
+  `text` lui fait perdre sa mise en forme, ses fichiers et ses blocs synchronisés.
 - `url` se fonde sur `APP_URL` quand elle est définie.
 
 ### Valeurs des propriétés
@@ -131,7 +131,9 @@ Crée une page :
   ligne (voir plus bas).
 - `markdown` : le contenu, en Markdown (GFM). Titres, listes, cases à cocher, citations, code,
   tableaux, séparateurs, liens et images (adresses `http(s)`) sont repris ; un bloc
-  `<aside>…</aside>` devient un encadré. Limite : 500 000 caractères.
+  `<aside>…</aside>` devient un encadré. Limites : 500 000 caractères, 50 000 blocs (une cellule de
+  tableau et son paragraphe en font deux) et 64 niveaux de listes ou de citations imbriquées ; au-delà,
+  `422` avec `"field": "markdown"`, et rien n'est écrit.
 
 Réponse `201` avec la page créée.
 
@@ -140,7 +142,8 @@ Réponse `201` avec la page créée.
 Modifie `title`, `icon`, `properties` (lignes de base) et `markdown`. Chaque champ est facultatif.
 
 `markdown` **remplace tout le contenu**. Ceux qui ont la page ouverte voient le changement aussitôt,
-et le contenu remplacé reste dans l'historique des versions de la page.
+et le contenu remplacé reste dans l'historique des versions de la page. Un `markdown` refusé ne
+change rien, titre et propriétés compris.
 
 ### `DELETE /pages/:id`
 
@@ -198,7 +201,8 @@ voir**, par requêtes `POST` en JSON :
 ```
 
 - `type` vaut `page.upsert`, `property.upsert`, `view.upsert` (création ou modification : `record`
-  est l'objet tel qu'il est maintenant), ou `page.delete`, `property.delete`, `view.delete`
+  est l'objet tel qu'il était juste après ce changement ; un envoi retardé ou repris peut donc être
+  dépassé par un changement suivant, qui arrive après lui), ou `page.delete`, `property.delete`, `view.delete`
   (`record` vaut `null`). Une page mise à la corbeille est un `page.upsert` dont `deletedAt` est
   rempli.
 - `record` est l'objet tel qu'Udon le stocke : les valeurs d'une ligne y sont rangées par

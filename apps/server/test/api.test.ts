@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createDatabaseOps, newId, positionBetween, type Op, type PageAccess } from "@app/shared";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pageDocs, pageVersions, webhooks, workspaces } from "../src/db/schema";
+import { apiKeys, pageDocs, pageVersions, webhooks, workspaces } from "../src/db/schema";
 import { API_REQUESTS_PER_MINUTE } from "../src/features/api";
 import { PostError, postJson } from "../src/features/outbound";
 import { bodyText, documentFromState } from "../src/features/text";
@@ -156,7 +156,7 @@ describe("API keys", () => {
     expect((await calm("GET", "/me")).status).toBe(200);
   });
 
-  it("acts with what its creator may do now: less after a demotion, nothing once they leave", async () => {
+  it("acts with what its creator may do now, and dies with their admin role", async () => {
     expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${bob.userId}`, { role: "admin" })).status).toBe(200);
     const { secret } = (await createKey(bob, "Bob")).data;
     const call = script(secret);
@@ -166,14 +166,20 @@ describe("API keys", () => {
 
     // As an administrator, Bob reaches every page.
     expect((await call("GET", `/pages/${secretPage}`)).status).toBe(200);
-    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${bob.userId}`, { role: "member" })).status).toBe(200);
-    expect((await call("GET", `/pages/${secretPage}`)).status).toBe(404);
-    const listed = await call<{ pages: { id: string }[] }>("GET", "/pages");
-    expect(listed.data.pages.map((page) => page.id)).not.toContain(secretPage);
-    expect((await call("PATCH", `/pages/${secretPage}`, { title: "Vu" })).status).toBe(404);
 
-    expect((await alice.request("DELETE", `/api/workspaces/${workspaceId}/members/${bob.userId}`)).status).toBe(200);
+    // Only an administrator may create a key: demoted, Bob loses the ones he made, and promoting him back does not revive them.
+    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${bob.userId}`, { role: "member" })).status).toBe(200);
+    expect((await call("GET", `/pages/${secretPage}`)).status).toBe(401);
+    expect((await call("PATCH", `/pages/${secretPage}`, { title: "Vu" })).status).toBe(401);
+    expect((await server.db.select().from(apiKeys).where(eq(apiKeys.workspaceId, workspaceId))).map((key) => key.name)).not.toContain("Bob");
+    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${bob.userId}`, { role: "admin" })).status).toBe(200);
     expect((await call("GET", "/me")).status).toBe(401);
+
+    // A key of his made while admin again still reads only what he may see, and goes when he leaves.
+    const again = script((await createKey(bob, "Bob encore")).data.secret);
+    expect((await again("GET", `/pages/${secretPage}`)).status).toBe(200);
+    expect((await alice.request("DELETE", `/api/workspaces/${workspaceId}/members/${bob.userId}`)).status).toBe(200);
+    expect((await again("GET", "/me")).status).toBe(401);
   });
 });
 
@@ -211,6 +217,22 @@ describe("pages through the API", () => {
 
     expect((await call("DELETE", `/pages/${child.data.page.id}`)).status).toBe(200);
     expect((await call<{ page: { trashed: boolean } }>("GET", `/pages/${child.data.page.id}`)).data.page.trashed).toBe(true);
+  });
+
+  it("refuses Markdown nested too deep, and then changes nothing at all", async () => {
+    const deep = "- ".repeat(600) + "x";
+    const refused = await call<{ field?: string }>("POST", "/pages", { title: "Trop", markdown: deep });
+    expect(refused.status).toBe(422);
+    expect(refused.data.field).toBe("markdown");
+
+    const created = await call<{ page: { id: string } }>("POST", "/pages", { title: "Intact", markdown: "Premier jet" });
+    const id = created.data.page.id;
+    const patched = await call<{ field?: string }>("PATCH", `/pages/${id}`, { title: "Renommé", markdown: deep });
+    expect(patched.status).toBe(422);
+    expect(patched.data.field).toBe("markdown");
+    const after = await call<{ page: { title: string; text: string } }>("GET", `/pages/${id}`);
+    expect(after.data.page).toMatchObject({ title: "Intact", text: "Premier jet" });
+    expect(await server.db.select().from(pageVersions).where(eq(pageVersions.pageId, id))).toHaveLength(0);
   });
 
   it("reads and writes rows of a database by property and option names", async () => {
@@ -273,8 +295,8 @@ describe("pages through the API", () => {
     expect(rows.data.rows.map((found) => found.id)).toEqual([row.data.page.id]);
     expect(rows.data.rows[0]!.properties.Créée).toEqual(expect.any(String));
     expect(rows.data.nextCursor).toBeNull();
-    const seenByBob = await carol.request<{ rows: { id: string }[] }>("GET", `/api/databases/${database.databaseId}/snapshot`);
-    expect(seenByBob.data.rows.map((found) => found.id)).toEqual([row.data.page.id]);
+    const seenByCarol = await carol.request<{ rows: { id: string }[] }>("GET", `/api/databases/${database.databaseId}/snapshot`);
+    expect(seenByCarol.data.rows.map((found) => found.id)).toEqual([row.data.page.id]);
   });
 
   it("answers unknown addresses and bad bodies plainly", async () => {
@@ -400,28 +422,31 @@ describe("webhooks", () => {
     expect((await alice.request("POST", `/api/webhooks/${id}/delete`)).status).toBe(200);
   });
 
-  it("send only what their creator may see", async () => {
-    // Carol becomes an administrator, sets one up, then is a member again: a page kept from her stays out.
+  it("stop speaking once their creator is no longer an administrator", async () => {
+    // Carol becomes an administrator and sets one up; a member again, she may not have one, so it turns itself off.
     expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${carol.userId}`, { role: "admin" })).status).toBe(200);
-    const created = await carol.request<{ webhook: { id: string } }>("POST", `/api/workspaces/${workspaceId}/webhooks`, { url: receiverUrl });
+    const first = await carol.request<{ webhook: { id: string } }>("POST", `/api/workspaces/${workspaceId}/webhooks`, { url: receiverUrl });
     expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${carol.userId}`, { role: "member" })).status).toBe(200);
     received.length = 0;
-    const hidden = newId();
     const open = newId();
-    await alice.tx([
-      { type: "page.create", id: hidden, parentId: null, kind: "page", title: "Caché", position: "a2" },
-      { type: "page.setAccess", id: hidden, access: restricted() },
-      { type: "page.create", id: open, parentId: null, kind: "page", title: "Ouvert", position: "a3" },
-    ]);
+    await alice.tx([{ type: "page.create", id: open, parentId: null, kind: "page", title: "Ouvert", position: "a3" }]);
     await settled();
-    expect(titles()).toEqual(["Ouvert"]);
+    expect(titles()).toEqual([]);
+    const [demoted] = await server.db.select().from(webhooks).where(eq(webhooks.id, first.data.webhook.id));
+    expect(demoted).toMatchObject({ lastError: "creator", nextAttemptAt: null });
+    expect(demoted!.disabledAt).not.toBeNull();
 
-    // Once she leaves, it speaks for nobody: it turns itself off.
+    // Administrator again, she sets up another; once she leaves, it speaks for nobody either.
+    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/members/${carol.userId}`, { role: "admin" })).status).toBe(200);
+    const second = await carol.request<{ webhook: { id: string } }>("POST", `/api/workspaces/${workspaceId}/webhooks`, { url: receiverUrl });
+    await alice.tx([{ type: "page.update", id: open, patch: { title: "Pendant son mandat" } }]);
+    await settled();
+    expect(titles()).toEqual(["Pendant son mandat"]);
     await alice.request("DELETE", `/api/workspaces/${workspaceId}/members/${carol.userId}`);
     await alice.tx([{ type: "page.update", id: open, patch: { title: "Après son départ" } }]);
     await settled();
-    expect(titles()).toEqual(["Ouvert"]);
-    const [stopped] = await server.db.select().from(webhooks).where(eq(webhooks.id, created.data.webhook.id));
+    expect(titles()).toEqual(["Pendant son mandat"]);
+    const [stopped] = await server.db.select().from(webhooks).where(eq(webhooks.id, second.data.webhook.id));
     expect(stopped).toMatchObject({ lastError: "creator" });
     expect(stopped!.disabledAt).not.toBeNull();
   });

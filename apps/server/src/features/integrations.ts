@@ -185,7 +185,8 @@ export function registerIntegrationRoutes(app: Hono, deps: Deps): void {
 
   app.post("/api/webhooks/:webhookId/disable", async (c) => {
     const row = await webhookRow(c);
-    await db.update(webhooks).set({ disabledAt: new Date(), nextAttemptAt: null }).where(eq(webhooks.id, row.id));
+    // Paused by hand: no failure to show for it.
+    await db.update(webhooks).set({ disabledAt: new Date(), nextAttemptAt: null, lastError: null }).where(eq(webhooks.id, row.id));
     return c.json({ webhook: (await listWebhooks(row.workspaceId)).find((info) => info.id === row.id)! });
   });
 

@@ -1,3 +1,4 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { files, pageDocs, pages } from "../src/db/schema";
 import { documentFromState } from "../src/features/text";
-import { planNotionImport, type ArchiveFile } from "../src/notion";
+import { planNotionImport, type ArchiveFile, type ImportedBody } from "../src/notion";
 import { startServer } from "../src/server";
 import { openZip, ZipError } from "../src/zip";
 
@@ -107,8 +108,11 @@ function zip(inputs: ZipInput[], options: { zip64?: boolean } = {}): Buffer {
   return Buffer.concat([...locals, directory, record, locator, end]);
 }
 
+/** Files the ZIP reader is given, removed once the tests are done. */
+const scratch = mkdtempSync(path.join(tmpdir(), "udon-notion-"));
+
 async function onDisk(bytes: Buffer): Promise<string> {
-  const file = path.join(tmpdir(), `udon-test-${newId()}.zip`);
+  const file = path.join(scratch, `${newId()}.zip`);
   await writeFile(file, bytes);
   return file;
 }
@@ -231,6 +235,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await server.close();
+  rmSync(scratch, { recursive: true, force: true });
 });
 
 type Row = { id: string; title: string; properties: Record<string, unknown> };
@@ -427,7 +432,7 @@ describe("the ZIP reader", () => {
       expect(reader.entries[0]!.compressedSize).toBeLessThan(2000);
       // Inflated in memory, and streamed to a file: both stop at the declared size.
       await expect(reader.read(reader.entries[0]!, 10 * 1024 * 1024)).rejects.toMatchObject({ code: "damaged" });
-      await expect(reader.extract(reader.entries[0]!, path.join(tmpdir(), `udon-test-${newId()}`), 10 * 1024 * 1024)).rejects.toMatchObject({ code: "damaged" });
+      await expect(reader.extract(reader.entries[0]!, path.join(scratch, newId()), 10 * 1024 * 1024)).rejects.toMatchObject({ code: "damaged" });
     } finally {
       await reader.close();
     }
@@ -568,6 +573,21 @@ describe("the pages of a Notion export", () => {
     });
   }
   const created = (ops: Op[]) => ops.filter((op): op is Extract<Op, { type: "page.create" }> => op.type === "page.create");
+  /** A body as the plan encodes it, read back as blocks. */
+  const blocksOf = (body: ImportedBody | undefined): Body[] => {
+    if (!body) return [];
+    const document = new Y.Doc();
+    Y.applyUpdate(document, body.state);
+    const walk = (node: Y.XmlFragment | Y.XmlElement): Body[] =>
+      node.toArray().flatMap((child): Body[] =>
+        child instanceof Y.XmlText
+          ? (child.toDelta() as { insert: string }[]).map((part) => ({ type: "text", text: part.insert }))
+          : child instanceof Y.XmlElement
+            ? [{ type: child.nodeName, attrs: child.getAttributes(), content: walk(child) }]
+            : [],
+      );
+    return walk(document.getXmlFragment("default"));
+  };
   const textOf = (blocks: Body[] | undefined): string => (blocks ?? []).map((block) => (block.text ?? "") + textOf(block.content)).join(" ");
 
   it("gives each line of a database the page that says the same, when titles repeat", async () => {
@@ -584,7 +604,7 @@ describe("the pages of a Notion export", () => {
     // One row per line: none split into a row with the values and another with the text.
     expect(rows.map((row) => row.title)).toEqual(["Réunion", "Réunion", "Learn C#", ""]);
     const note = result.ops.find((op): op is Extract<Op, { type: "property.create" }> => op.type === "property.create" && op.name === "Note")!;
-    const bodyOf = (value: string) => textOf(result.bodies.get(rows.find((row) => row.props?.[note.id] === value)!.id) as Body[]);
+    const bodyOf = (value: string) => textOf(blocksOf(result.bodies.get(rows.find((row) => row.props?.[note.id] === value)!.id)));
     expect(bodyOf("première")).toContain("Compte rendu A.");
     expect(bodyOf("seconde")).toContain("Compte rendu B.");
     expect(bodyOf("troisième")).toContain("Un langage.");
@@ -598,16 +618,71 @@ describe("the pages of a Notion export", () => {
       [`${page}/Capture (1).png`]: PNG,
       [`${page}/devis (v2).pdf`]: "%PDF-1.4",
     });
-    const body = result.bodies.get(result.rootId) as Body[];
+    const body = blocksOf(result.bodies.get(result.rootId));
     expect(body.map((block) => [block.type, block.attrs?.name])).toEqual([
       ["media", "Capture (1).png"],
       ["media", "devis (v2).pdf"],
     ]);
   });
 
+  it("orders the pages inside one as its text mentions them, not by name", async () => {
+    const parent = `Parent ${id()}`;
+    const [zebre, abeille] = [`Zèbre ${id()}`, `Abeille ${id()}`];
+    const result = await plan({
+      [`${parent}.md`]: `# Parent\n\n[Zèbre](${enc(`${parent}/${zebre}.md`)})\n\n[Abeille](${enc(`${parent}/${abeille}.md`)})\n`,
+      [`${parent}/${abeille}.md`]: "# Abeille\n",
+      [`${parent}/${zebre}.md`]: "# Zèbre\n",
+    });
+    const children = created(result.ops).filter((op) => op.parentId === result.rootId);
+    expect(children.sort((a, b) => (a.position < b.position ? -1 : 1)).map((op) => op.title)).toEqual(["Zèbre", "Abeille"]);
+  });
+
+  it("reads hostile databases in a time that grows with their size only", async () => {
+    const base = `Base ${id()}`;
+    const rows = 2_000;
+    const started = performance.now();
+    const result = await plan({
+      // A header of the same name again and again, a cell that looks like the start of a relation.
+      [`${base}.csv`]: `${Array.from({ length: 2_000 }, () => "a").join(",")}\n` + `Ligne,x (${"a".repeat(80_000)}\n`,
+      [`${base}/Ligne ${id()}.md`]: "# Ligne\n",
+    });
+    const names = result.ops.filter((op): op is Extract<Op, { type: "property.create" }> => op.type === "property.create").map((op) => op.name);
+    expect(new Set(names.map((name) => name.toLowerCase())).size).toBe(2_000);
+    expect(names.slice(0, 3)).toEqual(["a", "a (2)", "a (3)"]);
+
+    // A journal of rows without a title, each page saying its values.
+    const journal = `Journal ${id()}`;
+    const files: Record<string, string> = { [`${journal}.csv`]: `Nom,Jour\n${Array.from({ length: rows }, (_, index) => `,${index}`).join("\n")}\n` };
+    for (let index = 0; index < rows; index++) files[`${journal}/Untitled ${id()}.md`] = `# Untitled\n\nJour: ${index}\n\n${"Note du jour. ".repeat(200)}${index}`;
+    const journalPlan = await plan(files);
+    expect(performance.now() - started).toBeLessThan(10_000);
+    const day = journalPlan.ops.find((op): op is Extract<Op, { type: "property.create" }> => op.type === "property.create" && op.name === "Jour")!;
+    const lines = created(journalPlan.ops).filter((op) => op.kind === "page" && op.props?.[day.id] !== undefined);
+    expect(lines).toHaveLength(rows);
+    // Each line met the page that says its day.
+    for (const line of [lines[0]!, lines[999]!, lines[1999]!]) expect(textOf(blocksOf(journalPlan.bodies.get(line.id)))).toContain(`Note du jour. ${line.props![day.id]}`);
+  }, 30_000);
+
+  it("leaves out a web address too long for a value, and counts the attachments it could not keep", async () => {
+    const base = `Pièces ${id()}`;
+    const long = `https://example.com/${"a".repeat(2_100)}`;
+    const result = await plan({
+      [`${base}.csv`]: `Nom,Pièces\nDevis,"${enc(`${base}/devis.pdf`)}, ${long}"\n`,
+      [`${base}/devis.pdf`]: "%PDF-1.4",
+      [`${base}/Devis ${id()}.md`]: `# Devis\n\nPièces: devis.pdf\n\n![grand.png](grand.png)`,
+      [`${base}/grand.png`]: Buffer.alloc(51 * 1024 * 1024),
+    });
+    const files = result.ops.find((op): op is Extract<Op, { type: "property.create" }> => op.type === "property.create" && op.name === "Pièces")!;
+    const row = created(result.ops).find((op) => op.title === "Devis")!;
+    expect((row.props![files.id] as FileRef[]).map((file) => file.name)).toEqual(["devis.pdf"]);
+    expect(result.counts).toMatchObject({ files: 1, skippedFiles: 1 });
+    // The picture left out leaves its name in the text.
+    expect(textOf(blocksOf(result.bodies.get(row.id)))).toContain("grand.png");
+  });
+
   it("reads a page of a hundred thousand paragraphs", async () => {
     const page = `Longue ${id()}`;
-    const result = await plan({ [`${page}.md`]: "# Longue\n\n" + "Une ligne.\n\n".repeat(150_000) });
-    expect((result.bodies.get(result.rootId) as Body[]).length).toBe(150_000);
+    const result = await plan({ [`${page}.md`]: "# Longue\n\n" + "Une ligne.\n\n".repeat(100_000) });
+    expect(blocksOf(result.bodies.get(result.rootId)).length).toBe(100_000);
   }, 60_000);
 });

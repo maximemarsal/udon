@@ -94,6 +94,7 @@ export const remoteTemplates = [
   "Trop d'éléments à dupliquer d'un coup : la limite est de {count} pages et lignes.",
   "Cette base compte plus de {count} lignes : la modification ne peut pas s'appliquer à toutes.",
   "Une base de données ne peut pas dépasser {count} lignes, corbeille comprise.",
+  "La page « {page} » est trop longue ou trop imbriquée pour être importée.",
 ];
 
 /** A template as a pattern: each placeholder captures a value, and has to hold the same one wherever it comes back. */

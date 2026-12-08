@@ -4,10 +4,10 @@ import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { createGunzip } from "node:zlib";
-import { BackupError, restoreBackup, writeBackup, type BackupSummary } from "./backup";
+import { BackupError, NotUpgradedError, restoreBackup, writeBackup, type BackupSummary } from "./backup";
 import type { Config } from "./config";
 import { holdsData, openDatabase } from "./db";
-import { assertDataDirFree, lockHolderAnswers, lockHolderRunning, readLock, writeLock } from "./local";
+import { DataDirInUseError, lockHolderAnswers, readLock, takeLock } from "./local";
 import { diskStore, s3Store, type FileStore } from "./storage";
 
 /** Messages go to the error output: the standard output may be the backup itself. */
@@ -17,6 +17,12 @@ const stamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
 
 function fileStore(config: Config): FileStore {
   return config.s3 ? s3Store(config.s3) : diskStore(path.join(config.dataDir, "files"));
+}
+
+/** What a backup could not save as its records say. */
+function warn(summary: BackupSummary): void {
+  for (const id of summary.missingFiles) say(`Attention : le fichier ${id} est référencé mais absent du stockage.`);
+  for (const id of summary.damagedFiles) say(`Attention : le fichier ${id} n'a pas, dans le stockage, la taille enregistrée : il est sauvegardé tel quel.`);
 }
 
 function describe(summary: BackupSummary): string {
@@ -33,7 +39,7 @@ async function checkBackup(file: string): Promise<BackupSummary> {
     if (line.startsWith('{"end":')) end = (JSON.parse(line) as { end: Partial<BackupSummary> }).end;
   }
   if (!end?.tables) throw new BackupError("La sauvegarde écrite est incomplète.");
-  return { tables: end.tables, files: end.files ?? 0, missingFiles: end.missingFiles ?? [] };
+  return { tables: end.tables, files: end.files ?? 0, missingFiles: end.missingFiles ?? [], damagedFiles: end.damagedFiles ?? [] };
 }
 
 /**
@@ -62,27 +68,47 @@ export async function backupCommand(config: Config, target: string | undefined):
     throw error;
   }
   renameSync(partial, file!);
-  for (const id of summary.missingFiles) say(`Attention : le fichier ${id} est référencé mais absent du stockage.`);
+  warn(summary);
   say(`Sauvegarde écrite dans ${file} (${describe(summary)}).`);
 }
 
 async function writeTo(config: Config, out: Writable, toStdout: boolean): Promise<void> {
-  const lock = config.databaseUrl ? null : readLock(config.dataDir);
-  if (lock && (await lockHolderRunning(lock))) {
-    // A server that is still opening or migrating the database cannot be asked yet, nor bypassed.
-    if (!(await lockHolderAnswers(lock))) throw new BackupError("Le serveur démarre ou ne répond pas : réessayez dans un instant.");
+  if (config.databaseUrl) {
+    await writeDirectly(config, out, toStdout);
+    return;
+  }
+  // The embedded database: asked of the server that holds it, or opened here, the folder taken meanwhile.
+  const lock = readLock(config.dataDir);
+  if (lock && (await lockHolderAnswers(lock))) {
     const response = await fetch(`http://127.0.0.1:${lock.port}/api/local/backup`, { headers: { authorization: `Bearer ${lock.token}` } });
     if (!response.ok || !response.body) throw new BackupError("Le serveur en marche n'a pas pu écrire la sauvegarde.");
     await pipeline(Readable.fromWeb(response.body as import("node:stream/web").ReadableStream<Uint8Array>), out, { end: !toStdout });
-  } else {
-    // Opened as it is: a backup never changes the schema it saves.
-    const database = await openDatabase({ ...config, migrate: false });
-    try {
-      const summary = await writeBackup(database.db, fileStore(config), out);
-      if (toStdout) for (const id of summary.missingFiles) say(`Attention : le fichier ${id} est référencé mais absent du stockage.`);
-    } finally {
-      await database.close();
-    }
+    return;
+  }
+  let held: Awaited<ReturnType<typeof takeLock>>;
+  try {
+    held = await takeLock(config.dataDir);
+  } catch (error) {
+    if (!(error instanceof DataDirInUseError)) throw error;
+    throw new BackupError(
+      "Un serveur utilise ce dossier de données mais ne répond pas d'ici : il démarre (réessayez dans un instant), ou il tourne dans un autre conteneur (lancez la commande dans le sien, par docker exec).",
+    );
+  }
+  try {
+    await writeDirectly(config, out, toStdout);
+  } finally {
+    held.release();
+  }
+}
+
+async function writeDirectly(config: Config, out: Writable, toStdout: boolean): Promise<void> {
+  // Opened as it is: a backup never changes the schema it saves.
+  const database = await openDatabase({ ...config, migrate: false });
+  try {
+    const summary = await writeBackup(database.db, fileStore(config), out, { spoolDir: config.dataDir });
+    if (toStdout) warn(summary);
+  } finally {
+    await database.close();
   }
 }
 
@@ -104,6 +130,7 @@ export async function restoreCommand(config: Config, source: string | undefined,
         throw new BackupError("La base de données contient déjà des données : restaurez dans une base vide (voir docs/DEPLOIEMENT.md).");
       }
       const summary = await restoreBackup({ db: database.db, files: fileStore(config), migrationsDir: config.migrationsDir, input: input() });
+      warn(summary);
       say(`Sauvegarde restaurée : ${describe(summary)}.`);
     } finally {
       await database.close();
@@ -112,20 +139,23 @@ export async function restoreCommand(config: Config, source: string | undefined,
   }
 
   // The folder is taken for the whole restore: a server started meanwhile refuses it.
-  await assertDataDirFree(config.dataDir);
-  mkdirSync(config.dataDir, { recursive: true });
-  const lock = writeLock(config.dataDir);
+  const lock = await takeLock(config.dataDir);
   try {
     const current = path.join(config.dataDir, "pg");
-    if (existsSync(current)) {
-      const existing = await openDatabase({ ...config, migrate: false });
+    // With --replace the current database is not even opened: it may be the damaged one being replaced.
+    if (existsSync(current) && !replace) {
+      let holds: boolean;
       try {
-        if ((await holdsData(existing.db)) && !replace) {
-          throw new BackupError("La base embarquée contient déjà des données. Relancez avec --replace pour la mettre de côté (elle est déplacée, pas effacée).");
+        const existing = await openDatabase({ ...config, migrate: false });
+        try {
+          holds = await holdsData(existing.db);
+        } finally {
+          await existing.close();
         }
-      } finally {
-        await existing.close();
+      } catch (error) {
+        throw new BackupError(`La base embarquée actuelle ne s'ouvre pas (${(error as Error).message}). Relancez avec --replace pour la mettre de côté.`);
       }
+      if (holds) throw new BackupError("La base embarquée contient déjà des données. Relancez avec --replace pour la mettre de côté (elle est déplacée, pas effacée).");
     }
 
     const folder = `pg-restauration-${stamp()}`;
@@ -140,6 +170,8 @@ export async function restoreCommand(config: Config, source: string | undefined,
       }
     } catch (error) {
       rmSync(fresh, { recursive: true, force: true });
+      // The new folder is gone: nothing changed, whatever step failed.
+      if (error instanceof NotUpgradedError) throw new BackupError("La mise à niveau de la sauvegarde restaurée a échoué : rien n'a changé.");
       throw error;
     }
 
@@ -149,6 +181,7 @@ export async function restoreCommand(config: Config, source: string | undefined,
       say(`Base précédente mise de côté dans ${aside}.`);
     }
     renameSync(fresh, current);
+    warn(summary);
     say(`Sauvegarde restaurée : ${describe(summary)}.`);
   } finally {
     lock.release();

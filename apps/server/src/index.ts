@@ -23,7 +23,7 @@ if (command === "backup" || command === "restore") {
     else await restoreCommand(config, rest.find((argument) => argument !== "--replace"), rest.includes("--replace"));
     process.exit(0);
   } catch (error) {
-    process.stderr.write(`${error instanceof BackupError || error instanceof NewerDatabaseError ? error.message : String(error instanceof Error ? (error.stack ?? error) : error)}\n`);
+    process.stderr.write(`${error instanceof BackupError || error instanceof NewerDatabaseError || error instanceof DataDirInUseError ? error.message : String(error instanceof Error ? (error.stack ?? error) : error)}\n`);
     process.exit(1);
   }
 }

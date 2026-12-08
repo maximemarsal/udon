@@ -13,6 +13,8 @@ interface Imported {
   databases: number;
   rows: number;
   files: number;
+  /** Attachments left out: too large, or damaged in the archive. */
+  skippedFiles: number;
 }
 
 /** The largest export the server takes, as it says in its own refusal. */
@@ -43,6 +45,7 @@ function send(workspaceId: ID, file: File, onProgress: (progress: Progress) => v
       }
       if (request.status >= 200 && request.status < 300 && data?.pageId) resolve(data as Imported);
       else if (request.status === 413 && !data?.error) reject(new Error(t("Le serveur refuse un fichier aussi volumineux : voyez la limite de votre proxy.")));
+      else if (request.status === 408 || request.status === 504) reject(new Error(t("L'envoi a pris trop de temps pour le serveur ou son proxy : réessayez avec une connexion plus rapide, ou exportez moins de pages à la fois.")));
       else reject(new Error(data?.error ? translateRemote(data.error) : t("Erreur {status}", { status: request.status })));
     };
     request.send(file);
@@ -70,7 +73,11 @@ export function NotionImportDialog({ open, onOpenChange }: { open: boolean; onOp
           plural(imported.databases, "{count} base", "{count} bases"),
           plural(imported.rows, "{count} ligne", "{count} lignes"),
           plural(imported.files, "{count} fichier", "{count} fichiers"),
-        ].join(", ") + ".",
+        ].join(", ") +
+          "." +
+          (imported.skippedFiles > 0
+            ? ` ${plural(imported.skippedFiles, "{count} fichier laissé de côté (trop volumineux ou abîmé).", "{count} fichiers laissés de côté (trop volumineux ou abîmés).")}`
+            : ""),
       );
       void router.navigate({ to: "/p/$pageId", params: { pageId: imported.pageId } });
     } catch (failure) {

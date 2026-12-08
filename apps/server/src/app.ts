@@ -15,7 +15,7 @@ import { CLIENT_IP_HEADER, getSessionUser, isTrustedOrigin, type Auth } from "./
 import type { Collab } from "./collab";
 import type { Config } from "./config";
 import type { Db, DbTx } from "./db";
-import { invites, members, pages, workspaces } from "./db/schema";
+import { apiKeys, invites, members, pages, webhooks, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
 import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
@@ -363,11 +363,17 @@ export function createApp(deps: Deps): Hono {
       const target = and(eq(members.workspaceId, workspaceId), eq(members.userId, targetId));
       // Invitations go with the right to make them: someone removed could otherwise come back
       // through a link of their own.
+      // So do keys of the API and webhooks: invited again, they would otherwise speak for them once more.
       if (isAdmin(targetRole) && !isAdmin(nextRole)) {
         await trx
           .update(invites)
           .set({ revokedAt: new Date() })
           .where(and(eq(invites.workspaceId, workspaceId), eq(invites.createdBy, targetId), isNull(invites.revokedAt)));
+        await trx.delete(apiKeys).where(and(eq(apiKeys.workspaceId, workspaceId), eq(apiKeys.userId, targetId)));
+        await trx
+          .update(webhooks)
+          .set({ disabledAt: new Date(), nextAttemptAt: null, lastError: "creator" })
+          .where(and(eq(webhooks.workspaceId, workspaceId), eq(webhooks.createdBy, targetId), isNull(webhooks.disabledAt)));
       }
       if (nextRole) {
         const ops = targetRole === "guest" && nextRole !== "guest" ? await narrowingGrantOps(trx, workspaceId, targetId, nextRole) : [];
@@ -449,7 +455,7 @@ export function createApp(deps: Deps): Hono {
   });
 
   registerFeatures(app, deps);
-  registerLocalRoutes(app, { db, files: deps.files, token: deps.localToken ?? (() => null) });
+  registerLocalRoutes(app, { db, files: deps.files, token: deps.localToken ?? (() => null), spoolDir: deps.config.dataDir ?? undefined });
 
   app.all("/api/*", () => {
     throw new ApiError(404, "Introuvable.");

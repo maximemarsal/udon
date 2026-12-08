@@ -55,7 +55,7 @@ const LOCAL = 0x04034b50;
 const EOCD_SIZE = 22;
 const LOCAL_HEADER_SIZE = 30;
 const MAX_COMMENT = 0xffff;
-const MAX_ENTRIES = 200_000;
+export const MAX_ZIP_ENTRIES = 200_000;
 /** The central directory is read in one piece; past this, the archive is not one a person exported. */
 const MAX_DIRECTORY_BYTES = 64 * 1024 * 1024;
 
@@ -113,7 +113,7 @@ export async function openZip(file: string): Promise<ZipArchive> {
       directorySize = uint64(record, 40);
       directoryOffset = uint64(record, 48);
     }
-    if (count > MAX_ENTRIES) throw new ZipError("too-many");
+    if (count > MAX_ZIP_ENTRIES) throw new ZipError("too-many");
     if (directorySize > MAX_DIRECTORY_BYTES || directoryOffset + directorySize > size) throw notZip();
 
     const directory = await readAt(handle, directoryOffset, directorySize);

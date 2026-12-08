@@ -11,7 +11,7 @@ import { BackupError, restoreBackup, writeBackup } from "../src/backup";
 import { appliedMigration, holdsData, knownMigrations, migrateTo, NewerDatabaseError, openDatabase, schema, type Db } from "../src/db";
 import { backupCommand, restoreCommand } from "../src/cli";
 import { loadConfig } from "../src/config";
-import { DataDirInUseError, lockHolderRunning, readLock } from "../src/local";
+import { DataDirInUseError, lockHolderRunning, readLock, takeLock, type LockHandle } from "../src/local";
 import { startServer } from "../src/server";
 import { diskStore, type FileStore } from "../src/storage";
 import { changesSince } from "../src/store";
@@ -310,6 +310,42 @@ describe("a backup being written", () => {
   });
 });
 
+describe("a backup and the store", () => {
+  it("saves a file cut short in the store as it is, says so, and restores it", async () => {
+    const short: FileStore = {
+      ...source.files,
+      read: async () => new Response("début").body!,
+    };
+    const out = new PassThrough();
+    const parts: Buffer[] = [];
+    out.on("data", (part: Buffer) => parts.push(part));
+    const summary = await writeBackup(source.db, short, out);
+    expect(summary).toMatchObject({ files: 1, damagedFiles: [file.id] });
+    const target = await fresh();
+    try {
+      const restored = await restoreBackup({ db: target.db, files: diskStore(path.join(scratch, "short-files")), migrationsDir, input: Readable.from(Buffer.concat(parts)) });
+      expect(restored).toMatchObject({ files: 1, damagedFiles: [file.id] });
+      expect(readFileSync(path.join(scratch, "short-files", file.id), "utf8")).toBe("début");
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("leaves the database free while a slow reader takes the backup", async () => {
+    const out = new PassThrough({ highWaterMark: 16 });
+    const writing = writeBackup(source.db, source.files, out);
+    // Nothing reads yet: the backup waits on its reader, past the snapshot.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const answered = await Promise.race([
+      source.db.execute(sql`select count(*) from workspaces`).then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3_000)),
+    ]);
+    expect(answered).toBe(true);
+    out.resume();
+    await writing;
+  });
+});
+
 describe("a backup of the first format", () => {
   it("files before tables, is still restored", async () => {
     const lines = linesOf(backup);
@@ -367,17 +403,51 @@ describe("the udon command", () => {
     expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
   }, 60_000);
 
-  it("keeps away from a folder whose server is still starting", async () => {
+  it("replaces an embedded database that no longer opens", async () => {
+    const dataDir = path.join(scratch, "damaged");
+    mkdirSync(path.join(dataDir, "pg"), { recursive: true });
+    writeFileSync(path.join(dataDir, "pg", "PG_VERSION"), "17");
+    const source = path.join(scratch, "command-source.udon");
+    await expect(restoreCommand(configOf(dataDir), source, false)).rejects.toThrow(/ne s'ouvre pas.*--replace/);
+    await restoreCommand(configOf(dataDir), source, true);
+    const restored = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    expect((await restored.db.select().from(schema.user)).map((row) => row.email)).toEqual([email]);
+    await restored.close();
+    expect(readdirSync(dataDir).filter((name) => name.startsWith("pg-avant-restauration-"))).toHaveLength(1);
+  }, 60_000);
+
+  it("keeps away from a folder whose server is still starting, here or in another container", async () => {
     const dataDir = path.join(scratch, "starting");
     mkdirSync(dataDir);
-    // Another live process that took the folder and listens on no port yet.
-    writeFileSync(path.join(dataDir, "udon.lock"), JSON.stringify({ pid: process.ppid, port: 0, token: "t" }));
+    const lockFile = path.join(dataDir, "udon.lock");
+    const here = { host: os.hostname(), boot: Math.round((Date.now() - os.uptime() * 1000) / 60_000), at: Date.now(), port: 0, token: "t" };
+    // Another live process of this machine that took the folder and listens on no port yet.
+    writeFileSync(lockFile, JSON.stringify({ ...here, pid: process.ppid }));
     expect(await lockHolderRunning(readLock(dataDir)!)).toBe(true);
-    await expect(backupCommand(configOf(dataDir), path.join(scratch, "starting.udon"))).rejects.toThrow(/démarre/);
+    await expect(backupCommand(configOf(dataDir), path.join(scratch, "starting.udon"))).rejects.toThrow(/ne répond pas d'ici/);
     await expect(restoreCommand(configOf(dataDir), path.join(scratch, "command-source.udon"), true)).rejects.toBeInstanceOf(DataDirInUseError);
+    await expect(startServer(serverOptions(dataDir))).rejects.toBeInstanceOf(DataDirInUseError);
     // One left by this very process id, as a new container gets the id of the one before, is stale.
-    writeFileSync(path.join(dataDir, "udon.lock"), JSON.stringify({ pid: process.pid, port: 0, token: "t" }));
+    writeFileSync(lockFile, JSON.stringify({ ...here, pid: process.pid }));
     expect(await lockHolderRunning(readLock(dataDir)!)).toBe(false);
+    // So is one written before the machine restarted, whatever process now has its id.
+    writeFileSync(lockFile, JSON.stringify({ ...here, pid: process.ppid, boot: here.boot - 600 }));
+    expect(await lockHolderRunning(readLock(dataDir)!)).toBe(false);
+    // From another container, whose process cannot be seen: by when it last said it runs.
+    writeFileSync(lockFile, JSON.stringify({ ...here, pid: 1, host: "un-autre-conteneur" }));
+    expect(await lockHolderRunning(readLock(dataDir)!)).toBe(true);
+    writeFileSync(lockFile, JSON.stringify({ ...here, pid: 1, host: "un-autre-conteneur", at: Date.now() - 10 * 60_000 }));
+    expect(await lockHolderRunning(readLock(dataDir)!)).toBe(false);
+  });
+
+  it("gives the folder to one process only when two take it at once", async () => {
+    const dataDir = path.join(scratch, "race");
+    const results = await Promise.allSettled([takeLock(dataDir), takeLock(dataDir), takeLock(dataDir)]);
+    const taken = results.filter((result): result is PromiseFulfilledResult<LockHandle> => result.status === "fulfilled");
+    expect(taken).toHaveLength(1);
+    expect(results.filter((result) => result.status === "rejected").every((result) => (result as PromiseRejectedResult).reason instanceof DataDirInUseError)).toBe(true);
+    taken[0]!.value.release();
+    expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
   });
 });
 

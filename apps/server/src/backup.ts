@@ -1,5 +1,10 @@
+import { randomBytes } from "node:crypto";
+import { createReadStream, createWriteStream, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createInterface } from "node:readline";
 import { Readable, type Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
 import { sql } from "drizzle-orm";
 import { appliedMigration, holdsData, knownMigrations, migrateTo, type Db, type DbTx } from "./db";
@@ -10,8 +15,8 @@ import { isMissingFile, type FileStore } from "./storage";
  *
  *   {"udon":"backup", "version":2, "createdAt", "migration"}   what wrote it, and the schema it holds
  *   {"table":"<name>"} then {"rows":[…]}…                    each table, parents before children
- *   {"file":{"id","size","mime"}} then {"chunk":"<base64>"}… each uploaded file, then {"fileEnd":id}
- *   {"end":{"tables":{…}, "files":n, "missingFiles":[…]}}     written last: a backup without it is cut short
+ *   {"file":{"id","size","mime"}} then {"chunk":"<base64>"}… each uploaded file, then {"fileEnd":id,"size":n}
+ *   {"end":{"tables":{…}, "files":n, "missingFiles":[…], "damagedFiles":[…]}}   written last: a backup without it is cut short
  *
  * Rows are read and written by Postgres itself (`row_to_json`, `json_populate_recordset`), so every
  * type, bytes included, goes through unchanged, with the embedded database as with a real one. The
@@ -39,9 +44,14 @@ export interface BackupSummary {
   files: number;
   /** Files listed in the database but missing from the store: the backup goes on without them. */
   missingFiles: string[];
+  /** Files whose stored content is not the size their record says (cut short in the store): saved as they are. */
+  damagedFiles: string[];
 }
 
 export class BackupError extends Error {}
+
+/** The rows are in, but the migrations after the backup's level failed: the next start tries them again. */
+export class NotUpgradedError extends BackupError {}
 
 interface TableShape {
   name: string;
@@ -134,6 +144,12 @@ function lineWriter(out: Writable) {
         gzip.once("close", settle);
       });
     },
+    /** Gives up: the output is closed as it stands. */
+    abort() {
+      ending = true;
+      gzip.destroy();
+      out.destroy();
+    },
     async close() {
       if (failure) throw failure;
       ending = true;
@@ -156,10 +172,23 @@ function lineWriter(out: Writable) {
  * consistent even while people keep working; the files it names are copied after it, outside the
  * transaction, which the embedded database would otherwise hold for as long as the copy takes.
  */
-export async function writeBackup(db: Db, files: FileStore | null, out: Writable): Promise<BackupSummary> {
-  const writer = lineWriter(out);
-  const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [] };
-  let listed: { id: string; size: number; mime: string; unused: boolean }[] = [];
+export async function writeBackup(db: Db, files: FileStore | null, out: Writable, options: { spoolDir?: string } = {}): Promise<BackupSummary> {
+  // The rows are first written to a file of their own, then sent: the embedded database answers
+  // nothing else while the snapshot is open, and a reader that takes its time (a slow link, a paused
+  // command) would otherwise hold every request of a running server.
+  const spool = path.join(options.spoolDir ?? os.tmpdir(), `udon-backup-${randomBytes(8).toString("hex")}.part`);
+  try {
+    return await writeThrough(db, files, out, spool);
+  } finally {
+    rmSync(spool, { force: true });
+  }
+}
+
+type Listed = { id: string; size: number; mime: string; unused: boolean };
+
+/** Writes the header and every table, in one read-only snapshot. Returns the files that snapshot names. */
+async function writeSnapshot(db: Db, writer: ReturnType<typeof lineWriter>, summary: BackupSummary, withFiles: boolean): Promise<Listed[]> {
+  let listed: Listed[] = [];
   await db.transaction(
     async (trx) => {
       const migration = await appliedMigration(trx as unknown as Db);
@@ -200,10 +229,10 @@ export async function writeBackup(db: Db, files: FileStore | null, out: Writable
         await flush();
         await trx.execute(sql`close backup_rows`);
         summary.tables[name] = count;
-        if (name === "files" && files) {
+        if (name === "files" && withFiles) {
           // Older schemas have no mark of unused files.
           const unused = columns.has("unused_since") ? sql`unused_since is not null` : sql`false`;
-          ({ rows: listed } = await trx.execute<{ id: string; size: number; mime: string; unused: boolean }>(
+          ({ rows: listed } = await trx.execute<Listed>(
             sql`select id, size, mime, ${unused} as unused from files order by created_at, id`,
           ));
         }
@@ -211,6 +240,25 @@ export async function writeBackup(db: Db, files: FileStore | null, out: Writable
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
+
+  return listed;
+}
+
+async function writeThrough(db: Db, files: FileStore | null, out: Writable, spool: string): Promise<BackupSummary> {
+  const writer = lineWriter(createWriteStream(spool, { mode: 0o600 }));
+  const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [], damagedFiles: [] };
+  let listed: Listed[];
+  try {
+    listed = await writeSnapshot(db, writer, summary, files !== null);
+    await writer.close();
+  } catch (error) {
+    writer.abort();
+    throw error;
+  }
+
+  // A backup is gzip members one after the other, which reads as one: the rows, then the files.
+  await pipeline(createReadStream(spool), out, { end: false });
+  const rest = lineWriter(out);
 
   // Files never change once stored: those the snapshot names are all there is to copy.
   for (const file of listed) {
@@ -220,26 +268,34 @@ export async function writeBackup(db: Db, files: FileStore | null, out: Writable
     } catch (error) {
       // Only a file that is not there is left out. A store that cannot be read (wrong keys, a network
       // down) fails the backup: one quietly without its files would be found out on the day it is needed.
-      if (!isMissingFile(error)) throw new BackupError(`Les fichiers n'ont pas pu être lus : ${(error as Error).message}`);
+      if (!isMissingFile(error)) {
+        // S3 answers 403 for a missing object to a key that may not list the bucket.
+        const hint = (error as { status?: number }).status === 403 ? " La clé S3 doit pouvoir lire et lister le bucket (s3:GetObject, s3:ListBucket)." : "";
+        throw new BackupError(`Les fichiers n'ont pas pu être lus : ${(error as Error).message}.${hint}`);
+      }
       // One found unused may have been removed by the purge since: it is not missed.
       if (!file.unused) summary.missingFiles.push(file.id);
       continue;
     }
-    await writer.write({ file: { id: file.id, size: file.size, mime: file.mime } });
+    await rest.write({ file: { id: file.id, size: file.size, mime: file.mime } });
     let pending = Buffer.alloc(0);
+    let size = 0;
     for await (const part of Readable.fromWeb(stream as import("node:stream/web").ReadableStream<Uint8Array>)) {
       pending = Buffer.concat([pending, part as Buffer]);
+      size += (part as Buffer).length;
       while (pending.length >= CHUNK_BYTES) {
-        await writer.write({ chunk: pending.subarray(0, CHUNK_BYTES).toString("base64") });
+        await rest.write({ chunk: pending.subarray(0, CHUNK_BYTES).toString("base64") });
         pending = pending.subarray(CHUNK_BYTES);
       }
     }
-    if (pending.length > 0) await writer.write({ chunk: pending.toString("base64") });
-    await writer.write({ fileEnd: file.id });
+    if (pending.length > 0) await rest.write({ chunk: pending.toString("base64") });
+    // The size read, which the restore checks: a file cut short in the store comes back as it was.
+    await rest.write({ fileEnd: file.id, size });
+    if (size !== file.size) summary.damagedFiles.push(file.id);
     summary.files++;
   }
-  await writer.write({ end: { tables: summary.tables, files: summary.files, missingFiles: summary.missingFiles } });
-  await writer.close();
+  await rest.write({ end: { tables: summary.tables, files: summary.files, missingFiles: summary.missingFiles, damagedFiles: summary.damagedFiles } });
+  await rest.close();
   return summary;
 }
 
@@ -307,7 +363,7 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
   }
   if (level !== null) await migrateTo(db, migrationsDir, level);
 
-  const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [] };
+  const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [], damagedFiles: [] };
   // Files are stored as they come, outside the database: those of a restore that fails go again.
   const stored: string[] = [];
 
@@ -325,7 +381,9 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
             parts.push(Buffer.from(String(next.value.chunk), "base64"));
           }
           const bytes = Buffer.concat(parts);
-          if (next.done || next.value.fileEnd !== id || bytes.length !== size) throw new BackupError("La sauvegarde est incomplète : un fichier est coupé.");
+          // Since version 2 the end of a file says the size read, which may differ from that of its record.
+          const read = next.done ? undefined : typeof next.value.size === "number" ? next.value.size : size;
+          if (next.done || next.value.fileEnd !== id || bytes.length !== read) throw new BackupError("La sauvegarde est incomplète : un fichier est coupé.");
           // One already there (the instance being restored over) is not this restore's to take back.
           if (!(await fileExists(files, id))) stored.push(id);
           await files.put(id, bytes, mime);
@@ -350,12 +408,13 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
           }
           summary.tables[table]! += line.rows.length;
         } else if (line.end) {
-          const expected = line.end as { tables: Record<string, number>; files?: number; missingFiles?: string[] };
+          const expected = line.end as { tables: Record<string, number>; files?: number; missingFiles?: string[]; damagedFiles?: string[] };
           for (const [name, count] of Object.entries(expected.tables)) {
             if ((summary.tables[name] ?? 0) !== count) throw new BackupError(`La sauvegarde est incomplète : la table ${name} n'a pas toutes ses lignes.`);
           }
           if (expected.files !== undefined && expected.files !== summary.files) throw new BackupError("La sauvegarde est incomplète : des fichiers manquent.");
           summary.missingFiles = expected.missingFiles ?? [];
+          summary.damagedFiles = expected.damagedFiles ?? [];
           await resetSequences(trx);
           return;
         } else {
@@ -369,18 +428,27 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
     throw error;
   }
 
-  await migrateTo(db, migrationsDir);
+  try {
+    await migrateTo(db, migrationsDir);
+  } catch (error) {
+    throw new NotUpgradedError(
+      `Les données sont restaurées, mais leur mise à niveau a échoué (${(error as Error).message}) : le serveur la retentera à son démarrage.`,
+    );
+  }
   return summary;
 }
 
-/** Whether the store holds a file, without reading it. */
+/**
+ * Whether the store may already hold a file, without reading it. A store that cannot say (an S3 key
+ * allowed to read objects but not to list them answers 403 for a missing one) is taken to hold it:
+ * a restore that fails then leaves it, rather than remove a file another instance may need.
+ */
 async function fileExists(files: FileStore, id: string): Promise<boolean> {
   try {
     await (await files.read(id)).cancel();
     return true;
   } catch (error) {
-    if (isMissingFile(error)) return false;
-    throw error;
+    return !isMissingFile(error);
   }
 }
 

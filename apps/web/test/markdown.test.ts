@@ -1,4 +1,4 @@
-import { markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
+import { MAX_MARKDOWN_BLOCKS, MarkdownLimitError, markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
 import { blocksToDocState, BODY_FRAGMENT } from "@app/shared/ydoc";
 import { getSchema, Node } from "@tiptap/core";
 import CodeBlock from "@tiptap/extension-code-block";
@@ -159,5 +159,38 @@ describe("Markdown into a page", () => {
     expect(read("Array<string> & <b>gras</b>\n\n<div>bloc</div>")).toEqual([{ paragraph: ["Array<string> & <b>gras</b>"] }, { paragraph: ["<div>bloc</div>"] }]);
     expect(markdownToBlocks("")).toEqual([]);
     expect(read("")).toEqual(["paragraph"]);
+  });
+
+  it("keeps code as written, and a link around it as a link", () => {
+    expect(read("`&amp; &lt;b&gt;` et &amp; &eacute;")).toEqual([{ paragraph: ["&amp; &lt;b&gt;[code]", " et & é"] }]);
+    // The editor holds no code inside a link: the link wins, the text stays.
+    expect(read("[`npm i`](https://example.com) puis `[pas](un-lien)`")).toEqual([{ paragraph: ["npm i[link:https://example.com/]", " puis ", "[pas](un-lien)[code]"] }]);
+  });
+
+  it("moves a picture out of a table cell, after the table, since a cell holds only text", () => {
+    const blocks = markdownToBlocks("| Plan |\n| --- |\n| ![vue](https://example.com/x.png) |");
+    expect(blocks.map((block) => block.type)).toEqual(["table", "media"]);
+    expect(asEditorReadsIt(blocks).child(1).attrs).toMatchObject({ kind: "image", src: "https://example.com/x.png" });
+  });
+
+  it("refuses a text nested too deep or too long for a page, quickly and without overflowing", () => {
+    expect(read("- ".repeat(30) + "x")).toHaveLength(1);
+    for (const deep of ["- ".repeat(600) + "x", "> ".repeat(100) + "x", "1. ".repeat(100) + "x", Array.from({ length: 100 }, (_, level) => "  ".repeat(level) + "- x").join("\n")]) {
+      const start = performance.now();
+      expect(() => markdownToBlocks(deep)).toThrow(MarkdownLimitError);
+      expect(performance.now() - start).toBeLessThan(500);
+    }
+    // Code is not nesting: a fence full of signs is read as it is.
+    expect(markdownToBlocks("```\n" + "> ".repeat(500) + "\n```")[0]).toMatchObject({ type: "codeBlock" });
+
+    expect(() => markdownToBlocks("a\n\n".repeat(MAX_MARKDOWN_BLOCKS + 1))).toThrow(MarkdownLimitError);
+    expect(() => markdownToBlocks("- a\n- b", { maxBlocks: 6 })).toThrow(MarkdownLimitError);
+    expect(markdownToBlocks("- a\n- b", { maxBlocks: 7 })).toHaveLength(1);
+
+    // A long flat list is fine: counting it does not go recursive.
+    const start = performance.now();
+    const list = markdownToBlocks("- point\n".repeat(15_000));
+    expect(list[0]!.content).toHaveLength(15_000);
+    expect(performance.now() - start).toBeLessThan(3000);
   });
 });

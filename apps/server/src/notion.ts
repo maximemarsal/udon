@@ -14,7 +14,9 @@ import {
   type PropValue,
   type SelectOption,
 } from "@app/shared";
-import { markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
+import { MarkdownLimitError, markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
+import { blocksToDocState } from "@app/shared/ydoc";
+import { bodyText, documentFromState } from "./features/text";
 
 /**
  * Turns the export of a Notion workspace ("Markdown & CSV") into what Udon stores: the operations
@@ -44,16 +46,27 @@ export interface ImportOptions {
   storeFile(file: ArchiveFile, mime: string): Promise<FileRef | null>;
 }
 
+/** A page body as stored, with its text for search. */
+export interface ImportedBody {
+  state: Uint8Array;
+  text: string;
+}
+
 export interface ImportPlan {
   ops: Op[];
-  bodies: Map<ID, Block[]>;
+  /** Encoded as each page is read: a body held as blocks weighs many times its text. */
+  bodies: Map<ID, ImportedBody>;
   /** The pages created at `parentId`: one, holding everything. */
   rootId: ID;
-  counts: { pages: number; databases: number; rows: number; files: number };
+  counts: { pages: number; databases: number; rows: number; files: number; skippedFiles: number };
 }
 
 export class NotionImportError extends Error {
-  constructor(readonly code: "empty" | "too-many-pages" | "too-many-rows" | "too-large-text" | "too-much-text" | "too-many-files") {
+  constructor(
+    readonly code: "empty" | "too-many-pages" | "too-many-rows" | "too-large-text" | "too-much-text" | "too-many-files" | "too-complex",
+    /** The page concerned, when there is one. */
+    readonly page?: string,
+  ) {
     super(code);
   }
 }
@@ -63,16 +76,24 @@ export const MAX_IMPORTED_ROWS = 20_000;
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024 * 1024;
 /**
- * The text of every page and database, together: it is all held at once while the import is planned.
- * A compressed archive can declare far more than it weighs, so the total is bounded, not only each file.
+ * The text of every page and database, together: it is held while the import is planned, with the
+ * bodies it becomes. A compressed archive can declare far more than it weighs, so the total is
+ * bounded, not only each file; with what reading it costs, this keeps an import within a few hundred
+ * megabytes of memory.
  */
-export const MAX_TOTAL_TEXT_BYTES = 256 * 1024 * 1024;
+export const MAX_TOTAL_TEXT_BYTES = 64 * 1024 * 1024;
+/** The blocks of one page, texts counted: a book of 100,000 paragraphs fits, a page that would hold the server for seconds does not. */
+const MAX_PAGE_BLOCKS = 250_000;
+/** The longest web address a value of files keeps: longer, it is left out (an address is at most this long in Udon). */
+const MAX_FILE_URL = 2_000;
 /** The attachments of an import, together. */
 export const MAX_TOTAL_FILE_BYTES = 8 * 1024 * 1024 * 1024;
 const MAX_NAME = 200;
 const MAX_TITLE = 2_000;
 const MAX_TEXT_VALUE = 20_000;
 const MAX_FILES_PER_VALUE = 50;
+/** Pages of the same title a line of a CSV is compared with, when none says exactly what the line does. */
+const CLOSEST_AMONG = 64;
 
 const NOTION_ID = /\s+[0-9a-f]{32}$/i;
 
@@ -124,6 +145,8 @@ function mediaKind(mime: string): "image" | "video" | "audio" | "pdf" | "file" {
   if (mime === "application/pdf") return "pdf";
   return "file";
 }
+
+const paragraphOf = (text: string): Block => ({ type: "paragraph", content: [{ type: "text", text }] });
 
 function decodePath(reference: string): string {
   const bare = reference.replace(/^<|>$/g, "").split(/[?#]/)[0]!;
@@ -310,18 +333,50 @@ const items = (value: string) =>
     .map((item) => item.trim())
     .filter(Boolean);
 
-/** The items of a relation cell: `Title (path/to/Title id.md)`, or `Title (https://www.notion.so/…id)`. */
+/**
+ * The items of a relation cell: `Title (path/to/Title id.md)`, or `Title (https://www.notion.so/…id)`,
+ * separated by commas, which a title may hold too. Read in one pass: a cell may be long.
+ */
 function relationItems(value: string): { title: string; reference: string }[] | null {
   const found: { title: string; reference: string }[] = [];
-  const pattern = /\s*(.*?)\s+\(((?:[^()]|\([^()]*\))*?(?:\.md|[0-9a-f]{32}(?:[^()]|\([^()]*\))*))\)\s*(?:,|$)/giy;
-  let match: RegExpExecArray | null;
-  let end = 0;
-  while ((match = pattern.exec(value)) !== null) {
-    found.push({ title: match[1]!, reference: match[2]! });
-    end = pattern.lastIndex;
-    if (end >= value.length) break;
+  let start = 0;
+  let depth = 0;
+  for (let index = 0; index <= value.length; index++) {
+    const char = value[index];
+    if (char === "(") depth++;
+    else if (char === ")") depth = Math.max(0, depth - 1);
+    else if (index < value.length && !(char === "," && depth === 0)) continue;
+    if (char !== "," && index < value.length) continue;
+    // A comma that does not end an item belongs to its title: the item goes on.
+    const item = relationItem(value, start, index);
+    if (item) {
+      found.push(item);
+      start = index + 1;
+    }
   }
-  return end >= value.trimEnd().length && found.length > 0 ? found : null;
+  return found.length > 0 && value.slice(start).trim() === "" ? found : null;
+}
+
+/** One item, `Title (reference)`, between `from` and `to`, or null. */
+function relationItem(value: string, from: number, to: number): { title: string; reference: string } | null {
+  let end = to;
+  while (end > from && /\s/.test(value[end - 1]!)) end--;
+  if (value[end - 1] !== ")") return null;
+  let open = -1;
+  for (let index = end - 2, depth = 0; index >= from; index--) {
+    if (value[index] === ")") depth++;
+    else if (value[index] === "(") {
+      if (depth === 0) {
+        open = index;
+        break;
+      }
+      depth--;
+    }
+  }
+  if (open <= from || !/\s/.test(value[open - 1]!)) return null;
+  const reference = value.slice(open + 1, end - 1);
+  if (!/\.md$/i.test(reference) && !/[0-9a-f]{32}/i.test(reference)) return null;
+  return { title: value.slice(from, open).trim(), reference };
 }
 
 interface Column {
@@ -451,14 +506,20 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     pageCount += count;
     if (pageCount > MAX_IMPORTED_PAGES) throw new NotionImportError("too-many-pages");
   };
-  const bodies = new Map<ID, Block[]>();
+  const bodies = new Map<ID, ImportedBody>();
+  /** Encoded at once, and the server let go on between two pages: an import may read thousands. */
+  const setBody = async (id: ID, blocks: Block[]) => {
+    const state = blocksToDocState(blocks);
+    bodies.set(id, { state, text: bodyText(documentFromState(state)) });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
   let rowCount = 0;
 
   const rootId = roots.length === 1 ? roots[0]!.id : newId();
   if (roots.length > 1) {
     counted(1);
     ops.push({ type: "page.create", id: rootId, parentId: options.parentId, kind: "page", title: truncate(options.wrapperTitle, MAX_TITLE), position: options.position });
-    bodies.set(rootId, roots.map(blockFor));
+    await setBody(rootId, roots.map(blockFor));
   }
 
   /** The block that shows a page inside its parent: a link to it, or a database in the text. */
@@ -476,26 +537,35 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
       const file = await store(target);
       if (file) files.set(target, file);
     }
-    const blocks = markdownToBlocks(text, {
-      link(href) {
+    const reading = {
+      maxBlocks: MAX_PAGE_BLOCKS,
+      link(href: string) {
         const page = target(node.file.path, href);
         if (page) return `/p/${page.id}`;
         const local = resolve(node.file.path, href);
         return local === null ? safeHref(href) : (files.get(local)?.url ?? null);
       },
-      image(src, alt): Block | null {
+      image(src: string, alt: string): Block | null {
         const target = resolve(node.file.path, src);
         if (target === null) {
           const href = safeHref(src);
           return href && /^https?:/.test(href) ? { type: "media", attrs: { kind: "image", src: href, caption: alt } } : null;
         }
         const file = files.get(target);
-        if (!file) return null;
+        // A picture left out (too large, damaged, missing) leaves its name, not a hole without a word.
+        if (!file) return paragraphOf(alt || decodePath(path.posix.basename(target)));
         // Notion writes the file name as the text of a picture without a caption.
         const caption = alt === file.name || alt === path.posix.basename(target) ? "" : alt;
         return { type: "media", attrs: { kind: mediaKind(file.mime), src: file.url, name: file.name, size: file.size, mime: file.mime, caption } };
       },
-    });
+    };
+    let blocks: Block[];
+    try {
+      blocks = markdownToBlocks(text, reading);
+    } catch (error) {
+      if (error instanceof MarkdownLimitError) throw new NotionImportError("too-complex", node.title);
+      throw error;
+    }
 
     // A line that is only a link to a page inside this one shows that page, as Udon shows its sub-pages;
     // one that is only a link to a file shows the file.
@@ -522,7 +592,9 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
   async function createPage(node: Node, parentId: ID | null, position: string): Promise<void> {
     counted(1);
     ops.push({ type: "page.create", id: node.id, parentId, kind: "page", title: truncate(node.title, MAX_TITLE), position });
-    bodies.set(node.id, await bodyOf(node, node.text));
+    await setBody(node.id, await bodyOf(node, node.text));
+    // Read once: what is left of the text is the body, now encoded.
+    node.text = "";
     await createChildren(node);
   }
 
@@ -542,12 +614,17 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     const rows = nodesOf(node);
     if (Math.max(data.length, rows.length) > MAX_IMPORTED_ROWS) throw new NotionImportError("too-many-rows");
 
-    // Unique, non-empty names: a property is found by its name.
+    // Unique, non-empty names: a property is found by its name. Each name says from which copy to count on.
     const names: string[] = [];
+    const taken = new Set<string>();
+    const nextCopy = new Map<string, number>();
     for (const raw of header) {
       const base = truncate(raw.trim() || "Sans nom", MAX_NAME - 6);
       let name = base;
-      for (let copy = 2; names.some((taken) => taken.toLowerCase() === name.toLowerCase()); copy++) name = `${base} (${copy})`;
+      let copy = nextCopy.get(base.toLowerCase()) ?? 2;
+      while (taken.has(name.toLowerCase())) name = `${base} (${copy++})`;
+      nextCopy.set(base.toLowerCase(), copy);
+      taken.add(name.toLowerCase());
       names.push(name);
     }
     const columns = names.slice(1).map((name, index) =>
@@ -569,23 +646,53 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     ops.push({ type: "view.create", id: newId(), databaseId: node.id, name: "Table", viewType: "table", position: positions[0]! });
 
     // Each line of the CSV meets the page of the same title (a row without one is "Untitled" in its file).
-    // Between pages of the same title, the one whose `Property: value` lines say what the line's cells do.
-    // Pages without a line still come.
+    // Between pages of the same title, the one whose `Property: value` lines say what the line's cells
+    // say: found at once by those values, or else the best of the first few. Pages without a line still come.
     const titleKey = (title: string) => title.trim() || "Untitled";
-    const waiting = new Map<string, Node[]>();
-    for (const row of rows) waiting.set(titleKey(row.title), [...(waiting.get(titleKey(row.title)) ?? []), row]);
+    const signature = (title: string, value: (name: string, index: number) => string) =>
+      [titleKey(title), ...names.slice(1).map((name, index) => value(name, index + 1))].join("\u0000");
+    const shown = new Map<Node, Map<string, string>>();
+    const waiting = new Map<string, Set<Node>>();
+    const exact = new Map<string, { pages: Node[]; next: number }>();
+    for (const row of rows) {
+      const values = shownProperties(row.text, names).values;
+      shown.set(row, values);
+      const key = titleKey(row.title);
+      waiting.set(key, (waiting.get(key) ?? new Set()).add(row));
+      const sign = signature(row.title, (name) => values.get(name.toLowerCase()) ?? "");
+      const same = exact.get(sign);
+      if (same) same.pages.push(row);
+      else exact.set(sign, { pages: [row], next: 0 });
+    }
     const agreement = (page: Node, cells: string[]) => {
-      const shown = shownProperties(page.text, names).values;
-      return names.reduce((score, name, index) => score + (index > 0 && shown.get(name.toLowerCase()) === (cells[index] ?? "").trim() ? 1 : 0), 0);
+      const values = shown.get(page)!;
+      return names.reduce((score, name, index) => score + (index > 0 && values.get(name.toLowerCase()) === (cells[index] ?? "").trim() ? 1 : 0), 0);
+    };
+    const take = (page: Node) => {
+      waiting.get(titleKey(page.title))!.delete(page);
+      return page;
     };
     const entries: { title: string; cells: string[]; page: Node | null }[] = data.map((cells) => {
       const title = (cells[0] ?? "").trim();
-      const candidates = waiting.get(titleKey(title)) ?? [];
-      let best = 0;
-      for (let index = 1; index < candidates.length; index++) if (agreement(candidates[index]!, cells) > agreement(candidates[best]!, cells)) best = index;
-      return { title, cells, page: candidates.splice(best, 1)[0] ?? null };
+      const candidates = waiting.get(titleKey(title));
+      if (!candidates?.size) return { title, cells, page: null };
+      const same = exact.get(signature(title, (_, index) => (cells[index] ?? "").trim()));
+      while (same && same.next < same.pages.length) {
+        const page = same.pages[same.next++]!;
+        if (candidates.has(page)) return { title, cells, page: take(page) };
+      }
+      let best: Node | null = null;
+      let bestScore = -1;
+      let looked = 0;
+      for (const page of candidates) {
+        const score = agreement(page, cells);
+        if (score > bestScore) (best = page), (bestScore = score);
+        if (++looked >= CLOSEST_AMONG) break;
+      }
+      return { title, cells, page: take(best!) };
     });
     for (const left of waiting.values()) for (const page of left) entries.push({ title: page.title, cells: [], page });
+    shown.clear();
     counted(1 + entries.length);
 
     const rowPositions = positionsAfter(null, entries.length);
@@ -611,7 +718,10 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
       });
       // Related rows may be created later in the import: the links are set once they all exist.
       if (Object.keys(relations).length > 0) later.push({ type: "page.setProps", id, props: relations });
-      if (entry.page) bodies.set(id, await bodyOf(entry.page, withoutProperties(entry.page.text, names)));
+      if (entry.page) {
+        await setBody(id, await bodyOf(entry.page, withoutProperties(entry.page.text, names)));
+        entry.page.text = "";
+      }
       rowCount++;
     }
     for (const row of rows) await createChildren(row);
@@ -659,6 +769,7 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
           for (const target of fileTargets(cell).slice(0, MAX_FILES_PER_VALUE)) {
             if (!target) continue;
             if (/^https?:/i.test(target)) {
+              if (target.length > MAX_FILE_URL) continue;
               const name = decodePath(target.split("/").pop() || target) || target;
               refs.push({ id: newId(), name: truncate(name, 300), url: target, size: 0, mime: "" });
             } else {
@@ -727,15 +838,21 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     return text;
   }
 
+  const rootPositions = roots.length === 1 ? [options.position] : positionsAfter(null, roots.length);
   for (const [index, root] of roots.entries()) {
     const parentId = roots.length === 1 ? options.parentId : rootId;
-    const position = roots.length === 1 ? options.position : positionsAfter(null, roots.length)[index]!;
+    const position = rootPositions[index]!;
     if (root.kind === "database") await createDatabase(root, parentId, position);
     else await createPage(root, parentId, position);
   }
 
-  const created = [...stored.values()];
-  const fileCount = (await Promise.all(created)).filter(Boolean).length;
+  // Files of the archive left out: too large, or damaged.
+  let fileCount = 0;
+  let skippedFiles = 0;
+  for (const [filePath, pending] of stored) {
+    if (await pending) fileCount++;
+    else if (byPath.has(filePath) && !/\.(md|csv)$/i.test(filePath)) skippedFiles++;
+  }
   return {
     ops: [...ops, ...later],
     bodies,
@@ -745,6 +862,7 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
       databases: [...nodes.values()].filter((node) => node.kind === "database").length,
       rows: rowCount,
       files: fileCount,
+      skippedFiles,
     },
   };
 }

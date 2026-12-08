@@ -20,7 +20,7 @@ const SWEEP_MS = 30_000;
 
 export type WebhookRow = typeof webhooks.$inferSelect;
 
-/** One change as a receiver gets it: what happened to which record, who did it, and the record as it is now. */
+/** One change as a receiver gets it: what happened to which record, who did it, and the record as that change left it. */
 export interface WebhookEvent {
   seq: number;
   type: `${Change["entity"]}.${Change["op"]}`;

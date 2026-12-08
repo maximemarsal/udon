@@ -41,7 +41,10 @@ test("two people write in the same page and each sees the other's text at once",
   await sideAction(first, "Nouvelle page").click();
   const title = first.getByRole("textbox", { name: "Titre de la page" });
   await title.fill("Compte rendu");
+  // Enter moves to the body only once it is there: opened when the server has the page, shown once synced.
+  await expect(editor(first)).toBeVisible();
   await title.press("Enter");
+  await expect(editor(first)).toBeFocused();
   await first.keyboard.type("Ordre du jour : le devis Durand.");
 
   // The page appears in Bruno's sidebar without a reload, and opens with Alice's text.

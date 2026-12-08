@@ -12,11 +12,11 @@ import { createCollab } from "./collab";
 import type { Config } from "./config";
 import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
-import { purgeFiles } from "./features/files";
+import { FILE_PURGE_EVERY_MS, purgeFiles } from "./features/files";
 import { removeImportLeftovers } from "./features/imports";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
-import { assertDataDirFree, writeLock } from "./local";
+import { takeLock } from "./local";
 import { diskStore, s3Store, type S3Settings } from "./storage";
 import { JOURNAL_RETENTION_MS, purgeJournal } from "./store";
 import { attachSync } from "./sync";
@@ -47,8 +47,8 @@ function reject(socket: Duplex, status: string): void {
   socket.destroy();
 }
 
-/** Unused files are looked for at most this often: their purge reads every body. */
-const FILE_PURGE_EVERY_MS = 20 * 60 * 60 * 1000;
+/** How long the body of one request may take to arrive. */
+const REQUEST_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
 /** How many backups taken before an upgrade are kept, the most recent ones. */
 const UPGRADE_BACKUPS_KEPT = 5;
@@ -78,9 +78,8 @@ async function backupBeforeUpgrade(db: Parameters<typeof writeBackup>[0], dataDi
 export async function startServer(options: ServerOptions) {
   // The embedded database belongs to one process: a second server on the same folder would corrupt it.
   const embeddedDir = options.databaseUrl ? null : options.dataDir;
-  if (embeddedDir) await assertDataDirFree(embeddedDir);
   // Taken before the database opens, so that no `udon` command opens it too while it migrates.
-  const lock = embeddedDir ? writeLock(embeddedDir) : null;
+  const lock = embeddedDir ? await takeLock(embeddedDir) : null;
   const dataDir = options.dataDir;
   let database: Awaited<ReturnType<typeof openDatabase>>;
   try {
@@ -116,7 +115,7 @@ export async function startServer(options: ServerOptions) {
       .then(async () => {
         if (Date.now() - lastFilePurge < FILE_PURGE_EVERY_MS || stopping.signal.aborted) return;
         lastFilePurge = Date.now();
-        await purgeFiles(db, files, Date.now(), stopping.signal);
+        await purgeFiles(db, files, { signal: stopping.signal, live: () => collab.openStates() });
       })
       .catch((error: unknown) => {
         if (!stopping.signal.aborted) console.error("file purge failed", error);
@@ -130,7 +129,12 @@ export async function startServer(options: ServerOptions) {
   purges.unref();
 
   const http = await new Promise<ReturnType<typeof serve>>((resolve) => {
-    const server = serve({ fetch: app.fetch, port: options.port, hostname: "0.0.0.0" }, () => resolve(server));
+    const server = serve(
+      // A request may take its time to arrive: a Notion export of a gigabyte, sent over an ordinary
+      // connection, takes longer than Node's default five minutes. Headers still have to come quickly.
+      { fetch: app.fetch, port: options.port, hostname: "0.0.0.0", serverOptions: { requestTimeout: REQUEST_TIMEOUT_MS } },
+      () => resolve(server),
+    );
   });
 
   // One port for everything: HTTP, the data channel and the text channel.

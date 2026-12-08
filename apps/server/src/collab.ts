@@ -2,6 +2,7 @@ import { Database } from "@hocuspocus/extension-database";
 import { Connection, Hocuspocus, MessageType } from "@hocuspocus/server";
 import { eq, inArray, sql } from "drizzle-orm";
 import type { WebSocket } from "ws";
+import * as Y from "yjs";
 import { z } from "zod";
 import { getSessionUser, type Auth } from "./auth";
 import type { Db } from "./db";
@@ -236,6 +237,10 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
         }
       });
       ws.on("close", (code, reason) => connection.handleClose({ code, reason: reason.toString() } as Parameters<typeof connection.handleClose>[0]));
+    },
+    /** The state of every body open for editing, unsaved edits included. */
+    *openStates(): Generator<Uint8Array> {
+      for (const document of hocuspocus.documents.values()) yield Y.encodeStateAsUpdate(document);
     },
     /**
      * Persists every pending document, and waits until it is written. Call before shutting down: the

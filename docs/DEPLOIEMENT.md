@@ -109,8 +109,14 @@ copie qui sort de Railway, mettez les fichiers dans un bucket S3 (`S3_*`, voir l
 service Postgres) :
 
 ```bash
-DATABASE_URL='postgres://…' S3_BUCKET=… S3_ACCESS_KEY_ID=… S3_SECRET_ACCESS_KEY=… pnpm udon backup udon.udon
+pnpm install && pnpm build
 ```
+
+```bash
+DATABASE_URL='postgres://…' S3_BUCKET=… S3_ACCESS_KEY_ID=… S3_SECRET_ACCESS_KEY=… pnpm udon backup "$PWD/udon.udon"
+```
+
+Le chemin est absolu : `pnpm udon` tourne dans `apps/server`, où un chemin relatif mènerait.
 
 ## Sans Docker
 
@@ -147,8 +153,10 @@ Une sauvegarde restée sur le même serveur ne protège pas d'une panne de ce se
 ailleurs. Par exemple, chaque nuit par `cron` sur le VPS :
 
 ```
-0 3 * * * cd /home/udon/udon && docker compose exec -T app udon backup - > /srv/sauvegardes/udon-$(date +\%F).udon
+0 3 * * * cd /home/udon/udon && f=/srv/sauvegardes/udon-$(date +\%F).udon && docker compose exec -T app udon backup - > "$f.partial" && mv "$f.partial" "$f"
 ```
+
+(écrite à côté puis renommée : une sauvegarde interrompue ne porte jamais le nom d'une sauvegarde)
 
 puis `rclone`, `restic` ou `rsync` vers un autre endroit.
 
@@ -158,8 +166,10 @@ données elles-mêmes.
 ## Restaurer
 
 Une sauvegarde se restaure **dans une base vide**, **serveur arrêté**. Elle peut venir d'une version
-plus ancienne d'Udon : elle est remise au niveau pendant la restauration. Elle est entière ou rien :
-une sauvegarde coupée ou abîmée est refusée sans rien écrire dans la base.
+plus ancienne d'Udon : elle est remise au niveau pendant la restauration. Les données entrent
+entières ou pas du tout : une sauvegarde coupée ou abîmée est refusée sans qu'aucune ligne n'entre.
+Avec Postgres, la base peut toutefois garder le schéma préparé pour la sauvegarde : recréez-la vide
+avant de réessayer. Avec la base embarquée, une restauration qui échoue ne change rien.
 
 **Avec Postgres** (Docker Compose) :
 

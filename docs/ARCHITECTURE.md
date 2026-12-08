@@ -295,23 +295,27 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   main (une centaine de lignes, vérifiée sur les valeurs de test publiées par AWS) plutôt que d'ajouter le SDK.
   Un PDF collé par son adresse est importé (`/files/import`) : un cadre vers un autre site ne peut pas être
   isolé, un fichier de l'instance si. Seul un vrai PDF (`%PDF-`) de 50 Mo au plus est gardé.
-  Un fichier appartient à un espace, pas à une page : `purgeFiles`, lancée une fois par jour avec celle du
+  Un fichier appartient à un espace, pas à une page : `purgeFiles`, lancée toutes les 20 heures avec celle du
   journal, retire (contenu puis ligne, par paquets de 200) ceux auxquels plus rien ne renvoie. Les corps sont
   lus par paquets de 16 Mo au plus (leurs tailles d'abord, que Postgres connaît sans les lire), et la purge
   rend la main entre deux paquets : la base embarquée répond dans le même processus. L'arrêt du serveur
   enregistre d'abord les pages en attente, puis interrompt la purge au paquet suivant. Un envoi est enregistré
   en base avant que son contenu soit écrit : un arrêt entre les deux laisse une ligne sans contenu, que la
-  purge retire, jamais un contenu qu'aucune ligne ne nomme. Un fichier est nommé par son
+  purge retire, jamais un contenu qu'aucune ligne ne nomme ; un envoi qui échoue retire son contenu, puis sa
+  ligne, et garde la ligne si le contenu n'a pas pu partir. Sur disque, un contenu est écrit dans un fichier
+  temporaire puis renommé : un fichier au nom d'un id est toujours entier. Un fichier est nommé par son
   id, dans son adresse ; tout id trouvé compte, où qu'il soit : couverture, icône et valeurs des pages et des
   lignes, corps et versions gardées des corps (une restauration ramène ses fichiers), pages de la corbeille
-  comprises, et de tous les espaces (une page collée d'un espace dans un autre garde ses adresses). Un état
+  comprises, et de tous les espaces (une page collée d'un espace dans un autre garde ses adresses), ainsi que
+  les documents ouverts en ce moment, que le serveur n'a pas encore enregistrés. Un état
   Yjs garde chaque chaîne d'un seul tenant en UTF-8, attributs de bloc (`src`) comme de texte (`href`) : le
   corps est lu octet par octet, sans être décodé. Un fichier n'est candidat que 24 h après son envoi (il est
   envoyé avant que le corps qui le montre soit enregistré), puis la première purge qui ne le trouve nulle part le
-  marque (`unused_since`) et il ne part qu'à une purge 24 h plus tard au moins, si rien ne l'a repris
+  marque (`unused_since`) et il ne part qu'à une purge suivante, 20 h plus tard au moins, si rien ne l'a repris
   entre-temps : une référence peut passer d'une ligne pas encore lue à une ligne déjà lue pendant la purge
   (un bloc coupé d'une page et collé dans une autre). Le journal ne compte pas : annuler, dans un onglet
-  resté ouvert plus d'un jour, la suppression d'une couverture peut ramener une image partie.
+  resté ouvert plus d'un jour, la suppression d'une couverture peut ramener une image partie ; un bloc copié
+  dans le presse-papiers et collé deux jours plus tard aussi.
 - `preview.ts` : aperçu d'un signet (titre, description, nom du site), mis en cache une heure, 30 par
   minute et par personne. Pas d'image : chaque lecteur appellerait sinon le site lié.
 - `outbound.ts` : lecture d'une adresse saisie par quelqu'un, pour les deux précédents. Seul l'internet
@@ -355,13 +359,19 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   dans `Authorization: Bearer`, jamais le cookie de session, et n'a donc pas besoin de la protection contre
   les requêtes d'autres sites. Une clé (`udon_` + 32 octets aléatoires) n'est gardée que par son empreinte
   SHA-256. Elle agit au nom de son créateur, avec son rôle et ses accès du moment, relus à chaque requête.
-  600 requêtes par minute et par clé, comptées en mémoire.
+  Seul un administrateur crée des clés et des webhooks : quand il cesse de l'être (rétrogradé ou retiré), ses
+  clés de l'espace sont supprimées et ses webhooks coupés (`last_error = 'creator'`), dans la même
+  transaction ; le promouvoir de nouveau ne les ranime pas. 600 requêtes par minute et par clé, comptées en mémoire.
 - Les écritures passent par les mêmes opérations que l'interface (`executeTx`) : mêmes contrôles de droits,
   même journal, mêmes notifications aux onglets ouverts. Le contenu donné en Markdown est converti en blocs
   (`@app/shared/markdown`, avec le lexer de `marked`) puis en document Yjs selon la convention de
   y-prosemirror (`@app/shared/ydoc`) ; à la création, il est écrit dans la même transaction que la page.
   Remplacer le contenu d'une page passe par une connexion directe au document collaboratif, pour que ceux
-  qui l'ont ouverte le voient, après avoir gardé l'ancien contenu comme version.
+  qui l'ont ouverte le voient, après avoir gardé l'ancien contenu comme version. Le Markdown est converti
+  avant toute écriture : un texte refusé (422) ne change ni le titre ni le corps. Le lexer lit chaque niveau
+  de liste ou de citation dans un appel de fonction : un texte imbriqué sur plus de 64 niveaux est refusé
+  avant d'être lu, d'après ses marques en début de ligne (blocs de code exclus), et un texte qui donnerait
+  plus de 50 000 nœuds (blocs et textes) aussi. Les nœuds sont écrits dans le document Yjs par paquets de 5 000.
 - Webhooks (`webhooks.ts`) : chacun avance un curseur dans le journal des changements (`delivered_seq`),
   donc rien n'est perdu ni envoyé dans le désordre, même après un redémarrage. Une publication du hub
   réveille les webhooks de l'espace ; un balayage toutes les 30 s reprend ceux qui attendent un réessai.
@@ -381,7 +391,8 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   d'archives) est déplié sur disque. Une entrée qui se décompresse au-delà de la taille qu'elle annonce,
   ou dont la somme de contrôle ne correspond pas, est refusée, comme une archive dont les entrées se
   chevauchent ou dont une entrée compressée est plus grosse que ce que sa taille permet : pas de bombe de
-  décompression. Au plus 256 Mo de texte et 8 Go de fichiers par import, et deux imports à la fois.
+  décompression. Au plus 200 000 entrées (toutes parties comprises), 20 Mo par page, 64 Mo de texte et 8 Go
+  de fichiers par import, et deux imports à la fois.
 - La conversion (`notion.ts`) reconstruit l'arbre à partir des chemins : `Titre <id>.md` est une page,
   le dossier `Titre <id>/` son contenu ; `Titre <id>.csv` (ou `_all.csv`, toutes les lignes) une base,
   les `.md` de son dossier ses lignes, rapprochées des lignes du CSV par leur titre (deux lignes de même
@@ -389,6 +400,12 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   et les adresses `notion.so` mènent aux pages importées (par le chemin, sinon par l'identifiant Notion) ;
   images et pièces jointes deviennent des fichiers de l'espace. Une ligne qui n'est qu'un lien vers une
   sous-page devient le bloc de cette sous-page, et une sous-page jamais citée est ajoutée à la fin.
+  Chaque corps est converti en état Yjs dès qu'il est lu, et son texte relâché : la mémoire tenue est celle
+  des états, plus petits que les arbres de blocs ; le serveur rend la main entre deux pages. Tout ce qui
+  parcourt l'export est linéaire (en-têtes du CSV, rapprochement des lignes par un index de leurs valeurs,
+  relations) : un export hostile ne peut pas faire durer l'import au carré de sa taille. Une page de plus
+  de 250 000 blocs arrête l'import avec son nom (`too-complex`) ; un fichier dont l'adresse dépasse
+  2 000 caractères est laissé de côté et compté (`skippedFiles`).
 - Le CSV ne donne pas de types : chaque colonne reçoit celui que toutes ses valeurs permettent, du plus
   précis au plus général (relation, fichiers, case, nombre avec euro ou pourcentage, date en anglais,
   en français ou en chiffres, URL, e-mail, sélection multiple, sélection), et du texte sinon. Dans le
@@ -445,14 +462,16 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 - Sauvegarde (`backup.ts`) : un fichier gzip de lignes JSON, lu et écrit en flux quelle que soit sa taille.
   Il commence par la version du format (2) et la date de la dernière migration de la base, puis contient
   chaque table, parents avant enfants, puis les fichiers envoyés (par morceaux de 1 Mo), et se termine par le
-  compte de ce qu'il contient et la liste des fichiers absents du stockage. Une sauvegarde sans cette dernière
-  ligne est coupée. Les tables sont celles de la base telle qu'elle est, lues dans son catalogue (clés primaires
+  compte de ce qu'il contient, la liste des fichiers absents du stockage et celle des fichiers abîmés (taille
+  différente de celle enregistrée). Une sauvegarde sans cette dernière ligne est coupée. Les tables sont
+  d'abord écrites dans un fichier temporaire, puis copiées vers la destination : la transaction de lecture
+  ne reste pas ouverte au rythme d'un lecteur lent (un téléchargement), et la base peut avancer. Les tables sont celles de la base telle qu'elle est, lues dans son catalogue (clés primaires
   et étrangères), pas celles que le code connaît. Les lignes sont écrites et relues par Postgres lui-même
   (`row_to_json`, `json_populate_recordset`), donc chaque type passe tel quel, avec la base embarquée comme
   avec une vraie. La lecture des tables se fait dans une transaction `repeatable read` : une photo cohérente,
   même pendant que les gens travaillent ; les fichiers qu'elle nomme sont copiés après, hors transaction (ils
   ne changent jamais). Un stockage illisible (clés fausses, réseau coupé) fait échouer la sauvegarde ; seul
-  un fichier absent est sauté, et signalé. Une destination qui se ferme ou se remplit arrête l'écriture au
+  un fichier absent est sauté, et signalé ; un accès refusé par S3 dit quelles permissions donner à la clé. Une destination qui se ferme ou se remplit arrête l'écriture au
   lieu de la bloquer. `udon backup` écrit dans `<fichier>.partial`, relit le tout, puis le renomme : un
   fichier au nom d'une sauvegarde est toujours entier. Le format 1 (fichiers avant les tables) se lit encore.
 - Restauration : seulement dans une base vide. Le schéma est d'abord amené au niveau de la sauvegarde, les
@@ -462,13 +481,20 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   rechargent leurs données au lieu de rattraper un journal qui n'est plus celui qu'ils ont vu (un onglet « en
   avance » sur le journal est aussi renvoyé au rechargement). Avec la base embarquée, `udon restore` remplit
   un nouveau dossier (`pg-restauration-<date>`) qui ne prend la place de `pg` qu'une fois la restauration
-  réussie : un échec laisse tout comme avant.
+  réussie : un échec laisse tout comme avant, y compris quand les migrations suivantes échouent. Avec
+  `--replace`, la base actuelle n'est même pas ouverte : elle peut être celle qu'on remplace parce qu'abîmée.
 - La base embarquée n'appartient qu'à un processus. Le serveur l'annonce dans `DATA_DIR/udon.lock` (processus,
-  port et jeton, lisible du seul propriétaire) avant même d'ouvrir la base, puis y ajoute son port quand il
-  écoute. Un second serveur refuse le dossier, `udon restore` aussi, et `udon backup` demande la sauvegarde au
-  serveur en marche par `/api/local/backup` au lieu d'ouvrir la base dans son dos. Un verrou dont le processus
-  vit encore est respecté même s'il ne répond pas (le serveur démarre, ou migre) ; un verrou portant le numéro
-  du processus lui-même vient d'un conteneur précédent et est repris. Sans le jeton, ces adresses répondent
-  qu'elles n'existent pas.
+  machine, démarrage de la machine, jeton, lisible du seul propriétaire) avant même d'ouvrir la base, puis y
+  ajoute son port quand il écoute. Le fichier est créé à côté puis lié à son nom (`link`), qui échoue s'il
+  existe déjà : deux processus qui démarrent ensemble ne peuvent pas le prendre tous les deux. Le serveur le
+  rafraîchit toutes les 30 s. Un second serveur refuse le dossier, `udon restore` aussi (il prend le verrou
+  pendant qu'il travaille), et `udon backup` demande la sauvegarde au serveur en marche par
+  `/api/local/backup` au lieu d'ouvrir la base dans son dos ; si ce serveur ne répond pas d'ici, la commande
+  refuse plutôt que d'ouvrir la base. Un verrou est repris quand son processus est mort, quand il date
+  d'avant le dernier démarrage de la machine, quand il vient d'une autre machine (un volume partagé) et n'a
+  pas été rafraîchi depuis 3 minutes, ou quand il porte le numéro du processus lui-même sans que celui-ci
+  le tienne (un conteneur précédent). Sans le jeton, ces adresses répondent qu'elles n'existent pas.
+- Une requête dure au plus 2 heures (`requestTimeout` du serveur Node) : assez pour envoyer un export
+  Notion ou télécharger une sauvegarde de plusieurs gigaoctets.
 - À l'arrêt, le serveur enregistre les pages en attente et attend la fin de l'écriture (dix secondes au plus).
 - Passage à plusieurs serveurs : remplacer le diffuseur en mémoire (`hub.ts`) par Postgres `LISTEN/NOTIFY` ou Redis.

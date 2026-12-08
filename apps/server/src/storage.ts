@@ -1,6 +1,6 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import { Readable } from "node:stream";
 
@@ -21,7 +21,19 @@ export function diskStore(folder: string): FileStore {
   return {
     async put(id, bytes) {
       await mkdir(folder, { recursive: true });
-      await writeFile(location(id), bytes);
+      // Written aside, then named: a file is there whole or not at all, even if the process stops half-way.
+      const partial = `${location(id)}.${randomBytes(6).toString("hex")}.partial`;
+      const handle = await open(partial, "w", 0o600);
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } catch (error) {
+        await handle.close();
+        await unlink(partial).catch(() => undefined);
+        throw error;
+      }
+      await handle.close();
+      await rename(partial, location(id));
     },
     async read(id, range) {
       // Checked first: a stream that fails once the answer has started cannot turn into a 404.

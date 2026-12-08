@@ -30,7 +30,20 @@ export interface MarkdownOptions {
   link?(href: string): string | null;
   /** The block an image of the text becomes (an uploaded file), or null to leave it out. By default, a picture shown from its address. */
   image?(src: string, alt: string): Block | null;
+  /** The most nodes a text may give, all levels and runs of text counted (a cell, its paragraph and its text are three). */
+  maxBlocks?: number;
 }
+
+/** A text too deeply nested, or that would give too many blocks, to be read without holding the server. */
+export class MarkdownLimitError extends Error {}
+
+/** Lists and quotes inside one another: a page of a real text is far from this, and reading goes recursive. */
+export const MAX_MARKDOWN_DEPTH = 64;
+/**
+ * Blocks a text may give by default. Writing them into a page body takes a few microseconds each, on
+ * the one thread of the server, and every reader loads them: 50,000 is a book.
+ */
+export const MAX_MARKDOWN_BLOCKS = 50_000;
 
 /** Addresses a link may lead to: the web, mail, phone, and pages of this site. Never a script. */
 export function safeHref(href: string): string | null {
@@ -83,9 +96,12 @@ class Reader {
           append(content, inner.content);
           break;
         }
-        case "codespan":
-          text(decode((token as Tokens.Codespan).text), [...marks.filter((mark) => mark.type === "link"), { type: "code" }]);
+        case "codespan": {
+          // Code is written as it is, and takes no other mark in the editor: inside a link, the link wins.
+          const link = marks.find((mark) => mark.type === "link");
+          text((token as Tokens.Codespan).text, link ? [link] : [{ type: "code" }]);
           break;
+        }
         case "link": {
           const href = this.link((token as Tokens.Link).href);
           const inner = this.inline((token as Tokens.Link).tokens, href ? [...marks.filter((mark) => mark.type !== "link"), { type: "link", attrs: { href } }] : marks, blocks);
@@ -163,7 +179,7 @@ class Reader {
           out.push(this.list(token as Tokens.List));
           break;
         case "table":
-          out.push(this.table(token as Tokens.Table));
+          append(out, this.table(token as Tokens.Table));
           break;
         case "html": {
           // Kept as the text it is written as: the editor knows no HTML of its own.
@@ -199,11 +215,17 @@ class Reader {
     return { type: "orderedList", attrs: { start }, content: items };
   }
 
-  private table(table: Tokens.Table): Block {
-    const cell = (type: string, tokens: Token[]): Block => ({ type, attrs: { colspan: 1, rowspan: 1, colwidth: null }, content: [paragraph(trimBreaks(this.inline(tokens, []).content))] });
+  /** A table, and the images its cells held, after it: a cell holds text only. */
+  private table(table: Tokens.Table): Block[] {
+    const images: Block[] = [];
+    const cell = (type: string, tokens: Token[]): Block => ({
+      type,
+      attrs: { colspan: 1, rowspan: 1, colwidth: null },
+      content: [paragraph(trimBreaks(this.inline(tokens, [], images).content))],
+    });
     const rows: Block[] = [{ type: "tableRow", content: table.header.map((head) => cell("tableHeader", head.tokens)) }];
     for (const row of table.rows) rows.push({ type: "tableRow", content: row.map((value) => cell("tableCell", value.tokens)) });
-    return { type: "table", content: rows };
+    return [{ type: "table", content: rows }, ...images];
   }
 }
 
@@ -226,11 +248,21 @@ function trimBreaks(content: Block[]): Block[] {
   return content.slice(start, end);
 }
 
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
+/**
+ * Named characters the lexer leaves as written (it reads numbered ones itself, and writes `&` of the
+ * text as `&amp;`): the usual ones of French and English texts. A rarer name stays as written.
+ */
+const ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0", copy: "©", reg: "®", trade: "™",
+  hellip: "…", mdash: "—", ndash: "–", laquo: "«", raquo: "»", lsquo: "‘", rsquo: "’", ldquo: "“",
+  rdquo: "”", euro: "€", pound: "£", deg: "°", middot: "·", times: "×", divide: "÷", sect: "§",
+  para: "¶", bull: "•", eacute: "é", egrave: "è", ecirc: "ê", agrave: "à", acirc: "â", ccedil: "ç",
+  ugrave: "ù", ucirc: "û", icirc: "î", ocirc: "ô", oelig: "œ", Eacute: "É", Agrave: "À", Ccedil: "Ç",
+};
 
-/** The lexer writes `&`, `<`, `>` and quotes of the text as entities: the editor holds the characters. */
+/** The text as the editor holds it: characters, not the entities that name them. Code is never read so. */
 function decode(text: string): string {
-  return text.replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/g, (_, name: string) => ENTITIES[name]!);
+  return text.replace(/&([a-zA-Z]+);/g, (whole, name: string) => ENTITIES[name] ?? whole);
 }
 
 /** The emoji a callout starts with, which becomes its icon. */
@@ -312,12 +344,47 @@ function splitAsides(source: string): { text: string; aside: boolean }[] {
   return parts;
 }
 
-/** The blocks a Markdown text describes. */
+/** One mark of nesting at the start of a line: a quote, or a list item followed by its space. */
+const NESTING = /[ \t]*(?:>|(?:[*+-]|\d{1,9}[.)])(?=[ \t]|$))/y;
+
+/**
+ * Refuses a text nested deeper than `MAX_MARKDOWN_DEPTH`, before it is read: the lexer reads each
+ * level in a call of its own, and would spend seconds before running out of stack. A line counts the
+ * quotes and list markers it starts with, and its indentation before them, two columns a level.
+ */
+function checkDepth(lines: string[]): void {
+  let fence: string | null = null;
+  for (const line of lines) {
+    if (fence === null) {
+      const indent = /^[ \t]*/.exec(line)![0].replace(/\t/g, "    ").length;
+      let depth = 0;
+      NESTING.lastIndex = 0;
+      while (NESTING.exec(line) && depth <= MAX_MARKDOWN_DEPTH) depth++;
+      if (depth > 0 && depth + Math.floor(indent / 2) > MAX_MARKDOWN_DEPTH) throw new MarkdownLimitError("too deep");
+    }
+    fence = fenceAfter(line, fence);
+  }
+}
+
+/** How many blocks, all levels counted: walked without recursion. */
+function countBlocks(blocks: Block[]): number {
+  let count = 0;
+  const stack = [blocks];
+  for (let list = stack.pop(); list; list = stack.pop()) {
+    count += list.length;
+    for (const block of list) if (block.content) stack.push(block.content);
+  }
+  return count;
+}
+
+/** The blocks a Markdown text describes. Throws `MarkdownLimitError` past the limits. */
 export function markdownToBlocks(markdown: string, options: MarkdownOptions = {}): Block[] {
+  const source = markdown.replace(/\r\n?/g, "\n");
+  checkDepth(source.split("\n"));
   const reader = new Reader(options);
   const lex = (text: string) => reader.blocks(new GuardedLexer({ gfm: true }).lex(text));
   const out: Block[] = [];
-  for (const part of splitAsides(markdown.replace(/\r\n?/g, "\n"))) {
+  for (const part of splitAsides(source)) {
     if (!part.aside) {
       append(out, lex(part.text));
       continue;
@@ -326,5 +393,6 @@ export function markdownToBlocks(markdown: string, options: MarkdownOptions = {}
     const content = lex(emoji ? part.text.slice(emoji[0].length) : part.text);
     out.push({ type: "callout", attrs: emoji ? { icon: emoji[1]! } : {}, content: content.length ? content : [paragraph([])] });
   }
+  if (countBlocks(out) > (options.maxBlocks ?? MAX_MARKDOWN_BLOCKS)) throw new MarkdownLimitError("too many blocks");
   return out;
 }

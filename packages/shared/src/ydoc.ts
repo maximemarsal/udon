@@ -38,10 +38,13 @@ function write(blocks: Block[], into: Y.XmlFragment | Y.XmlElement): void {
     nodes.push(element);
   }
   flush();
-  // Built apart, then put in at once: Yjs keeps what is written into a node until it joins the document.
-  // The node is always new and empty; its length is not read, since that warns before it joins.
-  into.insert(0, nodes);
+  // Built apart, then put in: Yjs keeps what is written into a node until it joins the document. The
+  // node is always new and empty; its length is not read, since that warns before it joins. In parts:
+  // Yjs passes the nodes of one insert as arguments, and a long list has more than a call can take.
+  for (let at = 0; at < nodes.length; at += INSERT_BATCH) into.insert(at, nodes.slice(at, at + INSERT_BATCH));
 }
+
+const INSERT_BATCH = 5_000;
 
 /** A new page document whose body is `blocks`, encoded as stored. */
 export function blocksToDocState(blocks: Block[]): Uint8Array {
