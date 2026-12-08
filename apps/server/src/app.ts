@@ -21,6 +21,7 @@ import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
+import { registerLocalRoutes } from "./local";
 import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
 import {
   databaseRows,
@@ -44,6 +45,8 @@ export interface Deps {
   config: Pick<Config, "webDist" | "appUrl"> & { dataDir: string | null; trustProxy?: boolean };
   /** Where the content of uploaded files is kept. */
   files: FileStore;
+  /** The token of the running server's lock, for the `udon` command; `null` when it takes none. */
+  localToken?: () => string | null;
 }
 
 const uuid = z.uuid();
@@ -121,7 +124,8 @@ export function createApp(deps: Deps): Hono {
   // A database of thousands of rows is tens of megabytes of JSON, a tenth of that compressed.
   // Uploaded files are left as they are: most are compressed already, and they are read in ranges.
   const compressor = compress();
-  app.use("*", (c, next) => (c.req.path.startsWith("/api/files/") ? next() : compressor(c, next)));
+  // Backups come gzipped already.
+  app.use("*", (c, next) => (c.req.path.startsWith("/api/files/") || c.req.path.startsWith("/api/local/") ? next() : compressor(c, next)));
 
   app.use("/api/*", async (c, next) => {
     if (!SAFE_METHODS.has(c.req.method) && !isTrustedOrigin(c.req.raw.headers, deps.config.appUrl)) {
@@ -442,6 +446,7 @@ export function createApp(deps: Deps): Hono {
   });
 
   registerFeatures(app, deps);
+  registerLocalRoutes(app, { db, files: deps.files, token: deps.localToken ?? (() => null) });
 
   app.all("/api/*", () => {
     throw new ApiError(404, "Introuvable.");

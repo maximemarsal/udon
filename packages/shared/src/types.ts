@@ -1,6 +1,6 @@
 export type ID = string;
 
-export const APP_NAME = "Atelier";
+export const APP_NAME = "Udon";
 
 export type PageKind = "page" | "database";
 

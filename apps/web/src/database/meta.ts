@@ -1,4 +1,5 @@
 import {
+  canWrite,
   dayString,
   getPropertyDef,
   isDateValue,
@@ -9,7 +10,6 @@ import {
   newId,
   nextValueContext,
   positionBetween,
-  canWrite,
   resolveAccess,
   toJsDate,
   viewColumns,

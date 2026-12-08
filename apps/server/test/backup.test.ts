@@ -1,0 +1,338 @@
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
+import { createDatabaseOps, newId, positionBetween, treeChannel, type FileRef, type Op } from "@app/shared";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { BackupError, restoreBackup, writeBackup } from "../src/backup";
+import { appliedMigration, holdsData, knownMigrations, migrateTo, NewerDatabaseError, openDatabase, schema, type Db } from "../src/db";
+import { DataDirInUseError, readLock } from "../src/local";
+import { startServer } from "../src/server";
+import { diskStore, type FileStore } from "../src/storage";
+import { changesSince } from "../src/store";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const migrationsDir = path.resolve(here, "../drizzle");
+const scratch = mkdtempSync(path.join(os.tmpdir(), "udon-backup-"));
+const secret = "test-secret-test-secret-test-secret";
+const email = `backup-${Date.now()}@example.test`;
+const password = "correct horse battery";
+
+const serverOptions = (dataDir: string | null, databaseUrl: string | null = null) => ({
+  port: 0,
+  databaseUrl,
+  dataDir,
+  appUrl: null,
+  secret,
+  migrationsDir,
+  webDist: null,
+});
+
+/** A client with its own cookies, for one server. */
+function client(base: string) {
+  let cookie = "";
+  return async (method: string, url: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const init: RequestInit = { method, headers: { origin: base, cookie, ...headers } };
+    if (body instanceof FormData) init.body = body;
+    else if (body !== undefined) {
+      init.body = JSON.stringify(body);
+      (init.headers as Record<string, string>)["content-type"] = "application/json";
+    }
+    const response = await fetch(base + url, init);
+    const setCookie = response.headers.getSetCookie();
+    if (setCookie.length > 0) cookie = setCookie.map((value) => value.split(";")[0]).join("; ");
+    return response;
+  };
+}
+
+async function backupOf(db: Db, files: FileStore | null): Promise<Buffer> {
+  const out = new PassThrough();
+  const parts: Buffer[] = [];
+  out.on("data", (part: Buffer) => parts.push(part));
+  await writeBackup(db, files, out);
+  return Buffer.concat(parts);
+}
+
+/** The lines of a backup, to write a changed one with `gzipLines`. */
+const linesOf = (backup: Buffer) => gunzipSync(backup).toString("utf8").trimEnd().split("\n");
+const gzipLines = (lines: string[]) => gzipSync(`${lines.join("\n")}\n`);
+
+/** Every row of every table, as Postgres writes them in one time zone, in a stable order. */
+async function dump(db: Db): Promise<Record<string, unknown[]>> {
+  return db.transaction(async (trx) => {
+    await trx.execute(sql`set local timezone = 'UTC'`);
+    const { rows: tables } = await trx.execute<{ name: string }>(
+      sql`select table_name as name from information_schema.tables where table_schema = 'public' and table_type = 'BASE TABLE' order by 1`,
+    );
+    const result: Record<string, unknown[]> = {};
+    for (const { name } of tables) {
+      const { rows } = await trx.execute<{ row: string }>(sql`select row_to_json(t)::text as row from ${sql.raw(`"${name}"`)} t order by 1`);
+      result[name] = rows.map(({ row }) => JSON.parse(row) as unknown);
+    }
+    return result;
+  });
+}
+
+const fresh = () => openDatabase({ databaseUrl: null, dataDir: null, migrationsDir, migrate: false });
+const latest = async () => (await knownMigrations(migrationsDir)).at(-1)!.folderMillis;
+const previous = async () => (await knownMigrations(migrationsDir)).at(-2)!.folderMillis;
+
+let source: Awaited<ReturnType<typeof startServer>>;
+let call: ReturnType<typeof client>;
+let workspaceId = "";
+let pageId = "";
+let file: FileRef;
+let backup: Buffer;
+
+beforeAll(async () => {
+  // The source is whatever the other tests run on: the embedded database, or the one of TEST_DATABASE_URL.
+  source = await startServer(serverOptions(null, process.env.TEST_DATABASE_URL ?? null));
+  call = client(`http://localhost:${source.port}`);
+  await call("POST", "/api/auth/sign-up/email", { name: "Sauvegarde", email, password });
+  const setup = await call("POST", "/api/setup", { workspaceName: "Sauvegardé" });
+  workspaceId = ((await setup.json()) as { workspace: { id: string } }).workspace.id;
+
+  pageId = newId();
+  const database = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Clients", titlePropertyName: "Nom", viewName: "Table" });
+  const ops: Op[] = [
+    { type: "page.create", id: pageId, parentId: null, kind: "page", title: "Devis été", position: positionBetween(null, null) },
+    ...database.ops,
+    { type: "page.create", id: newId(), parentId: database.databaseId, kind: "page", title: "Société Éléphant", position: positionBetween(null, null) },
+  ];
+  expect((await call("POST", "/api/tx", { workspaceId, txId: newId(), ops })).status).toBe(200);
+
+  // A reply written before the comment it answers, by id: the order of a backup must not depend on it.
+  const thread = (await (await call("POST", `/api/pages/${pageId}/comments`, { body: "À relire", mentions: [] })).json()) as { comment: { id: string } };
+  expect((await call("POST", `/api/pages/${pageId}/comments`, { body: "C'est fait", mentions: [], threadId: thread.comment.id })).status).toBe(200);
+  await source.db.execute(sql`update comments set id = '00000000-0000-4000-8000-000000000001' where id <> thread_id`);
+
+  const form = new FormData();
+  form.append("file", new File([Buffer.alloc(2_500_000, 7), "fin"], "plan.pdf", { type: "application/pdf" }));
+  file = ((await (await call("POST", `/api/workspaces/${workspaceId}/files`, form)).json()) as { file: FileRef }).file;
+
+  backup = await backupOf(source.db, source.files);
+});
+
+afterAll(async () => {
+  await source.close();
+});
+
+describe("a backup", () => {
+  it("holds every table and file, and says so on its last line", async () => {
+    const lines = linesOf(backup).map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(lines[0]).toMatchObject({ udon: "backup", version: 1, migration: await latest() });
+    const end = lines.at(-1)!.end as { tables: Record<string, number>; files: number };
+    expect(end.files).toBe(1);
+    expect(end.tables).toMatchObject({ user: 1, workspaces: 1, comments: 2 });
+    expect(end.tables.pages).toBeGreaterThanOrEqual(4);
+    // A file weighing more than one part is cut in parts.
+    expect(lines.filter((line) => "chunk" in line)).toHaveLength(3);
+    // A reply comes after the comment opening its thread, even when its id sorts first.
+    const comments = lines[lines.findIndex((line) => line.table === "comments") + 1]!.rows as { id: string; thread_id: string }[];
+    expect(comments.map((comment) => comment.id === comment.thread_id)).toEqual([true, false]);
+  });
+
+  it("comes back whole into an empty instance, which then works as before", async () => {
+    const dataDir = path.join(scratch, "restored");
+    mkdirSync(dataDir);
+    const target = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    const summary = await restoreBackup({ db: target.db, files: diskStore(path.join(dataDir, "files")), migrationsDir, input: Readable.from(backup) });
+    expect(summary.files).toBe(1);
+
+    const before = await dump(source.db);
+    const after = await dump(target.db);
+    // Each workspace is marked as changed at the restore: open tabs load their data again.
+    const withoutMark = (rows: unknown[]) => rows.map((row) => ({ ...(row as object), access_seq: undefined }));
+    expect({ ...after, workspaces: withoutMark(after.workspaces!) }).toEqual({ ...before, workspaces: withoutMark(before.workspaces!) });
+    const lastBefore = Math.max(0, ...before.changes!.map((row) => (row as { seq: number }).seq));
+    expect((after.workspaces as { access_seq: number }[]).every((row) => row.access_seq > lastBefore)).toBe(true);
+    await target.close();
+
+    const restored = await startServer(serverOptions(dataDir));
+    try {
+      const base = `http://localhost:${restored.port}`;
+      const again = client(base);
+      expect((await again("POST", "/api/auth/sign-in/email", { email, password })).status).toBe(200);
+      const snapshot = (await (await again("GET", `/api/workspaces/${workspaceId}/snapshot`)).json()) as { pages: { title: string }[] };
+      expect(snapshot.pages.map((page) => page.title)).toEqual(expect.arrayContaining(["Devis été", "Clients"]));
+      const comments = (await (await again("GET", `/api/pages/${pageId}/comments`)).json()) as { comments: { body: string }[] };
+      expect(comments.comments.map((comment) => comment.body).sort()).toEqual(["C'est fait", "À relire"]);
+      const served = await again("GET", file.url);
+      expect(served.headers.get("content-type")).toBe("application/pdf");
+      expect(Buffer.from(await served.arrayBuffer()).subarray(-3).toString()).toBe("fin");
+
+      // Counters go on after the restored rows: new work is written and journaled past them.
+      expect((await again("POST", "/api/tx", { workspaceId, txId: newId(), ops: [{ type: "page.create", id: newId(), parentId: null, kind: "page", title: "Après", position: "a5" }] })).status).toBe(200);
+      const journal = await changesSince(restored.db, [workspaceId], [treeChannel(workspaceId)], lastBefore);
+      expect(journal?.length).toBeGreaterThan(0);
+
+      // The folder is taken: a second server refuses it, and the command asks this one through its token.
+      await expect(startServer(serverOptions(dataDir))).rejects.toBeInstanceOf(DataDirInUseError);
+      const lock = readLock(dataDir)!;
+      expect(lock.port).toBe(restored.port);
+      expect((await fetch(`${base}/api/local/ping`)).status).toBe(404);
+      expect((await fetch(`${base}/api/local/ping`, { headers: { authorization: "Bearer faux" } })).status).toBe(404);
+      expect((await fetch(`${base}/api/local/ping`, { headers: { authorization: `Bearer ${lock.token}` } })).status).toBe(204);
+      const viaServer = Buffer.from(await (await fetch(`${base}/api/local/backup`, { headers: { authorization: `Bearer ${lock.token}` } })).arrayBuffer());
+      const copy = await fresh();
+      const { rows } = await restored.db.execute<{ count: number }>(sql`select count(*)::int as count from pages`);
+      const copied = await restoreBackup({ db: copy.db, files: diskStore(path.join(scratch, "copy-files")), migrationsDir, input: Readable.from(viaServer) });
+      expect(copied).toMatchObject({ files: 1, tables: { pages: rows[0]!.count } });
+      await copy.close();
+    } finally {
+      await restored.close();
+    }
+    expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
+  });
+
+  it("of an older version is brought up to date as it is restored", async () => {
+    const old = await fresh();
+    await migrateTo(old.db, migrationsDir, await previous());
+    await old.db.insert(schema.user).values({ id: "ancien", name: "Ancien", email: "ancien@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    const oldBackup = await backupOf(old.db, null);
+    await old.close();
+    expect(JSON.parse(linesOf(oldBackup)[0]!)).toMatchObject({ migration: await previous() });
+
+    const target = await fresh();
+    await restoreBackup({ db: target.db, files: diskStore(path.join(scratch, "old-files")), migrationsDir, input: Readable.from(oldBackup) });
+    expect(await appliedMigration(target.db)).toBe(await latest());
+    expect((await target.db.select().from(schema.user)).map((row) => row.name)).toEqual(["Ancien"]);
+    await target.close();
+
+    // The rows go in at the level they were written at, then go through what came after: here a
+    // later version that renames a column, which rows of the latest schema would not fit before it.
+    const later = path.join(scratch, "later-migrations");
+    cpSync(migrationsDir, later, { recursive: true });
+    const journalFile = path.join(later, "meta", "_journal.json");
+    const journal = JSON.parse(readFileSync(journalFile, "utf8")) as { entries: { idx: number; when: number; tag: string }[] };
+    const last = journal.entries.at(-1)!;
+    journal.entries.push({ ...last, idx: last.idx + 1, when: last.when + 1_000, tag: "9999_rename_name" });
+    writeFileSync(journalFile, JSON.stringify(journal));
+    writeFileSync(path.join(later, "9999_rename_name.sql"), 'ALTER TABLE "user" RENAME COLUMN "name" TO "full_name";');
+    const renamed = await fresh();
+    await restoreBackup({ db: renamed.db, files: diskStore(path.join(scratch, "old-files")), migrationsDir: later, input: Readable.from(oldBackup) });
+    const { rows } = await renamed.db.execute<{ full_name: string }>(sql`select full_name from "user"`);
+    expect(rows.map((row) => row.full_name)).toEqual(["Ancien"]);
+    await renamed.close();
+
+    // A database already prepared by this version cannot take it: migrations only go forward.
+    const prepared = await fresh();
+    await migrateTo(prepared.db, migrationsDir);
+    await expect(restoreBackup({ db: prepared.db, files: diskStore(path.join(scratch, "old-files")), migrationsDir, input: Readable.from(oldBackup) })).rejects.toThrow(
+      /préparée par une version plus récente/,
+    );
+    await prepared.close();
+  });
+});
+
+describe("a restore refuses", () => {
+  const attempt = async (input: Buffer, prepare?: (db: Db) => Promise<void>) => {
+    const target = await fresh();
+    try {
+      await prepare?.(target.db);
+      const error = await restoreBackup({ db: target.db, files: diskStore(path.join(scratch, "refused-files")), migrationsDir, input: Readable.from(input) }).then(
+        () => null,
+        (caught: unknown) => caught,
+      );
+      return { error, restoredAnything: await holdsData(target.db) };
+    } finally {
+      await target.close();
+    }
+  };
+
+  it("a database that already holds data", async () => {
+    const { error } = await attempt(backup, async (db) => {
+      await migrateTo(db, migrationsDir);
+      await db.insert(schema.user).values({ id: "déjà", name: "Déjà là", email: "deja@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    });
+    expect(error).toBeInstanceOf(BackupError);
+    expect((error as Error).message).toMatch(/base vide/);
+  });
+
+  it("a backup of a newer version", async () => {
+    const lines = linesOf(backup);
+    const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+    for (const changed of [{ ...header, migration: (await latest()) + 1 }, { ...header, version: 2 }]) {
+      const { error, restoredAnything } = await attempt(gzipLines([JSON.stringify(changed), ...lines.slice(1)]));
+      expect((error as Error).message).toMatch(/plus récente/);
+      expect(restoredAnything).toBe(false);
+    }
+  });
+
+  it("anything else than a whole backup, and restores nothing of it", async () => {
+    const lines = linesOf(backup);
+    const cases = {
+      "not compressed": Buffer.from("bonjour"),
+      "another file": gzipSync("{}\n"),
+      "cut inside its compressed data": backup.subarray(0, Math.floor(backup.length * 0.9)),
+      "without its last line": gzipLines(lines.slice(0, -1)),
+      "with a table cut short": gzipLines(lines.filter((line, index) => !(line.startsWith('{"rows":') && lines[index - 1] === '{"table":"session"}'))),
+      "with rows the others contradict": gzipLines(lines.filter((line, index) => !(line.startsWith('{"rows":') && lines[index - 1] === '{"table":"pages"}'))),
+      "with a file cut short": gzipLines(lines.filter((line) => line !== lines.find((candidate) => candidate.startsWith('{"chunk":')))),
+    };
+    for (const [name, input] of Object.entries(cases)) {
+      const { error, restoredAnything } = await attempt(input);
+      expect(error, name).toBeInstanceOf(BackupError);
+      expect(restoredAnything, name).toBe(false);
+    }
+  }, 60_000);
+});
+
+describe("an upgrade", () => {
+  it("saves the database first, keeping the last few backups", async () => {
+    const dataDir = path.join(scratch, "upgrade");
+    mkdirSync(path.join(dataDir, "backups"), { recursive: true });
+    const old = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    await migrateTo(old.db, migrationsDir, await previous());
+    await old.db.insert(schema.user).values({ id: "avant", name: "Avant", email: "avant@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    await old.close();
+    const older = ["2001", "2002", "2003", "2004", "2005"].map((year) => `avant-mise-a-jour-${year}-01-01T00-00-00-000Z.udon`);
+    for (const name of older) writeFileSync(path.join(dataDir, "backups", name), "");
+
+    const server = await startServer(serverOptions(dataDir));
+    await server.close();
+    const kept = readdirSync(path.join(dataDir, "backups")).sort();
+    expect(kept).toHaveLength(5);
+    expect(kept).not.toContain(older[0]);
+    const saved = readFileSync(path.join(dataDir, "backups", kept.at(-1)!));
+    expect(JSON.parse(linesOf(saved)[0]!)).toMatchObject({ migration: await previous() });
+    expect(linesOf(saved)).toContain('{"table":"user"}');
+
+    // Up to date, it is not saved again.
+    const again = await startServer(serverOptions(dataDir));
+    await again.close();
+    expect(readdirSync(path.join(dataDir, "backups"))).toHaveLength(5);
+  });
+
+  it("is not saved for a database that holds nothing yet", async () => {
+    const dataDir = path.join(scratch, "empty");
+    mkdirSync(dataDir);
+    const empty = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    await migrateTo(empty.db, migrationsDir, await previous());
+    await empty.close();
+    const server = await startServer(serverOptions(dataDir));
+    await server.close();
+    expect(existsSync(path.join(dataDir, "backups"))).toBe(false);
+  });
+
+  it("never goes backwards: an older version refuses a database a newer one migrated", async () => {
+    const dataDir = path.join(scratch, "newer");
+    mkdirSync(dataDir);
+    const database = await openDatabase({ databaseUrl: null, dataDir, migrationsDir });
+    await database.db.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values ('plus-récente', ${(await latest()) + 1})`);
+    await database.close();
+    await expect(openDatabase({ databaseUrl: null, dataDir, migrationsDir })).rejects.toBeInstanceOf(NewerDatabaseError);
+    await expect(startServer(serverOptions(dataDir))).rejects.toBeInstanceOf(NewerDatabaseError);
+  });
+});
+
+it("tells a tab ahead of the journal to load its data again", async () => {
+  const channels = [treeChannel(workspaceId)];
+  const { rows } = await source.db.execute<{ last: string }>(sql`select coalesce(max(seq), 0)::text as last from changes`);
+  const last = Number(rows[0]!.last);
+  expect(await changesSince(source.db, [workspaceId], channels, last)).toEqual([]);
+  expect(await changesSince(source.db, [workspaceId], channels, last + 1_000)).toBeNull();
+});

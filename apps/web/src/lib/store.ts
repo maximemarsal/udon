@@ -1,13 +1,14 @@
 import {
+  APP_NAME,
   applyChanges as applyConfirmed,
   applyOps,
+  canWrite,
   databaseChannel,
   emptyRecords,
   inverseOf,
   newId,
   OpError,
   parseChannel,
-  canWrite,
   resolveAccess,
   treeChannel,
   writeTargets,
@@ -79,7 +80,7 @@ interface State {
 
 const initial: State = {
   boot: "loading",
-  instance: { name: "Atelier", setupRequired: false },
+  instance: { name: APP_NAME, setupRequired: false },
   user: null,
   workspace: null,
   members: {},

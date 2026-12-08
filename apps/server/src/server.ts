@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { createWriteStream, mkdirSync, readdirSync, rmSync } from "node:fs";
 import type { Duplex } from "node:stream";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
@@ -9,9 +10,11 @@ import { createApp } from "./app";
 import { createAuth, getSessionUser, isTrustedOrigin } from "./auth";
 import { createCollab } from "./collab";
 import type { Config } from "./config";
+import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
+import { assertDataDirFree, writeLock } from "./local";
 import { diskStore, s3Store, type S3Settings } from "./storage";
 import { JOURNAL_RETENTION_MS, purgeJournal } from "./store";
 import { attachSync } from "./sync";
@@ -39,14 +42,36 @@ function reject(socket: Duplex, status: string): void {
   socket.destroy();
 }
 
+/** How many backups taken before an upgrade are kept, the most recent ones. */
+const UPGRADE_BACKUPS_KEPT = 5;
+
+/**
+ * Saves the database before migrations change it, in `DATA_DIR/backups`. Files are left out: no
+ * migration touches them, and they can weigh far more than the rest.
+ */
+async function backupBeforeUpgrade(db: Parameters<typeof writeBackup>[0], dataDir: string): Promise<void> {
+  const folder = path.join(dataDir, "backups");
+  mkdirSync(folder, { recursive: true });
+  const file = path.join(folder, `avant-mise-a-jour-${new Date().toISOString().replace(/[:.]/g, "-")}.udon`);
+  await writeBackup(db, null, createWriteStream(file));
+  console.log(`Sauvegarde de la base avant la mise à jour : ${file}`);
+  const older = readdirSync(folder).filter((name) => name.startsWith("avant-mise-a-jour-")).sort().slice(0, -UPGRADE_BACKUPS_KEPT);
+  for (const name of older) rmSync(path.join(folder, name));
+}
+
 export async function startServer(options: ServerOptions) {
-  const database = await openDatabase(options);
+  // The embedded database belongs to one process: a second server on the same folder would corrupt it.
+  const embeddedDir = options.databaseUrl ? null : options.dataDir;
+  if (embeddedDir) await assertDataDirFree(embeddedDir);
+  const dataDir = options.dataDir;
+  const database = await openDatabase({ ...options, beforeUpgrade: dataDir ? (db) => backupBeforeUpgrade(db, dataDir) : undefined });
   const { db } = database;
   const auth = createAuth(db, options);
   const hub = new Hub();
   const collab = createCollab({ db, auth, hub });
-  const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "atelier-files"), "files"));
-  const app = createApp({ db, auth, hub, collab, files, config: options });
+  const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "udon-files"), "files"));
+  let lock: ReturnType<typeof writeLock> | null = null;
+  const app = createApp({ db, auth, hub, collab, files, config: options, localToken: () => lock?.token ?? null });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -104,11 +129,14 @@ export async function startServer(options: ServerOptions) {
   });
 
   const port = (http.address() as AddressInfo).port;
+  if (embeddedDir) lock = writeLock(embeddedDir, port);
 
   return {
     port,
     db,
     databaseKind: database.kind,
+    /** Where uploaded files are kept. */
+    files,
     async close() {
       clearTimeout(firstPurge);
       clearInterval(purges);
@@ -123,6 +151,7 @@ export async function startServer(options: ServerOptions) {
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));
       await database.close();
+      lock?.release();
     },
   };
 }

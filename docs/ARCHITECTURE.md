@@ -357,6 +357,26 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   pas tomber la page.
 - Chaque page ouverte a sa propre connexion de collaboration (une connexion partagée perdait des frappes
   quand une page était fermée puis rouverte aussitôt).
-- Les migrations s'appliquent au démarrage. Le secret de session est généré au premier lancement.
+- Les migrations s'appliquent au démarrage, toutes dans une transaction. Si la base contient des données, le
+  serveur en écrit d'abord une copie dans `DATA_DIR/backups` (les cinq dernières sont gardées). Une version
+  plus ancienne refuse de démarrer sur une base qu'une plus récente a migrée. Le secret de session est généré
+  au premier lancement.
+- Sauvegarde (`backup.ts`) : un fichier gzip de lignes JSON, lu et écrit en flux quelle que soit sa taille.
+  Il commence par la version du format et la date de la dernière migration de la base, puis contient les
+  fichiers envoyés (par morceaux de 1 Mo), puis chaque table, parents avant enfants, et se termine par le
+  compte de ce qu'il contient. Une sauvegarde sans cette dernière ligne est coupée. Les lignes sont écrites
+  et relues par Postgres lui-même (`row_to_json`, `json_populate_recordset`), donc chaque type passe tel quel,
+  avec la base embarquée comme avec une vraie. La lecture se fait dans une transaction `repeatable read` :
+  une photo cohérente, même pendant que les gens travaillent.
+- Restauration : seulement dans une base vide. Le schéma est d'abord amené au niveau de la sauvegarde, les
+  lignes entrent en une transaction (une sauvegarde coupée ou incohérente ne laisse rien), puis les migrations
+  suivantes s'appliquent comme sur l'instance d'origine. Les compteurs reprennent après les valeurs restaurées,
+  et chaque espace est marqué comme changé : les onglets ouverts avant rechargent leurs données au lieu de
+  rattraper un journal qui n'est plus celui qu'ils ont vu (un onglet « en avance » sur le journal est aussi
+  renvoyé au rechargement).
+- La base embarquée n'appartient qu'à un processus. Le serveur l'annonce dans `DATA_DIR/udon.lock` (port et
+  jeton, lisible du seul propriétaire) ; un second serveur refuse le dossier, et `udon backup` demande la
+  sauvegarde au serveur en marche par `/api/local/backup` au lieu d'ouvrir la base dans son dos. Sans le jeton,
+  ces adresses répondent qu'elles n'existent pas.
 - À l'arrêt, le serveur enregistre les pages en attente et attend la fin de l'écriture (dix secondes au plus).
 - Passage à plusieurs serveurs : remplacer le diffuseur en mémoire (`hub.ts`) par Postgres `LISTEN/NOTIFY` ou Redis.

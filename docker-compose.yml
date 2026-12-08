@@ -10,6 +10,16 @@ services:
       DATABASE_URL: postgres://app:app@db:5432/app
       # Public address when served behind a domain name, e.g. https://docs.example.com
       APP_URL: ${APP_URL:-}
+      # The other settings, read from a .env file next to this one (see .env.example).
+      TRUST_PROXY: ${TRUST_PROXY:-}
+      APP_SECRET: ${APP_SECRET:-}
+      S3_BUCKET: ${S3_BUCKET:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+      S3_REGION: ${S3_REGION:-}
+      S3_ENDPOINT: ${S3_ENDPOINT:-}
+      S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-}
+      S3_PREFIX: ${S3_PREFIX:-files}
     volumes:
       - app-data:/data
     depends_on:

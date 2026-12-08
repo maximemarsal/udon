@@ -910,10 +910,14 @@ export async function changesSince(db: Db, workspaceIds: ID[], channels: string[
     .limit(MAX_CATCH_UP + 1);
   // Read after the entries: a purge in between makes this say they are gone, never the reverse.
   const [floor] = await db
-    .select({ seq: sql<number>`coalesce(max(${workspaces.journalFloor}), 0)`.mapWith(Number) })
+    .select({
+      seq: sql<number>`coalesce(max(${workspaces.journalFloor}), 0)`.mapWith(Number),
+      // A tab may also be ahead of the journal: its data came from before a backup was restored.
+      last: sql<number>`coalesce(pg_sequence_last_value(pg_get_serial_sequence('changes', 'seq')::regclass), 0)`.mapWith(Number),
+    })
     .from(workspaces)
     .where(inArray(workspaces.id, workspaceIds));
-  return since < (floor?.seq ?? 0) ? null : rows.map(toChange);
+  return since < (floor?.seq ?? 0) || since > (floor?.last ?? 0) ? null : rows.map(toChange);
 }
 
 /** How long the journal keeps a change. A tab away for longer loads its data again when it comes back. */

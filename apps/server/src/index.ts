@@ -1,8 +1,42 @@
+import { BackupError } from "./backup";
+import { backupCommand, restoreCommand } from "./cli";
 import { loadConfig } from "./config";
+import { NewerDatabaseError } from "./db";
+import { DataDirInUseError } from "./local";
 import { startServer } from "./server";
 
+const USAGE = `Udon
+
+  udon                              démarre le serveur
+  udon backup [fichier | -]         sauvegarde tout (base et fichiers), même serveur en marche
+  udon restore <fichier | -> [--replace]
+                                    restaure une sauvegarde dans une base vide, serveur arrêté
+
+Réglages : variables d'environnement (voir .env.example).`;
+
+const [command, ...rest] = process.argv.slice(2).filter((argument, index, all) => argument !== "--port" && all[index - 1] !== "--port");
 const config = loadConfig();
-const server = await startServer(config);
+
+if (command === "backup" || command === "restore") {
+  try {
+    if (command === "backup") await backupCommand(config, rest[0]);
+    else await restoreCommand(config, rest.find((argument) => argument !== "--replace"), rest.includes("--replace"));
+    process.exit(0);
+  } catch (error) {
+    process.stderr.write(`${error instanceof BackupError || error instanceof NewerDatabaseError ? error.message : String(error instanceof Error ? (error.stack ?? error) : error)}\n`);
+    process.exit(1);
+  }
+}
+if (command !== undefined) {
+  process.stderr.write(`${command === "help" || command === "--help" ? "" : `Commande inconnue : ${command}\n\n`}${USAGE}\n`);
+  process.exit(command === "help" || command === "--help" ? 0 : 1);
+}
+
+const server = await startServer(config).catch((error: unknown) => {
+  if (!(error instanceof NewerDatabaseError) && !(error instanceof DataDirInUseError)) throw error;
+  process.stderr.write(`${error.message}\n`);
+  process.exit(1);
+});
 
 console.log(`Serveur prêt sur http://localhost:${server.port}`);
 console.log(

@@ -1,4 +1,4 @@
-# Atelier (nom provisoire)
+# Udon
 
 Un espace de travail documents + bases de données, collaboratif en temps réel, 100 % libre
 et déployable en une commande. Pensé pour les très petites entreprises : pas de version payante,
@@ -53,7 +53,7 @@ L'application écoute sur le port 3000. Un seul conteneur suffit aussi, avec la 
 pour un essai ou une très petite équipe :
 
 ```bash
-docker build -t atelier . && docker run -d -p 3000:3000 -v atelier-data:/data atelier
+docker build -t udon . && docker run -d -p 3000:3000 -v udon-data:/data udon
 ```
 
 Sans Docker :
@@ -61,6 +61,20 @@ Sans Docker :
 ```bash
 pnpm install && pnpm build && pnpm start
 ```
+
+Le guide [docs/DEPLOIEMENT.md](docs/DEPLOIEMENT.md) détaille un VPS avec HTTPS, Coolify et Railway.
+
+### Sauvegarder, restaurer, mettre à jour
+
+```bash
+udon backup
+```
+
+écrit tout (base et fichiers envoyés) dans un seul fichier, serveur en marche ; `udon restore` le
+remet dans une base vide. Dans Docker : `docker compose exec app udon backup`, sans Docker :
+`pnpm udon backup`. Chaque mise à jour sauvegarde la base avant de la modifier, et une ancienne
+version refuse une base qu'une plus récente a mise à jour. Le détail est dans
+[docs/DEPLOIEMENT.md](docs/DEPLOIEMENT.md#sauvegarder).
 
 ### Réglages
 

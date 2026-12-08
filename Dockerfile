@@ -29,7 +29,9 @@ RUN pnpm install --frozen-lockfile --prod --filter @app/server... && pnpm store 
 COPY --from=build /repo/apps/server/dist apps/server/dist
 COPY --from=build /repo/apps/server/drizzle apps/server/drizzle
 COPY --from=build /repo/apps/web/dist apps/web/dist
-RUN mkdir -p /data && chown node:node /data
+# `udon backup`, `udon restore`: the same program, from `docker exec` or `docker run`.
+RUN printf '#!/bin/sh\nexec node /app/apps/server/dist/index.js "$@"\n' > /usr/local/bin/udon && chmod +x /usr/local/bin/udon \
+  && mkdir -p /data && chown node:node /data
 USER node
 VOLUME /data
 EXPOSE 3000
