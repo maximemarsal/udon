@@ -37,8 +37,9 @@ export interface PropertyTypeDef {
 
 /**
  * What reading a value may need beyond the row itself: people's names, and the other records
- * for relations, rollups and formulas. It also remembers what it computed, so build one per
- * state of the records (`createValueContext`) and throw it away when they change.
+ * for relations, rollups and formulas. It also remembers what it computed: build one for a state
+ * of the records (`createValueContext`), and the next from it when they change (`nextValueContext`),
+ * which keeps what the change did not touch.
  */
 export interface ValueContext {
   members?: Record<ID, Member>;
@@ -65,15 +66,171 @@ interface ValueMemo {
   names: Map<ID, Map<string, Property>>;
   /** Rollups and formulas being computed, to notice one that reads itself. */
   running: Set<string>;
+  /**
+   * What each rollup and formula read while it was computed, beyond its own row: other pages
+   * (`p:id`), other rollups and formulas (`k:row:property`), the rows pointing at a row through a
+   * relation (`r:relation:row`), and the clock (`now`). Its own row needs no note: its key names it.
+   * Schema and people are not followed either: a change of theirs starts afresh.
+   */
+  deps: Map<string, Set<string>>;
+  /** The other way round: the rollups and formulas that read each of those. */
+  dependents: Map<string, Set<string>>;
+  /** Computations under way, innermost last. */
+  frames: Frame[];
+}
+
+interface Frame {
+  pageId: ID;
+  /** What it read so far beyond its row; most formulas read nothing else, and keep nothing. */
+  read: Set<string> | null;
 }
 
 /** Kept for readability at call sites that only format text. */
 export type TextContext = ValueContext;
 
-const newMemo = (): ValueMemo => ({ values: new Map(), formulas: new Map(), errors: new Map(), reverse: new Map(), names: new Map(), running: new Set() });
+const newMemo = (): ValueMemo => ({
+  values: new Map(),
+  formulas: new Map(),
+  errors: new Map(),
+  reverse: new Map(),
+  names: new Map(),
+  running: new Set(),
+  deps: new Map(),
+  dependents: new Map(),
+  frames: [],
+});
 
-export function createValueContext(records: Records, members?: Record<ID, Member>, now: Date = new Date()): ValueContext {
-  return { records, members, now, memo: newMemo() };
+export function createValueContext(records: Records, members?: Record<ID, Member>, now: Date = new Date(), locale?: string): ValueContext {
+  return { records, members, now, memo: newMemo(), ...(locale ? { locale } : {}) };
+}
+
+const topFrame = (ctx: ValueContext): Frame | undefined => ctx.memo?.frames[ctx.memo.frames.length - 1];
+
+/** Notes that the computation under way read `node`. */
+function note(ctx: ValueContext, node: string): void {
+  const frame = topFrame(ctx);
+  if (frame) (frame.read ??= new Set()).add(node);
+}
+
+/** A page, read by a computation: it depends on it from now on. */
+function pageAt(ctx: ValueContext, id: ID): Page | undefined {
+  const frame = topFrame(ctx);
+  if (frame && frame.pageId !== id) (frame.read ??= new Set()).add(`p:${id}`);
+  return ctx.records?.pages[id];
+}
+
+/** Computes the value of `key`, a property of `page`, noting what it reads. */
+function tracked<T>(memo: ValueMemo, key: string, page: Page, compute: () => T): T {
+  const frame: Frame = { pageId: page.id, read: null };
+  memo.frames.push(frame);
+  try {
+    return compute();
+  } finally {
+    memo.frames.pop();
+    // Kept even when it failed: a value not remembered is computed again anyway, and the ones reading it must follow it.
+    if (memo.deps.has(key)) forgetDeps(memo, key);
+    if (frame.read) {
+      memo.deps.set(key, frame.read);
+      for (const node of frame.read) {
+        const readers = memo.dependents.get(node);
+        if (readers) readers.add(key);
+        else memo.dependents.set(node, new Set<string>().add(key));
+      }
+    }
+  }
+}
+
+function forgetDeps(memo: ValueMemo, key: string): void {
+  for (const node of memo.deps.get(key) ?? []) memo.dependents.get(node)?.delete(key);
+  memo.deps.delete(key);
+}
+
+/** Drops the values of `keys` and what was computed from any of `nodes`, then what was computed from those, and so on. */
+function invalidate(memo: ValueMemo, keys: string[], nodes: string[]): void {
+  const queue = [...nodes];
+  const dropped = new Set<string>();
+  // Followed whether or not the value was kept: one that failed for its reader was not, and its readers still depend on it.
+  const drop = (key: string) => {
+    if (dropped.has(key)) return;
+    dropped.add(key);
+    forgetDeps(memo, key);
+    memo.values.delete(key);
+    memo.formulas.delete(key);
+    memo.errors.delete(key);
+    queue.push(`k:${key}`);
+  };
+  keys.forEach(drop);
+  while (queue.length > 0) {
+    const readers = memo.dependents.get(queue.pop()!);
+    if (readers) [...readers].forEach(drop);
+  }
+}
+
+/** The ids a row contributes to the rows on the other side of a relation, in the order they come. */
+const linksOf = (page: Page | undefined, forwardId: ID): ID[] => (isLiveRow(page) && isIdList(page.props[forwardId]) ? page.props[forwardId] : []);
+
+const sameIds = (a: ID[], b: ID[]) => a.length === b.length && a.every((id, index) => id === b[index]);
+
+/**
+ * The context for new records, taking over from `previous` what they leave valid: after a row is
+ * edited, only what reads it is computed again, not every rollup and formula of the database. A
+ * change of schema or of people starts afresh. `previous` keeps working, with nothing remembered.
+ */
+export function nextValueContext(previous: ValueContext | undefined, records: Records, members?: Record<ID, Member>, now: Date = new Date(), locale?: string): ValueContext {
+  const memo = previous?.memo;
+  const before = previous?.records;
+  if (!memo || !before || before.properties !== records.properties || previous.members !== members || memo.frames.length > 0) {
+    return createValueContext(records, members, now, locale);
+  }
+  // Moved, not shared: a computation still made with the old records must not fill the new memo.
+  previous.memo = undefined;
+  const stale: string[] = [];
+  const keys: string[] = [];
+  const computed = new Map<ID | null, ID[]>();
+  const computedOf = (databaseId: ID | null) => {
+    let ids = computed.get(databaseId);
+    if (!ids) {
+      ids = Object.values(records.properties)
+        .filter((property) => property.databaseId === databaseId && (property.type === "formula" || property.type === "rollup"))
+        .map((property) => property.id);
+      computed.set(databaseId, ids);
+    }
+    return ids;
+  };
+  // `now()` moves on by the minute: a formula showing the time is not computed again at every edit.
+  if (Math.floor((previous.now?.getTime() ?? 0) / 60_000) !== Math.floor(now.getTime() / 60_000)) stale.push("now");
+
+  const changed: [Page | undefined, Page | undefined][] = [];
+  if (before.pages !== records.pages) {
+    for (const id in records.pages) if (records.pages[id] !== before.pages[id]) changed.push([before.pages[id], records.pages[id]]);
+    for (const id in before.pages) if (!(id in records.pages)) changed.push([before.pages[id], undefined]);
+  }
+  for (const [old, next] of changed) {
+    const id = (old ?? next)!.id;
+    stale.push(`p:${id}`);
+    // The values of the row itself: what they read of it is not noted, their keys say it.
+    for (const databaseId of new Set([old?.databaseId ?? null, next?.databaseId ?? null])) {
+      for (const propertyId of computedOf(databaseId)) keys.push(`${id}:${propertyId}`);
+    }
+  }
+
+  // Rows pointing at a row change only when a row of the other side changes its links, or moves among them.
+  for (const forwardId of [...memo.reverse.keys()]) {
+    const databaseId = records.properties[forwardId]?.databaseId;
+    let moved = false;
+    for (const [old, next] of changed) {
+      if (old?.databaseId !== databaseId && next?.databaseId !== databaseId) continue;
+      const was = linksOf(old, forwardId);
+      const is = linksOf(next, forwardId);
+      if (sameIds(was, is) && (is.length === 0 || old?.position === next?.position)) continue;
+      moved = true;
+      for (const target of [...was, ...is]) stale.push(`r:${forwardId}:${target}`);
+    }
+    if (moved) memo.reverse.delete(forwardId);
+  }
+
+  invalidate(memo, keys, stale);
+  return { records, members, now, memo, ...(locale ? { locale } : {}) };
 }
 
 export class InvalidValueError extends Error {
@@ -225,7 +382,7 @@ function derived(type: PropertyType, toText: PropertyTypeDef["toText"], order: P
 const memberName = (ctx: ValueContext, id: string) => ctx.members?.[id]?.name ?? "";
 
 function pageTitle(ctx: ValueContext, id: ID): string {
-  return ctx.records?.pages[id]?.title ?? "";
+  return pageAt(ctx, id)?.title ?? "";
 }
 
 /** Text of a value whose type is only known when computed. */
@@ -439,7 +596,7 @@ function relatedRows(page: Page, relation: Property, ctx: ValueContext): Page[] 
   if (!isIdList(ids) || !ctx.records) return [];
   const rows: Page[] = [];
   for (const id of ids) {
-    const row = ctx.records.pages[id];
+    const row = pageAt(ctx, id);
     if (isLiveRow(row)) rows.push(row);
   }
   return rows;
@@ -527,7 +684,7 @@ function formulaInput(page: Page, property: Property, ctx: ValueContext, budget:
     case "person":
       return isIdList(value) ? value.map((id) => memberName(ctx, id)).filter(Boolean) : [];
     case "relation":
-      return isIdList(value) ? value.filter((id) => isLiveRow(ctx.records?.pages[id])).map((id) => ({ page: id })) : [];
+      return isIdList(value) ? value.filter((id) => isLiveRow(pageAt(ctx, id))).map((id) => ({ page: id })) : [];
     case "files":
       return isFileList(value) ? value.map((file) => file.name) : [];
     case "created_time":
@@ -565,6 +722,7 @@ function formula(page: Page, property: Property, ctx: ValueContext, budget?: For
   if (!records) return null;
   const memo = (ctx.memo ??= newMemo());
   const key = `${page.id}:${property.id}`;
+  note(ctx, `k:${key}`);
   const known = memo.formulas.get(key);
   if (known !== undefined) {
     // A result remembered from another row costs what it cost the first time, once per evaluation:
@@ -579,24 +737,30 @@ function formula(page: Page, property: Property, ctx: ValueContext, budget?: For
   const start = spending.left;
   const scope: FormulaScope = {
     pageId: page.id,
-    now: ctx.now ?? new Date(),
+    // Read only by the formulas that ask for the time: only those follow the clock.
+    get now() {
+      note(ctx, "now");
+      return ctx.now ?? new Date();
+    },
     titleOf: (id) => pageTitle(ctx, id),
     prop(pageId, name, left) {
-      const row = records.pages[pageId];
+      const row = pageAt(ctx, pageId);
       if (!row?.databaseId) return null;
       const target = propertyNamed(ctx, row.databaseId, name);
       if (!target) throw new FormulaError(`Aucune propriété ne s'appelle « ${name} ».`);
       return formulaInput(row, target, ctx, left);
     },
   };
-  const value = guarded(
-    memo,
-    key,
-    () => evaluateFormula(property.config.expression ?? "", scope, spending),
-    () => {
-      if (memo.running.has(key)) throw new FormulaError("Cette formule dépend d'elle-même.");
-      throw new FormulaError("Cette formule passe par trop d'autres formules.");
-    },
+  const value = tracked(memo, key, page, () =>
+    guarded(
+      memo,
+      key,
+      () => evaluateFormula(property.config.expression ?? "", scope, spending),
+      () => {
+        if (memo.running.has(key)) throw new FormulaError("Cette formule dépend d'elle-même.");
+        throw new FormulaError("Cette formule passe par trop d'autres formules.");
+      },
+    ),
   );
   // Only a result is remembered: a failure may be the reader's, whose budget ran out, and not this formula's.
   memo.formulas.set(key, { value, cost: start - spending.left });
@@ -669,6 +833,7 @@ export function readValue(page: Page, property: Property, ctx: ValueContext = NO
       return isFileList(stored) ? stored : null;
     case "relation": {
       if (!isMirror(property)) return isIdList(stored) && stored.length ? stored : null;
+      note(ctx, `r:${property.config.reverseOf}:${page.id}`);
       const sources = reverseIndex(ctx, property.config.reverseOf!).get(page.id);
       return sources?.length ? sources : null;
     }
@@ -680,10 +845,14 @@ export function readValue(page: Page, property: Property, ctx: ValueContext = NO
       // The guard against values that read themselves lives in the memo: a context always has one here.
       const memo = (ctx.memo ??= newMemo());
       const key = `${page.id}:${property.id}`;
+      note(ctx, `k:${key}`);
       const cached = memo.values.get(key);
       if (cached !== undefined) return cached;
       // Asked for while being computed, a value is empty for whoever asks; the computation under way then replaces it.
-      const value = property.type === "formula" ? formulaResult(page, property, ctx) : guarded(memo, key, () => rollup(page, property, ctx), () => null);
+      const value =
+        property.type === "formula"
+          ? formulaResult(page, property, ctx)
+          : tracked(memo, key, page, () => guarded(memo, key, () => rollup(page, property, ctx), () => null));
       memo.values.set(key, value);
       return value;
     }

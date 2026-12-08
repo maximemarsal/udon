@@ -1,5 +1,4 @@
 import {
-  createValueContext,
   dayString,
   getPropertyDef,
   isDateValue,
@@ -7,6 +6,7 @@ import {
   isIdList,
   isMirror,
   newId,
+  nextValueContext,
   positionBetween,
   resolveAccess,
   toJsDate,
@@ -255,7 +255,8 @@ function waitForMidnight(): void {
 /**
  * What reading a value needs beyond its row. One context per database, shared by every cell that
  * shows it, so a formula or a rollup is computed once however often it is shown. It is replaced
- * only when something it reads changes, or on a new day: editing an unrelated page computes nothing again.
+ * only when something it reads changes, or on a new day: editing an unrelated page computes nothing
+ * again, and editing a row computes again only what reads that row.
  */
 export function useValues(databaseId: ID | null | undefined): ValueContext {
   useEffect(waitForMidnight, []);
@@ -265,7 +266,8 @@ export function useValues(databaseId: ID | null | undefined): ValueContext {
     const inputs = [day, ...(databaseId ? inputsOf(state, databaseId) : [state.members])];
     const known = contexts.get(key);
     if (known && known.inputs.length === inputs.length && known.inputs.every((input, index) => input === inputs[index])) return known.values;
-    const values = { ...createValueContext(state.records, state.members), locale };
+    // Taken over from the previous one: what the change did not touch is not computed again.
+    const values = nextValueContext(known?.values, state.records, state.members, new Date(), locale);
     contexts.set(key, { inputs, values });
     return values;
   });

@@ -15,6 +15,7 @@ import {
   NO_GROUP,
   matchesFilter,
   newId,
+  nextValueContext,
   OpError,
   positionBetween,
   positionsAfter,
@@ -308,6 +309,85 @@ describe("relations, rollups and formulas across databases", () => {
     );
     const pose = Object.values(records.pages).find((page) => page.title === "Pose")!;
     expect(readValue(pose, named(records, line.id, "Montant du devis"), createValueContext(records, {}, NOW))).toBe(2 * 450 + 8 * 55);
+  });
+});
+
+describe("values computed again after a change", () => {
+  // The same people throughout: other people start afresh.
+  const people = {};
+  /** Every rollup, formula and mirrored relation of both databases, as text. */
+  const everything = (records: Records, values: ReturnType<typeof createValueContext>) =>
+    Object.values(records.pages)
+      .filter((page) => page.databaseId)
+      .flatMap((page) =>
+        propertiesOf(records, page.databaseId!)
+          .filter((property) => property.type === "rollup" || property.type === "formula" || property.type === "relation")
+          .map((property) => `${page.title}.${property.name}=${valueText(page, property, values)}`),
+      )
+      .sort();
+  const cached = (values: ReturnType<typeof createValueContext>, key: string) => (values.memo as unknown as { values: Map<string, unknown> }).values.has(key);
+
+  it("gives what a fresh context gives, whatever changed, and keeps what the change did not touch", () => {
+    const { records: start, quote, line, forwardId, first, second } = quotes();
+    const quantity = named(start, line.id, "Quantité").id;
+    const amount = named(start, quote.id, "Montant").id;
+    const lines = Object.values(start.pages).filter((page) => page.databaseId === line.id);
+    const pose = lines.find((page) => page.title === "Pose")!.id;
+    const steps: [string, Op[]][] = [
+      ["a quantity", [{ type: "page.setProps", id: pose, props: { [quantity]: 9 } }]],
+      ["a link moved to the other quote", [{ type: "page.setProps", id: pose, props: { [forwardId]: [second] } }]],
+      ["a title shown through the relation", [{ type: "page.update", id: second, patch: { title: "Escalier Durand fils" } }]],
+      ["a line put before the others", [{ type: "page.move", id: pose, parentId: line.id, position: "0" }]],
+      ["a line in the trash", [{ type: "page.trash", id: pose }]],
+      ["a line back", [{ type: "page.restore", id: pose }]],
+      ["a new line", [{ type: "page.create", id: newId(), parentId: line.id, kind: "page", title: "Vernis", position: "z", props: { [quantity]: 1, [forwardId]: [first] } }]],
+    ];
+    let records = start;
+    let values = createValueContext(records, people, NOW);
+    expect(everything(records, values)).toEqual(everything(records, createValueContext(records, people, NOW)));
+    for (const [, ops] of steps) {
+      records = applyOps(records, ops, ctx);
+      values = nextValueContext(values, records, people, NOW);
+      expect(everything(records, values)).toEqual(everything(records, createValueContext(records, people, NOW)));
+    }
+
+    // A quantity changed on a line of the first quote: the second keeps its amount without computing it again.
+    const marches = lines.find((page) => page.title === "Marches")!.id;
+    records = applyOps(records, [{ type: "page.setProps", id: marches, props: { [quantity]: 15 } }], ctx);
+    const after = nextValueContext(values, records, people, NOW);
+    expect(cached(after, `${first}:${amount}`)).toBe(true);
+    expect(cached(after, `${second}:${amount}`)).toBe(false);
+    expect(readValue(records.pages[second]!, named(records, quote.id, "Montant"), after)).toBe(15 * 90 + 9 * 55);
+  });
+
+  it("starts afresh on a change of schema, and the context it took over from still works", () => {
+    const { records, quote, first } = quotes();
+    const values = createValueContext(records, people, NOW);
+    const amount = named(records, quote.id, "Montant");
+    expect(readValue(records.pages[first]!, amount, values)).toBe(1340);
+    const renamed = applyOps(records, [{ type: "property.update", id: named(records, quote.id, "Payé").id, patch: { name: "Réglé" } }], ctx);
+    const next = nextValueContext(values, renamed, people, NOW);
+    expect(cached(next, `${first}:${amount.id}`)).toBe(false);
+    expect(readValue(records.pages[first]!, amount, values)).toBe(1340);
+  });
+
+  it("follows the clock by the minute, only for formulas that read it", () => {
+    const table = database("Horloge", [{ name: "Heure", propertyType: "formula", config: { expression: "formatDate(now(), \"HH:mm\")" } }, { name: "Fixe", propertyType: "formula", config: { expression: "1 + 1" } }]);
+    let records = applyOps(emptyRecords(), table.ops, ctx);
+    const created = row(records, table.id, "Ligne");
+    records = created.records;
+    const clock = named(records, table.id, "Heure");
+    const fixed = named(records, table.id, "Fixe");
+    const at = (minutes: number) => new Date(2026, 11, 9, 15, minutes, 0);
+    const values = createValueContext(records, people, at(30));
+    const before = readValue(records.pages[created.id]!, clock, values);
+    readValue(records.pages[created.id]!, fixed, values);
+    const sameMinute = nextValueContext(values, records, people, new Date(at(30).getTime() + 20_000));
+    expect(cached(sameMinute, `${created.id}:${clock.id}`)).toBe(true);
+    const later = nextValueContext(sameMinute, records, people, at(31));
+    expect(cached(later, `${created.id}:${clock.id}`)).toBe(false);
+    expect(cached(later, `${created.id}:${fixed.id}`)).toBe(true);
+    expect(readValue(records.pages[created.id]!, clock, later)).not.toBe(before);
   });
 });
 
