@@ -6,6 +6,21 @@ export function newId(): ID {
   return crypto.randomUUID();
 }
 
+/**
+ * Whether a string is a position siblings can be placed around. Anything else, once stored, would
+ * make every later insertion beside it fail, for everyone: it is refused on the way in.
+ */
+export function isPosition(key: string): boolean {
+  // The library checks the head and the last digit, not the alphabet of the digits in between.
+  if (!/^[0-9A-Za-z]+$/.test(key)) return false;
+  try {
+    generateKeyBetween(key, null);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A position strictly between two siblings. Pass `null` for "before the first" or "after the last". */
 export function positionBetween(before: string | null | undefined, after: string | null | undefined): string {
   const a = before ?? null;

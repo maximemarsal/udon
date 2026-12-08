@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isPosition } from "./factories";
 import { MAX_FORMULA_LENGTH, MAX_OPTIONS } from "./limits";
 import {
   CALCULATIONS,
@@ -13,7 +14,7 @@ import {
 const ACCESS_LEVELS = ["none", "read", "write"] as const;
 
 const id = z.uuid();
-const position = z.string().min(1).max(200);
+const position = z.string().max(200).refine(isPosition, "Position invalide.");
 const title = z.string().max(2_000);
 const name = z.string().min(1).max(200);
 

@@ -49,10 +49,14 @@ function roundTrip(records: Records, ops: Op[]): { after: Records; back: Records
   return { after, back };
 }
 
+/** Valid positions, each after the one before. */
+let lastPosition: string | null = null;
+const nextPosition = () => (lastPosition = positionBetween(lastPosition, null));
+
 function setup() {
   const created = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Devis", titlePropertyName: "Nom", viewName: "Table" });
   const databaseId = created.databaseId;
-  const add = (name: string, propertyType: Property["type"], config?: Property["config"]): Op => ({ type: "property.create", id: newId(), databaseId, name, propertyType, position: `b${name}`, ...(config ? { config } : {}) });
+  const add = (name: string, propertyType: Property["type"], config?: Property["config"]): Op => ({ type: "property.create", id: newId(), databaseId, name, propertyType, position: nextPosition(), ...(config ? { config } : {}) });
   const options = [
     { id: "o1", name: "Envoyé", color: "blue" as const },
     { id: "o2", name: "Signé", color: "green" as const },
@@ -69,10 +73,10 @@ function setup() {
   values.forEach((props, index) => {
     const id = newId();
     rows.push(id);
-    records = applyOps(records, [{ type: "page.create", id, parentId: databaseId, kind: "page", title: `Ligne ${index}`, position: `a${index}`, props }], ctx);
+    records = applyOps(records, [{ type: "page.create", id, parentId: databaseId, kind: "page", title: `Ligne ${index}`, position: nextPosition(), props }], ctx);
   });
   const folder = newId();
-  records = applyOps(records, [{ type: "page.create", id: folder, parentId: null, kind: "page", title: "Dossier", position: "c" }], ctx);
+  records = applyOps(records, [{ type: "page.create", id: folder, parentId: null, kind: "page", title: "Dossier", position: nextPosition() }], ctx);
   return { records, databaseId, rows, folder, viewId: created.viewId, property };
 }
 
@@ -91,7 +95,7 @@ describe("undoing and redoing", () => {
     const { records, folder, databaseId } = setup();
     const shared = applyOps(records, [{ type: "page.setAccess", id: folder, access: { restricted: true, grants: { "user-1": "write" } } }], ctx);
     // Dropped into a database, the page becomes a row and loses its own settings.
-    roundTrip(shared, [{ type: "page.move", id: folder, parentId: databaseId, position: "z" }]);
+    roundTrip(shared, [{ type: "page.move", id: folder, parentId: databaseId, position: nextPosition() }]);
   });
 
   it("takes a page out of the trash, and back in", () => {
@@ -103,7 +107,7 @@ describe("undoing and redoing", () => {
   it("sends a page made to the trash, and brings it back to redo", () => {
     const { records, databaseId, property } = setup();
     const id = newId();
-    const after = applyOps(records, [{ type: "page.create", id, parentId: databaseId, kind: "page", title: "Nouveau", position: "zz", props: { [property("Montant").id]: 5 } }], ctx);
+    const after = applyOps(records, [{ type: "page.create", id, parentId: databaseId, kind: "page", title: "Nouveau", position: nextPosition(), props: { [property("Montant").id]: 5 } }], ctx);
     expect(inverseOf(records, after).ops).toEqual([{ type: "page.trash", id }]);
     const back = undo(records, after);
     expect(back.pages[id]!.deletedAt).not.toBeNull();
@@ -111,9 +115,9 @@ describe("undoing and redoing", () => {
   });
 
   it("sends a database made with its schema, views and rows to the trash in one operation", () => {
-    const made = createDatabaseOps({ parentId: null, position: "d", title: "Clients", titlePropertyName: "Nom", viewName: "Table", extraProperties: [{ name: "Ville", propertyType: "text" }] });
+    const made = createDatabaseOps({ parentId: null, position: nextPosition(), title: "Clients", titlePropertyName: "Nom", viewName: "Table", extraProperties: [{ name: "Ville", propertyType: "text" }] });
     const records = emptyRecords();
-    const after = applyOps(records, [...made.ops, { type: "page.create", id: newId(), parentId: made.databaseId, kind: "page", title: "Durand", position: "a" }], ctx);
+    const after = applyOps(records, [...made.ops, { type: "page.create", id: newId(), parentId: made.databaseId, kind: "page", title: "Durand", position: nextPosition() }], ctx);
     expect(inverseOf(records, after).ops).toEqual([{ type: "page.trash", id: made.databaseId }]);
   });
 
@@ -125,7 +129,7 @@ describe("undoing and redoing", () => {
 
   it("removes a property made", () => {
     const { records, databaseId } = setup();
-    roundTrip(records, [{ type: "property.create", id: newId(), databaseId, name: "Ville", propertyType: "text", position: "x" }]);
+    roundTrip(records, [{ type: "property.create", id: newId(), databaseId, name: "Ville", propertyType: "text", position: nextPosition() }]);
   });
 
   it("converts a property back, with the exact values and options it had", () => {
@@ -174,13 +178,13 @@ describe("undoing and redoing", () => {
   it("brings back a view removed, and removes a view made", () => {
     const { records, databaseId } = setup();
     const second = newId();
-    const { after } = roundTrip(records, [{ type: "view.create", id: second, databaseId, name: "Tableau", viewType: "board", position: "z" }]);
+    const { after } = roundTrip(records, [{ type: "view.create", id: second, databaseId, name: "Tableau", viewType: "board", position: nextPosition() }]);
     roundTrip(after, [{ type: "view.delete", id: second }]);
   });
 
   it("leaves in place the only view of a place: a database always has one to show", () => {
     const { records, databaseId } = setup();
-    const after = applyOps(records, [{ type: "view.create", id: newId(), databaseId, linkId: newId(), name: "Table", viewType: "table", position: "a" }], ctx);
+    const after = applyOps(records, [{ type: "view.create", id: newId(), databaseId, linkId: newId(), name: "Table", viewType: "table", position: nextPosition() }], ctx);
     expect(inverseOf(records, after).ops).toEqual([]);
   });
 

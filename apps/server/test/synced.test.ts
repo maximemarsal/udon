@@ -5,7 +5,7 @@ import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/pro
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
-import { bodyText, copyOfBody } from "../src/features/text";
+import { bodyText, copyOfBody, hiddenSyncedText } from "../src/features/text";
 import { startServer } from "../src/server";
 
 /**
@@ -215,6 +215,22 @@ describe("the text of a page", () => {
     copy.getXmlFragment(syncedFragment(kept)).insert(0, [paragraph("ajouté")]);
     expect(bodyText(source)).toBe("gardé ici");
   });
+
+  it("finds the text kept for blocks the body no longer shows, and only that", () => {
+    const [shown, inner, removed, emptied] = [newId(), newId(), newId(), newId()];
+    const document = new Y.Doc();
+    document.getXmlFragment("default").insert(0, [paragraph("corps"), syncedBlock(origin, shown)]);
+    document.getXmlFragment(syncedFragment(shown)).insert(0, [paragraph("visible"), syncedBlock(origin, inner)]);
+    document.getXmlFragment(syncedFragment(inner)).insert(0, [paragraph("visible aussi, à l'intérieur")]);
+    document.getXmlFragment(syncedFragment(removed)).insert(0, [paragraph("Tarifs"), paragraph("  réservés  aux   partenaires ")]);
+    document.getXmlFragment(syncedFragment(emptied)).insert(0, [paragraph("")]);
+    expect(hiddenSyncedText(document)).toEqual(["Tarifs réservés aux partenaires"]);
+
+    document.getXmlFragment(syncedFragment(removed)).insert(0, [paragraph("x".repeat(400))]);
+    const [passage] = hiddenSyncedText(document);
+    expect(passage).toHaveLength(160);
+    expect(passage!.endsWith("…")).toBe(true);
+  });
 });
 
 describe("the content of a synced block", () => {
@@ -294,5 +310,45 @@ describe("searching", () => {
       expect(await titles(person, "printemps"), person.name).toEqual(["Devis"]);
       expect(await titles(person, "remise"), person.name).toEqual([]);
     }
+  });
+});
+
+describe("publishing a page", () => {
+  const hidden = async (person: Client, pageId: string) => person.request<{ passages: string[] }>("GET", `/api/pages/${pageId}/hidden-text`);
+
+  it("tells what the page keeps of a synced block taken out of it, to those who may read it only", async () => {
+    expect((await hidden(bob, origin)).data.passages).toEqual([]);
+    // The block is cut from its page and pasted elsewhere: its content stays where it was written.
+    const editor = alice.collab(origin);
+    expect(await editor.synced).toBe(true);
+    const body = editor.document.getXmlFragment("default");
+    body.delete(1, 1);
+    const passages = await until(
+      async () => (await hidden(bob, origin)).data.passages,
+      (found) => found.length > 0,
+    );
+    expect(passages).toEqual(["Remise de dix pour cent dès mille euros Valable jusqu'en juin"]);
+    // A page showing a copy keeps nothing of it.
+    expect((await hidden(alice, host)).data.passages).toEqual([]);
+    for (const person of [dave, gina]) expect((await hidden(person, origin)).status, person.name).toBe(404);
+    for (const person of [mallory, visitor]) expect([401, 404], person.name).toContain((await hidden(person, origin)).status);
+    editor.close();
+  });
+
+  it("empties that content on request of an editor, in front of whoever has the page open", async () => {
+    const clear = (person: Client) => person.request<{ cleared: number }>("POST", `/api/pages/${origin}/hidden-text/clear`);
+    const witness = alice.collab(origin);
+    expect(await witness.synced).toBe(true);
+    expect((await clear(carol)).status).toBe(403);
+    expect((await clear(dave)).status).toBe(404);
+    expect((await clear(bob)).data.cleared).toBe(1);
+    await until(
+      () => linesOf(witness.document, content),
+      (lines) => lines.length === 0,
+    );
+    expect(linesOf(witness.document, "default")).toEqual(["Nos conditions"]);
+    expect((await hidden(bob, origin)).data.passages).toEqual([]);
+    expect((await clear(bob)).data.cleared).toBe(0);
+    witness.close();
   });
 });

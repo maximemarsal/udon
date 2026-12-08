@@ -6,6 +6,17 @@ const server = process.env.SERVER_URL ?? "http://localhost:3000";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          // React and the router change with their own releases, not with ours: kept apart, they stay
+          // in the browser's cache when a new version of the application is deployed.
+          groups: [{ name: "react", test: /[\\/]node_modules[\\/](react|react-dom|scheduler|@tanstack[\\/][^\\/]+)[\\/]/ }],
+        },
+      },
+    },
+  },
   server: {
     port: Number(process.env.PORT ?? 5173),
     strictPort: true,

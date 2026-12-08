@@ -70,8 +70,9 @@ export function replaceBody(target: Y.Doc, source: Y.Doc): void {
 }
 
 /**
- * The fragments of the synced blocks whose content this document keeps, once each. A block showing
- * the content of another page has its fragment in that page, and is not counted.
+ * The fragments of the synced blocks whose content this document keeps and its body shows, once
+ * each, those shown inside another one included. A block showing the content of another page has
+ * its fragment in that page, and is not counted.
  */
 function keptFragments(document: Y.Doc): string[] {
   const names = new Set<string>();
@@ -79,12 +80,59 @@ function keptFragments(document: Y.Doc): string[] {
     for (const child of parent.toArray()) {
       if (!(child instanceof Y.XmlElement)) continue;
       const blockId = child.nodeName === SYNCED_BLOCK ? child.getAttribute("blockId") : undefined;
-      if (typeof blockId === "string" && document.share.has(syncedFragment(blockId))) names.add(syncedFragment(blockId));
-      else walk(child);
+      if (typeof blockId !== "string") walk(child);
+      else if (document.share.has(syncedFragment(blockId)) && !names.has(syncedFragment(blockId))) {
+        names.add(syncedFragment(blockId));
+        walk(document.getXmlFragment(syncedFragment(blockId)));
+      }
     }
   };
   walk(document.getXmlFragment(BODY));
   return [...names];
+}
+
+/** The fragments of synced blocks this document keeps and its body does not show. */
+function hiddenFragments(document: Y.Doc): string[] {
+  const prefix = syncedFragment("");
+  const shown = new Set(keptFragments(document));
+  return [...document.share.keys()].filter((name) => name.startsWith(prefix) && !shown.has(name));
+}
+
+/**
+ * Empties what `hiddenSyncedText` finds, as one change. The blocks still showing it elsewhere are
+ * left empty: this is for content nobody should read any more. Returns how many blocks lost text.
+ */
+export function clearHiddenSynced(document: Y.Doc): number {
+  let cleared = 0;
+  document.transact(() => {
+    for (const name of hiddenFragments(document)) {
+      const fragment = document.getXmlFragment(name);
+      if (fragment.length === 0) continue;
+      fragment.delete(0, fragment.length);
+      cleared++;
+    }
+  });
+  return cleared;
+}
+
+/** Longest passage given of each content a page keeps without showing it. */
+const PASSAGE_LENGTH = 160;
+
+/**
+ * The text a document keeps for synced blocks its body no longer shows: removed from the page, or
+ * moved to another one, which goes on writing there. Nobody sees it in the page, yet whoever opens
+ * the page receives it, a public link included. One passage for each such block that holds text.
+ */
+export function hiddenSyncedText(document: Y.Doc): string[] {
+  const passages: string[] = [];
+  for (const name of hiddenFragments(document)) {
+    const reading: Reading = { lines: [], text: "", seen: new Set([name]) };
+    collect(document.getXmlFragment(name), reading);
+    if (reading.text) reading.lines.push(reading.text);
+    const text = reading.lines.join(" ").replace(/\s+/g, " ").trim();
+    if (text) passages.push(text.length > PASSAGE_LENGTH ? `${text.slice(0, PASSAGE_LENGTH - 1).trimEnd()}…` : text);
+  }
+  return passages;
 }
 
 /**

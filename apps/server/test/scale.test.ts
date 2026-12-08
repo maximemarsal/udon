@@ -98,7 +98,7 @@ describe("a transaction over thousands of rows", () => {
     await tx([...database.ops, { type: "property.create", id: note, databaseId: database.databaseId, name: "Note", propertyType: "text", position: "a5" }]);
     await insertRows(database.databaseId, 20_000);
 
-    const row: Op = { type: "page.create", id: newId(), parentId: database.databaseId, kind: "page", title: "Une de trop", position: "b0" };
+    const row: Op = { type: "page.create", id: newId(), parentId: database.databaseId, kind: "page", title: "Une de trop", position: "b00" };
     await expect(tx([row])).rejects.toMatchObject({ status: 413 });
 
     // Rows added before the limit existed: converting only some of them would be silent damage.
@@ -158,10 +158,10 @@ describe("a large database", () => {
     expect(await last()).toBe(`a${String(ROWS_PER_PAGE + 1).padStart(6, "0")}`);
 
     const template = newId();
-    await tx([{ type: "page.create", id: template, parentId: database.databaseId, kind: "page", title: "Modèle", position: "b0", template: true }]);
-    expect(await last()).toBe("b0");
+    await tx([{ type: "page.create", id: template, parentId: database.databaseId, kind: "page", title: "Modèle", position: "b00", template: true }]);
+    expect(await last()).toBe("b00");
     await tx([{ type: "page.trash", id: template }]);
-    expect(await last()).toBe("b0");
+    expect(await last()).toBe("b00");
   }, 60_000);
 
   it("refuses a position that is not one", async () => {
@@ -176,7 +176,7 @@ describe("a large database", () => {
 describe("a change of sharing", () => {
   it("answers its author without waiting for live connections to be checked again", async () => {
     const shared = newId();
-    await tx([{ type: "page.create", id: shared, parentId: null, kind: "page", title: "Partagé", position: "c0" }]);
+    await tx([{ type: "page.create", id: shared, parentId: null, kind: "page", title: "Partagé", position: "c000" }]);
     let release = () => {};
     const checking = new Promise<void>((resolve) => (release = resolve));
     hub.onAccessChanged(() => checking);
@@ -208,7 +208,7 @@ describe("a public link", () => {
       workspaceId,
       kind: "page" as const,
       access: { restricted: false, grants: {}, publicToken: token },
-      position: "z0",
+      position: "a0",
       createdAt: new Date(),
       createdBy: userId,
       updatedAt: new Date(),

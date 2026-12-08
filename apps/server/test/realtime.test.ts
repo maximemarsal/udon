@@ -274,6 +274,13 @@ describe("real-time data", () => {
     expect(snapshot.data.rows.map((row) => row.title)).toEqual(["Dupont"]);
   });
 
+  it("refuses a position nothing could later be placed beside", async () => {
+    const page = (position: string): Op => ({ type: "page.create", id: newId(), parentId: null, kind: "page", title: "Rangée", position });
+    // A key ending in zero, too short for its head, or not a key at all, would break every later insertion beside it.
+    for (const position of ["a10", "b0", "z1", "", "a 1"]) expect((await alice.tx(workspaceId, [page(position)])).status, position).toBe(400);
+    expect((await alice.tx(workspaceId, [page(positionBetween("a1", null))])).status).toBe(200);
+  });
+
   it("applies a retried transaction only once", async () => {
     const tx = { workspaceId, txId: newId(), ops: [{ type: "page.create", id: newId(), parentId: database.databaseId, kind: "page", title: "Une seule fois", position: "a5" }] };
     const first = await alice.request<{ seq: number; changes: Change[] }>("POST", "/api/tx", tx);
@@ -314,7 +321,7 @@ describe("real-time data", () => {
   it("keeps both options when two users add one to the same property at once", async () => {
     const statusId = newId();
     await alice.tx(workspaceId, [
-      { type: "property.create", id: statusId, databaseId: database.databaseId, name: "Statut", propertyType: "select", position: "z1" },
+      { type: "property.create", id: statusId, databaseId: database.databaseId, name: "Statut", propertyType: "select", position: "a9" },
     ]);
     const [a, b] = await Promise.all([
       alice.tx(workspaceId, [{ type: "option.create", propertyId: statusId, option: { id: "devis", name: "Devis", color: "blue" } }]),

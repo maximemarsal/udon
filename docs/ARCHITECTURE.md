@@ -38,7 +38,8 @@ Une ligne de base de données est une page. Tout vit dans la table `pages` :
   La recherche ne les trouve pas. Une propriété convertie en identifiant efface la valeur qu'ils portaient.
 
 Les identifiants sont générés par le client (UUID), ce qui permet l'affichage optimiste.
-L'ordre entre frères utilise des index fractionnaires (`position`).
+L'ordre entre frères utilise des index fractionnaires (`position`). Le serveur refuse une position qui n'en est
+pas une (`isPosition`) : rangée, elle ferait échouer toute insertion à côté d'elle, chez tout le monde.
 
 ## Opérations et réducteur partagé
 
@@ -217,8 +218,10 @@ Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce cont
   le contenait. Le rattacher à une page demande de décider ce que devient un fichier cité par une page dupliquée.
 - Retirer un bloc synchronisé de sa page d'origine laisse son contenu dans le document de cette page : les
   copies collées ailleurs continuent d'y écrire. Ce contenu n'est plus visible dans la page d'origine, mais il
-  est envoyé à quiconque l'ouvre, y compris par un lien public. Le vider détruirait le texte d'un bloc
-  simplement déplacé (couper, coller) ; avertir avant de publier reste à faire.
+  est envoyé à quiconque l'ouvre, y compris par un lien public. Le vider d'office détruirait le texte d'un bloc
+  simplement déplacé (couper, coller). Le panneau Partager le montre donc avant de publier, et tant que la page
+  est publiée (`GET /api/pages/:id/hidden-text`) ; on publie quand même ou on l'efface, ce qui vide aussi les
+  blocs qui le montrent ailleurs (`POST …/hidden-text/clear`, réservé à qui peut modifier la page).
 - Restaurer une ancienne version d'une page ne restaure pas le contenu de ses blocs synchronisés.
 - L'ordre manuel des lignes est celui de la base : il est commun à toutes ses vues.
 
@@ -299,9 +302,12 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   (Choix fait à la place d'une image contenant elle-même Postgres : pas de superviseur de processus maison à maintenir.)
 - Une écriture rejouée avec le même identifiant de transaction n'est appliquée qu'une fois : le client peut
   renvoyer sans risque après une coupure réseau.
-- Le front est découpé : l'éditeur (avec Yjs), les vues de base, KaTeX et la coloration du code sont chargés
-  à la demande. Le premier écran pèse environ 655 Ko avant compression (210 Ko compressés), dictionnaire
-  anglais compris.
+- Le front est découpé : l'éditeur (avec Yjs), les vues de base, KaTeX, la coloration du code et la lecture du
+  Markdown collé sont chargés à la demande. Le code de l'éditeur est demandé dès le démarrage, en même temps que
+  la session et les données, et non une fois la page dessinée. React et le routeur forment un fichier à part,
+  qui reste dans le cache du navigateur d'une version de l'application à l'autre. Le premier écran pèse 675 Ko
+  avant compression (215 Ko compressés, dont 94 pour React et le routeur), dictionnaire anglais compris : le
+  charger à part ne ferait gagner que 15 Ko compressés en français, contre un aller-retour de plus en anglais.
 - Interface en français et en anglais (`apps/web/src/i18n`). La phrase française sert de clé ; `en.ts` en donne
   la traduction. La langue est choisie au chargement (réglage de l'appareil, sinon langue du navigateur) et
   règle aussi les dates et les nombres. Les messages du serveur restent en français et sont traduits par le

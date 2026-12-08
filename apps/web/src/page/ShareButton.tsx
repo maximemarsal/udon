@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { Check, ChevronDown, Copy, Globe, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { rich, t } from "../i18n";
+import { plural, rich, t } from "../i18n";
 import { api } from "../lib/api";
 import { useCanEdit } from "../lib/hooks";
 import { mutate, notify, useStore } from "../lib/store";
@@ -191,25 +191,168 @@ function SharePanel({ page }: { page: Page }) {
 
       {admin && <GuestInvite page={page} />}
 
-      {page.kind === "page" && (
-        <div className="border-t border-line p-3">
-          <label className="flex cursor-pointer items-start gap-2.5">
-            <Globe className="mt-0.5 size-4 flex-none text-muted" />
-            <span className="min-w-0 flex-1">
-              <span className="block font-medium">{t("Publier sur le web")}</span>
-              <span className="block text-xs text-muted">
-                {t("Toute personne qui a le lien peut lire cette page, sans compte. Ses sous-pages et ses bases de données restent privées.")}
-              </span>
-            </span>
-            <Switch
-              checked={Boolean(own.publicToken)}
-              label={t("Publier sur le web")}
-              onChange={(checked) => update({ ...own, publicToken: checked ? newPublicToken() : null })}
-            />
-          </label>
-          {own.publicToken && <CopyField className="mt-2.5" label={t("Lien public")} value={`${window.location.origin}/public/${own.publicToken}`} />}
-        </div>
+      {page.kind === "page" && <Publishing page={page} publicToken={own.publicToken ?? null} setPublicToken={(publicToken) => update({ ...own, publicToken })} />}
+    </div>
+  );
+}
+
+/**
+ * The public link of a page. Its body may keep the text of synced blocks taken out of it, perhaps
+ * moved to other pages: nobody sees it in the page, yet the link hands it out. That text is shown
+ * before publishing, with the choice to publish anyway or to empty it.
+ */
+function Publishing({ page, publicToken, setPublicToken }: { page: Page; publicToken: string | null; setPublicToken(token: string | null): void }) {
+  /** The hidden passages, once asked for; asked again each time it matters. */
+  const [hidden, setHidden] = useState<string[]>([]);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const published = Boolean(publicToken);
+
+  // A page already published says what its link gives away.
+  useEffect(() => {
+    if (!published) return;
+    let cancelled = false;
+    readHiddenText(page.id)
+      .then((passages) => !cancelled && setHidden(passages))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [page.id, published]);
+
+  const publish = () => {
+    setConfirming(false);
+    setPublicToken(newPublicToken());
+  };
+
+  const toggle = async (checked: boolean) => {
+    if (!checked) {
+      setConfirming(false);
+      setHidden([]);
+      setPublicToken(null);
+      return;
+    }
+    setBusy(true);
+    try {
+      const passages = await readHiddenText(page.id);
+      setHidden(passages);
+      if (passages.length > 0) setConfirming(true);
+      else publish();
+    } catch {
+      // Better unpublished than published without knowing what goes with it.
+      notify(t("Impossible de vérifier la page avant de la publier. Réessayez."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clear = async () => {
+    setBusy(true);
+    try {
+      await api("POST", `/api/pages/${page.id}/hidden-text/clear`);
+      setHidden([]);
+      if (confirming) publish();
+    } catch {
+      notify(t("Le texte n'a pas pu être effacé. Réessayez."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="border-t border-line p-3">
+      <label className="flex cursor-pointer items-start gap-2.5">
+        <Globe className="mt-0.5 size-4 flex-none text-muted" />
+        <span className="min-w-0 flex-1">
+          <span className="block font-medium">{t("Publier sur le web")}</span>
+          <span className="block text-xs text-muted">
+            {t("Toute personne qui a le lien peut lire cette page, sans compte. Ses sous-pages et ses bases de données restent privées.")}
+          </span>
+        </span>
+        <Switch checked={published || confirming} label={t("Publier sur le web")} disabled={busy} onChange={(checked) => void toggle(checked)} />
+      </label>
+      {(confirming || published) && hidden.length > 0 && (
+        <HiddenText
+          passages={hidden}
+          confirming={confirming}
+          busy={busy}
+          onPublish={publish}
+          onCancel={() => setConfirming(false)}
+          onClear={() => void clear()}
+        />
       )}
+      {publicToken && <CopyField className="mt-2.5" label={t("Lien public")} value={`${window.location.origin}/public/${publicToken}`} />}
+    </div>
+  );
+}
+
+const readHiddenText = (pageId: ID) => api<{ passages: string[] }>("GET", `/api/pages/${pageId}/hidden-text`).then((result) => result.passages);
+
+function HiddenText({
+  passages,
+  confirming,
+  busy,
+  onPublish,
+  onCancel,
+  onClear,
+}: {
+  passages: string[];
+  confirming: boolean;
+  busy: boolean;
+  onPublish(): void;
+  onCancel(): void;
+  onClear(): void;
+}) {
+  // Emptying cannot be undone, and empties the blocks that show the text elsewhere: it is asked twice.
+  const [armed, setArmed] = useState(false);
+  return (
+    <div role={confirming ? "alertdialog" : "note"} aria-label={t("Texte caché dans la page")} className="mt-2.5 rounded-md bg-hover p-2.5 text-xs">
+      <p className="font-medium text-ink">
+        {plural(
+          passages.length,
+          "Cette page garde le texte d'un bloc synchronisé qu'elle n'affiche plus",
+          "Cette page garde le texte de {count} blocs synchronisés qu'elle n'affiche plus",
+        )}
+      </p>
+      <p className="mt-1 text-muted">
+        {t("Retiré de la page, ou déplacé dans une autre. Il ne se voit pas à la lecture, mais qui a le lien peut le retrouver.")}
+      </p>
+      <ul className="mt-1.5 space-y-0.5 text-ink">
+        {passages.map((passage, index) => (
+          <li key={index} className="truncate" title={passage}>
+            {t("« {passage} »", { passage })}
+          </li>
+        ))}
+      </ul>
+      {armed && <p className="mt-2 text-danger">{t("Les blocs qui montrent ce texte ailleurs seront vidés aussi. C'est définitif.")}</p>}
+      <div className="mt-2 flex flex-wrap justify-end gap-1.5">
+        {armed ? (
+          <>
+            <Button className="h-7 px-2 text-xs" onClick={() => setArmed(false)} disabled={busy}>
+              {t("Garder le texte")}
+            </Button>
+            <Button variant="outline" className="h-7 px-2 text-xs text-danger" onClick={onClear} disabled={busy}>
+              {confirming ? t("Effacer et publier") : t("Effacer définitivement")}
+            </Button>
+          </>
+        ) : (
+          <>
+            {confirming && (
+              <Button className="h-7 px-2 text-xs" onClick={onCancel} disabled={busy}>
+                {t("Annuler")}
+              </Button>
+            )}
+            <Button variant="outline" className="h-7 px-2 text-xs" onClick={() => setArmed(true)} disabled={busy}>
+              {t("Effacer ce texte")}
+            </Button>
+            {confirming && (
+              <Button variant="primary" className="h-7 px-2 text-xs" onClick={onPublish} disabled={busy}>
+                {t("Publier quand même")}
+              </Button>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -332,14 +475,18 @@ function LevelMenu({
   );
 }
 
-function Switch({ checked, label, onChange }: { checked: boolean; label: string; onChange(checked: boolean): void }) {
+function Switch({ checked, label, disabled, onChange }: { checked: boolean; label: string; disabled?: boolean; onChange(checked: boolean): void }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      className={cx("mt-0.5 flex h-[18px] w-8 flex-none items-center rounded-full p-0.5 transition-colors", checked ? "bg-accent" : "bg-line-strong")}
+      disabled={disabled}
+      className={cx(
+        "mt-0.5 flex h-[18px] w-8 flex-none items-center rounded-full p-0.5 transition-colors disabled:opacity-50",
+        checked ? "bg-accent" : "bg-line-strong",
+      )}
       onClick={() => onChange(!checked)}
     >
       <span className={cx("size-3.5 rounded-full bg-white shadow transition-transform", checked && "translate-x-3.5")} />

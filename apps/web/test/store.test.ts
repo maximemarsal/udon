@@ -255,7 +255,7 @@ describe("undoing and redoing", () => {
     note("à rappeler");
     await settle();
     const propertyCreated = newId();
-    store.mutate([{ type: "property.create", id: propertyCreated, databaseId: ids.databaseId, name: "Ville", propertyType: "text", position: "z0" }]);
+    store.mutate([{ type: "property.create", id: propertyCreated, databaseId: ids.databaseId, name: "Ville", propertyType: "text", position: "a9" }]);
     store.mutate([{ type: "page.setProps", id: ids.rowId, props: { [propertyCreated]: "Lyon" } }]);
     await settle();
     // Someone else removes the property meanwhile, and the live channel tells this tab.
@@ -269,7 +269,7 @@ describe("undoing and redoing", () => {
 
   it("sends a page the server made to the trash", async () => {
     const copy = newId();
-    store.applyChanges(server.apply([{ type: "page.create", id: copy, parentId: ids.databaseId, kind: "page", title: "Copie", position: "c0" }]));
+    store.applyChanges(server.apply([{ type: "page.create", id: copy, parentId: ids.databaseId, kind: "page", title: "Copie", position: "c000" }]));
     store.madePage(copy);
     store.step("undo");
     await settle();

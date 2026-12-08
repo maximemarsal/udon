@@ -1,17 +1,31 @@
 import { Extension } from "@tiptap/core";
 import { Plugin } from "@tiptap/pm/state";
-import { Marked } from "marked";
+import type { Marked } from "marked";
 
 const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+let markdown: Marked | null = null;
+let loading: Promise<Marked> | null = null;
+
 /**
+ * The reader of Markdown, fetched with the first paste that needs it: most people never paste any.
  * Markdown lets HTML through, and the editor drops the tags it does not know with what they hold:
  * `Array<string>` would lose its `<string>`. What looks like HTML in a text is kept as text.
  */
-const markdown = new Marked({
-  gfm: true,
-  renderer: { html: ({ text, block }) => (block ? `<p>${escape(text.trim())}</p>` : escape(text)) },
-});
+function loadMarkdown(): Promise<Marked> {
+  loading ??= import("marked").then(
+    ({ Marked }) =>
+      (markdown = new Marked({
+        gfm: true,
+        renderer: { html: ({ text, block }) => (block ? `<p>${escape(text.trim())}</p>` : escape(text)) },
+      })),
+    (error: unknown) => {
+      loading = null;
+      throw error;
+    },
+  );
+  return loading;
+}
 
 /**
  * What only Markdown writes this way: a heading, a list, a quote, a fence of code, a table, a rule,
@@ -23,7 +37,7 @@ const MARKDOWN = /^ {0,3}(#{1,6} |[-*+] |\d+[.)] |> ?\S|```|~~~|\|.+\|\s*$|([-*_
  * The HTML of a Markdown text, as the editor reads it. Markdown has no word for a task list: its
  * checkboxes become the lists of tasks of the editor.
  */
-function toHtml(text: string): string {
+function toHtml(markdown: Marked, text: string): string {
   const page = new DOMParser().parseFromString(markdown.parse(text, { async: false }), "text/html");
   for (const box of page.querySelectorAll<HTMLInputElement>('li input[type="checkbox"]')) {
     const item = box.closest("li")!;
@@ -62,7 +76,14 @@ export const MarkdownPaste = Extension.create({
             const text = data.getData("text/plain");
             if (!MARKDOWN.test(text)) return false;
             // Pasted as HTML, the text goes through everything a paste goes through, and only once.
-            return view.pasteHTML(toHtml(text));
+            if (markdown) return view.pasteHTML(toHtml(markdown, text));
+            // The first time, the paste lands as soon as the reader has come, a moment later; as
+            // plain text if it cannot come. Either paste carries no clipboard, and is not taken again here.
+            loadMarkdown().then(
+              (loaded) => !view.isDestroyed && view.pasteHTML(toHtml(loaded, text)),
+              () => !view.isDestroyed && view.pasteText(text),
+            );
+            return true;
           },
         },
       }),
