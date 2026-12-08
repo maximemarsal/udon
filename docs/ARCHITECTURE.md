@@ -288,12 +288,25 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 - Corbeille : une page mise à la corbeille y emporte tout ce qu'elle contient. Rien ne peut être créé ni déplacé
   sous une page de la corbeille, à quelque hauteur qu'elle soit, et une page ne peut pas revenir seule sous une
   page qui y est encore : elle n'apparaîtrait nulle part. Restaurée depuis la corbeille, elle revient donc à la
-  racine ; une ligne revient avec sa base. La suppression définitive n'efface pas encore les fichiers téléversés.
+  racine ; une ligne revient avec sa base. La suppression définitive efface la page, son corps et ses versions ;
+  ses fichiers téléversés partent ensuite avec la purge des fichiers (voir `files.ts`), s'ils ne servent nulle part ailleurs.
 - `files.ts` : téléversement, service des fichiers avec contrôle d'accès. Le contenu va sur le disque
   (`DATA_DIR/files`) ou dans un bucket S3 (`storage.ts`, `S3_BUCKET`) : la signature AWS v4 y est écrite à la
   main (une centaine de lignes, vérifiée sur les valeurs de test publiées par AWS) plutôt que d'ajouter le SDK.
   Un PDF collé par son adresse est importé (`/files/import`) : un cadre vers un autre site ne peut pas être
   isolé, un fichier de l'instance si. Seul un vrai PDF (`%PDF-`) de 50 Mo au plus est gardé.
+  Un fichier appartient à un espace, pas à une page : `purgeFiles`, lancée avec celle du journal, retire
+  (contenu puis ligne, par paquets de 200) ceux auxquels plus rien ne renvoie. Un fichier est nommé par son
+  id, dans son adresse ; tout id trouvé compte, où qu'il soit : couverture, icône et valeurs des pages et des
+  lignes, corps et versions gardées des corps (une restauration ramène ses fichiers), pages de la corbeille
+  comprises, et de tous les espaces (une page collée d'un espace dans un autre garde ses adresses). Un état
+  Yjs garde chaque chaîne d'un seul tenant en UTF-8, attributs de bloc (`src`) comme de texte (`href`) : le
+  corps est lu octet par octet, sans être décodé. Un fichier n'est candidat que 24 h après son envoi (il est
+  envoyé avant que le corps qui le montre soit enregistré), puis la première purge qui ne le trouve nulle part le
+  marque (`unused_since`) et il ne part qu'à une purge 24 h plus tard au moins, si rien ne l'a repris
+  entre-temps : une référence peut passer d'une ligne pas encore lue à une ligne déjà lue pendant la purge
+  (un bloc coupé d'une page et collé dans une autre). Le journal ne compte pas : annuler, dans un onglet
+  resté ouvert plus d'un jour, la suppression d'une couverture peut ramener une image partie.
 - `preview.ts` : aperçu d'un signet (titre, description, nom du site), mis en cache une heure, 30 par
   minute et par personne. Pas d'image : chaque lecteur appellerait sinon le site lié.
 - `outbound.ts` : lecture d'une adresse saisie par quelqu'un, pour les deux précédents. Seul l'internet

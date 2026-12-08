@@ -235,7 +235,10 @@ export const pageVersions = pgTable(
   (table) => [index("page_versions_page_idx").on(table.pageId, table.createdAt)],
 );
 
-/** Uploaded files. The bytes live on disk under the data folder, named by id. */
+/**
+ * Uploaded files. The bytes live on disk under the data folder or in a bucket, named by id. A file
+ * nothing refers to any more is removed by `purgeFiles` (features/files.ts).
+ */
 export const files = pgTable(
   "files",
   {
@@ -248,6 +251,8 @@ export const files = pgTable(
     size: integer("size").notNull(),
     createdBy: text("created_by").notNull(),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
+    /** When the purge first found nothing referring to the file; cleared when it finds something again. */
+    unusedSince: timestamptz("unused_since"),
   },
   (table) => [index("files_workspace_idx").on(table.workspaceId)],
 );

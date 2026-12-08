@@ -12,6 +12,7 @@ import { createCollab } from "./collab";
 import type { Config } from "./config";
 import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
+import { purgeFiles } from "./features/files";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
 import { assertDataDirFree, writeLock } from "./local";
@@ -82,14 +83,16 @@ export async function startServer(options: ServerOptions) {
   attachSync(syncWss, { db, hub });
 
   // The journal is kept as long as a tab may stay away and catch up; older entries are removed
-  // a minute after start, then four times a day, and old notifications with them.
+  // a minute after start, then four times a day, and old notifications and unused files with them.
   let purging: Promise<unknown> = Promise.resolve();
   const purge = () => {
     purging = purging
       .then(() => purgeJournal(db, new Date(Date.now() - JOURNAL_RETENTION_MS)))
       .catch((error: unknown) => console.error("journal purge failed", error))
       .then(() => purgeNotifications(db))
-      .catch((error: unknown) => console.error("notification purge failed", error));
+      .catch((error: unknown) => console.error("notification purge failed", error))
+      .then(() => purgeFiles(db, files))
+      .catch((error: unknown) => console.error("file purge failed", error));
   };
   const firstPurge = setTimeout(purge, 60_000);
   const purges = setInterval(purge, 6 * 60 * 60 * 1000);

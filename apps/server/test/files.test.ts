@@ -1,7 +1,11 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { FileRef } from "@app/shared";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { createDatabaseOps, newId, positionBetween, type FileRef, type Op } from "@app/shared";
+import { eq, inArray, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as Y from "yjs";
+import { files, pageDocs, pageVersions } from "../src/db/schema";
+import { FILE_GRACE_MS, purgeFiles } from "../src/features/files";
 import { startServer } from "../src/server";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -79,4 +83,140 @@ it("brings in a PDF from an address only from the public internet", async () => 
   }
   const missing = await call("POST", `/api/workspaces/${workspaceId}/files/import`, json({}));
   expect(missing.status).toBe(400);
+});
+
+describe("purge of unused files", () => {
+  const tx = (ops: Op[]) => call("POST", "/api/tx", json({ workspaceId, txId: newId(), ops }));
+  const page = (id: string, title: string, parentId: string | null = null, props?: Extract<Op, { type: "page.create" }>["props"]): Op => ({
+    type: "page.create",
+    id,
+    parentId,
+    kind: "page",
+    title,
+    position: positionBetween(null, null),
+    ...(props ? { props } : {}),
+  });
+
+  /** A body as the editor stores it: a file block, and a paragraph with a link to a file. */
+  function body(blocks: { media?: FileRef; link?: FileRef; text?: string }): Uint8Array {
+    const document = new Y.Doc();
+    const fragment = document.getXmlFragment("default");
+    if (blocks.media) {
+      const media = new Y.XmlElement("media");
+      media.setAttribute("kind", "image");
+      media.setAttribute("src", blocks.media.url);
+      media.setAttribute("name", blocks.media.name);
+      fragment.push([media]);
+    }
+    const paragraph = new Y.XmlElement("paragraph");
+    const text = new Y.XmlText();
+    paragraph.insert(0, [text]);
+    fragment.push([paragraph]);
+    text.insert(0, blocks.text ?? "Texte");
+    if (blocks.link) text.insert(text.length, " devis", { link: { href: blocks.link.url } });
+    return Y.encodeStateAsUpdate(document);
+  }
+  const saveBody = (pageId: string, state: Uint8Array) =>
+    server.db.insert(pageDocs).values({ pageId, state }).onConflictDoUpdate({ target: pageDocs.pageId, set: { state } });
+
+  /** Uploaded long enough ago to be removed if unused. */
+  async function oldUpload(name: string): Promise<FileRef> {
+    const { file } = await upload(name, "image/png", `contenu de ${name}`);
+    await server.db
+      .update(files)
+      .set({ createdAt: sql`${files.createdAt} - interval '2 days'` })
+      .where(eq(files.id, file!.id));
+    return file!;
+  }
+  /** Runs the purge as two runs a grace period apart would: the first marks, the second removes. */
+  async function purgeTwice(): Promise<void> {
+    await purgeFiles(server.db, server.files);
+    await server.db
+      .update(files)
+      .set({ unusedSince: sql`${files.unusedSince} - interval '25 hours'` })
+      .where(sql`${files.unusedSince} is not null`);
+    await purgeFiles(server.db, server.files);
+  }
+  const exists = async (file: FileRef) => {
+    const [row] = await server.db.select({ id: files.id }).from(files).where(eq(files.id, file.id));
+    const content = await server.files.read(file.id).then(
+      (stream) => new Response(stream).text(),
+      () => null,
+    );
+    return { row: row !== undefined, content };
+  };
+
+  it("keeps a file only an old version of a body still shows", async () => {
+    const file = await oldUpload("avant.png");
+    const pageId = newId();
+    expect((await tx([page(pageId, "Compte rendu")])).status).toBe(200);
+    await server.db.insert(pageVersions).values({ id: newId(), pageId, state: body({ media: file }), title: "Compte rendu" });
+    await saveBody(pageId, body({ text: "L'image a été retirée" }));
+
+    await purgeTwice();
+    expect(await exists(file)).toEqual({ row: true, content: "contenu de avant.png" });
+
+    // The history thinned out: nothing refers to the file any more.
+    await server.db.delete(pageVersions).where(eq(pageVersions.pageId, pageId));
+    await purgeTwice();
+    expect(await exists(file)).toEqual({ row: false, content: null });
+  });
+
+  it("keeps the files of a page in the trash, and removes them once it is deleted for good", async () => {
+    const [cover, inBody, linked, attached, shared] = await Promise.all(
+      ["couverture.png", "schéma.png", "devis.png", "pièce.png", "partagé.png"].map((name) => oldUpload(name)),
+    );
+    const { databaseId, ops } = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Dossiers", titlePropertyName: "Nom", viewName: "Table" });
+    const attachments = newId();
+    const pageId = newId();
+    const rowId = newId();
+    const otherId = newId();
+    const created = await tx([
+      ...ops,
+      { type: "property.create", id: attachments, databaseId, name: "Pièces", propertyType: "files", position: positionBetween("a0", null) },
+      page(pageId, "Projet"),
+      { type: "page.update", id: pageId, patch: { cover: cover!.url } },
+      page(rowId, "Dossier", databaseId, { [attachments]: [attached!] }),
+      page(otherId, "Ailleurs"),
+    ]);
+    expect(created.status).toBe(200);
+    await saveBody(pageId, body({ media: inBody, link: linked }));
+    // The same file shown by another page stays when the first goes.
+    await saveBody(otherId, body({ media: shared }));
+    await saveBody(rowId, body({ media: shared }));
+
+    expect((await tx([{ type: "page.trash", id: pageId }, { type: "page.trash", id: databaseId }])).status).toBe(200);
+    await purgeTwice();
+    for (const file of [cover, inBody, linked, attached, shared]) expect((await exists(file!)).row, file!.name).toBe(true);
+
+    expect((await tx([{ type: "page.delete", id: pageId }, { type: "page.delete", id: databaseId }])).status).toBe(200);
+    // Found unused once: kept a while longer, since a reference may be moving from one page to another.
+    await purgeFiles(server.db, server.files);
+    for (const file of [cover, inBody, linked, attached]) expect(await exists(file!), file!.name).toEqual({ row: true, content: `contenu de ${file!.name}` });
+
+    await purgeTwice();
+    for (const file of [cover, inBody, linked, attached]) expect(await exists(file!), file!.name).toEqual({ row: false, content: null });
+    expect((await exists(shared!)).row).toBe(true);
+    expect((await call("GET", cover!.url)).status).toBe(404);
+  });
+
+  it("leaves alone a file just uploaded, and forgets that a file was unused once it is used again", async () => {
+    const { file: fresh } = await upload("à-insérer.png", "image/png", "frais");
+    const later = await oldUpload("plus-tard.png");
+    await purgeFiles(server.db, server.files);
+    const marks = await server.db.select({ id: files.id, unusedSince: files.unusedSince }).from(files).where(inArray(files.id, [fresh!.id, later.id]));
+    expect(Object.fromEntries(marks.map((row) => [row.id, row.unusedSince !== null]))).toEqual({ [fresh!.id]: false, [later.id]: true });
+
+    const pageId = newId();
+    expect((await tx([page(pageId, "Finalement")])).status).toBe(200);
+    await saveBody(pageId, body({ media: later }));
+    await server.db
+      .update(files)
+      .set({ unusedSince: new Date(Date.now() - FILE_GRACE_MS - 60_000) })
+      .where(eq(files.id, later.id));
+    await purgeFiles(server.db, server.files);
+    const [row] = await server.db.select({ unusedSince: files.unusedSince }).from(files).where(eq(files.id, later.id));
+    expect(row).toEqual({ unusedSince: null });
+    expect((await exists(fresh!)).row).toBe(true);
+  });
 });
