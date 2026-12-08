@@ -25,6 +25,7 @@ import {
   CornerUpRight,
   FileInput,
   Languages,
+  LayoutTemplate,
   Link2,
   LogOut,
   Mail,
@@ -62,6 +63,7 @@ import { IntegrationsDialog } from "./IntegrationsDialog";
 import { MembersDialog } from "./MembersDialog";
 import { NotionImportDialog } from "./NotionImportDialog";
 import { SearchButton, SearchDialog } from "./SearchDialog";
+import { openTemplateGallery, TemplateGallery } from "./TemplateGallery";
 
 export { PageIcon };
 
@@ -114,6 +116,7 @@ export function Shell({ children }: { children: ReactNode }) {
       )}
       <main className="flex min-w-0 flex-1 flex-col print:block">{children}</main>
       <SearchDialog />
+      <TemplateGallery />
     </div>
   );
 }
@@ -382,6 +385,9 @@ function Sidebar() {
               </SideAction>
               <SideAction icon={<Table2 className="size-4" strokeWidth={1.75} />} onClick={() => createPage(null, "database", roots)}>
                 {t("Nouvelle base de données")}
+              </SideAction>
+              <SideAction icon={<LayoutTemplate className="size-4" strokeWidth={1.75} />} onClick={openTemplateGallery}>
+                {t("Modèles")}
               </SideAction>
             </>
           )}

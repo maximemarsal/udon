@@ -8,6 +8,7 @@ import { registerHistoryRoutes } from "./history";
 import { registerImportRoutes } from "./imports";
 import { registerIntegrationRoutes } from "./integrations";
 import { registerNavigationRoutes } from "./navigation";
+import { registerTemplateRoutes } from "./templates";
 import { registerNotificationRoutes } from "./notifications";
 import { registerPreviewRoutes } from "./preview";
 import { registerSearchRoutes } from "./search";
@@ -22,6 +23,7 @@ export function registerFeatures(app: Hono, deps: Deps): void {
   registerFileRoutes(app, deps);
   registerSearchRoutes(app, deps);
   registerNavigationRoutes(app, deps);
+  registerTemplateRoutes(app, deps);
   registerCommentRoutes(app, deps);
   registerNotificationRoutes(app, deps);
   registerHistoryRoutes(app, deps);

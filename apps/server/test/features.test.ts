@@ -905,3 +905,89 @@ describe("favourites, recent pages and backlinks", () => {
     expect(row!.links).toEqual([target]);
   });
 });
+
+describe("page templates", () => {
+  const list = (client: Client) => client.request<{ templates: PageSummary[] }>("GET", `/api/workspaces/${workspaceId}/templates`);
+  const offer = (client: Client, pageId: string, method = "PUT") => client.request(method, `/api/workspaces/${workspaceId}/templates/${pageId}`);
+  const use = (client: Client, body: unknown) => client.request<{ pageId: string }>("POST", `/api/workspaces/${workspaceId}/templates/use`, body);
+  const pagesOf = async (client: Client) => (await client.request<WorkspaceSnapshot>("GET", `/api/workspaces/${workspaceId}/snapshot`)).data.pages;
+
+  it("offers a page of the workspace as a template, to those who may read it", async () => {
+    const [model, inside] = [newId(), newId()];
+    await alice.tx(workspaceId, [page(model, "Devis type"), page(inside, "Conditions", model)]);
+    expect((await offer(alice, model)).status).toBe(200);
+    expect((await offer(alice, model)).status).toBe(200);
+    expect((await list(bob)).data.templates.map((item) => item.title)).toContain("Devis type");
+    hidden.add(model);
+    expect((await list(bob)).data.templates.map((item) => item.id)).not.toContain(model);
+    hidden.delete(model);
+    expect((await list(mallory)).status).toBe(404);
+    expect((await offer(mallory, model)).status).toBe(404);
+    expect((await offer(alice, newId())).status).toBe(404);
+
+    // A copy at the end of the top level, under its own title, with what the template contains.
+    const used = await use(bob, { pageId: model });
+    expect(used.status).toBe(201);
+    const after = await pagesOf(bob);
+    const created = after.find((item) => item.id === used.data.pageId)!;
+    expect(created).toMatchObject({ title: "Devis type", parentId: null, access: null });
+    expect(after.filter((item) => item.parentId === created.id).map((item) => item.title)).toEqual(["Conditions"]);
+    const topLevel = after.filter((item) => item.parentId === null && !item.deletedAt).sort((a, b) => (a.position < b.position ? -1 : 1));
+    expect(topLevel.at(-1)!.id).toBe(created.id);
+    // The copy is a page of its own, not a template.
+    expect((await list(bob)).data.templates.map((item) => item.id)).not.toContain(created.id);
+
+    expect((await use(bob, { pageId: inside })).status).toBe(404);
+    expect((await offer(alice, model, "DELETE")).status).toBe(200);
+    expect((await list(bob)).data.templates.map((item) => item.id)).not.toContain(model);
+    expect((await use(bob, { pageId: model })).status).toBe(404);
+  });
+
+  it("leaves out templates in the trash and refuses rows", async () => {
+    const model = newId();
+    await alice.tx(workspaceId, [page(model, "Procédure")]);
+    await offer(alice, model);
+    await alice.tx(workspaceId, [{ type: "page.trash", id: model }]);
+    expect((await list(alice)).data.templates.map((item) => item.id)).not.toContain(model);
+    await alice.tx(workspaceId, [{ type: "page.restore", id: model }]);
+    expect((await list(alice)).data.templates.map((item) => item.id)).toContain(model);
+
+    const database = createDatabaseOps({ parentId: null, position: positionBetween(null, null), titlePropertyName: "Nom", viewName: "Table" });
+    const row = newId();
+    await alice.tx(workspaceId, [...database.ops, { type: "page.create", id: row, parentId: database.databaseId, kind: "page", title: "Ligne", position: positionBetween(null, null) }]);
+    expect((await offer(alice, row)).status).toBe(400);
+  });
+
+  it("makes a page described in full, with its body and a database", { timeout: 15_000 }, async () => {
+    const used = await use(bob, {
+      page: {
+        title: "Suivi clients",
+        icon: "🤝",
+        markdown: "## Comment s'en servir\n\nUne ligne par **client**.",
+        database: {
+          title: "Clients",
+          titleName: "Nom",
+          viewName: "Tous",
+          properties: [
+            { name: "Étape", type: "status", options: [{ name: "Prospect", color: "gray", group: "todo" }, { name: "Client", color: "green", group: "done" }] },
+            { name: "E-mail", type: "email" },
+          ],
+        },
+      },
+    });
+    expect(used.status).toBe(201);
+    const after = await pagesOf(bob);
+    expect(after.find((item) => item.id === used.data.pageId)).toMatchObject({ title: "Suivi clients", icon: "🤝", parentId: null });
+    const database = after.find((item) => item.parentId === used.data.pageId)!;
+    expect(database).toMatchObject({ kind: "database", title: "Clients" });
+    const schema = await bob.request<{ properties: { name: string; type: string; config: { options?: { name: string }[] } }[] }>("GET", `/api/databases/${database.id}/snapshot`);
+    const names = schema.data.properties.map((property) => property.name);
+    expect(names).toEqual(expect.arrayContaining(["Nom", "Étape", "E-mail"]));
+    expect(schema.data.properties.find((property) => property.name === "Étape")!.config.options!.map((option) => option.name)).toEqual(["Prospect", "Client"]);
+    const [stored] = await server.db.select({ text: pageDocs.text }).from(pageDocs).where(eq(pageDocs.pageId, used.data.pageId));
+    expect(stored!.text).toBe("Comment s'en servir\nUne ligne par client.");
+
+    expect((await use(bob, { page: { title: "x", icon: null, markdown: "", database: { title: "", titleName: "Nom", viewName: "T", properties: [{ name: "a", type: "formula" }] } } })).status).toBe(400);
+    expect((await use(mallory, { page: { title: "x", icon: null, markdown: "" } })).status).toBe(404);
+  });
+});

@@ -202,11 +202,17 @@ class Reader {
   }
 
   private list(list: Tokens.List): Block {
+    // A box with nothing after it is not a task for GFM, but it is how Notion writes an empty one, and how a template offers one to fill.
+    const boxes = list.items.map((item) => (item.task ? { checked: Boolean(item.checked) } : emptyBox(item)));
     // A list where some lines have a box is a list of tasks: a line without one is a task to do.
-    if (list.items.some((item) => item.task)) {
+    if (boxes.some(Boolean)) {
       return {
         type: "taskList",
-        content: list.items.map((item) => ({ type: "taskItem", attrs: { checked: Boolean(item.checked) }, content: this.item(item) })),
+        content: list.items.map((item, index) => {
+          const box = boxes[index];
+          const empty = box && !item.task;
+          return { type: "taskItem", attrs: { checked: box?.checked ?? false }, content: empty ? [paragraph([])] : this.item(item) };
+        }),
       };
     }
     const items = list.items.map((item) => ({ type: "listItem", content: this.item(item) }));
@@ -227,6 +233,12 @@ class Reader {
     for (const row of table.rows) rows.push({ type: "tableRow", content: row.map((value) => cell("tableCell", value.tokens)) });
     return [{ type: "table", content: rows }, ...images];
   }
+}
+
+/** The box of a task left empty: an item whose only text is `[ ]` or `[x]`. */
+function emptyBox(item: Tokens.ListItem): { checked: boolean } | null {
+  const box = /^\[([ xX])\]$/.exec(item.text.trim());
+  return box ? { checked: box[1] !== " " } : null;
 }
 
 function mergeTexts(content: Block[]): Block[] {

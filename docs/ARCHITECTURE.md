@@ -368,6 +368,15 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   propre à la copie, qui garde les lignes qu'il montrait : la copie et ses agrégations montrent ce que montrait
   l'original.
   Avec `{ as: "row" }`, un modèle de ligne devient une ligne : même titre, placée en fin de base, numérotée.
+- `templates.ts` : modèles de pages. La galerie offre deux sortes de modèles. Les modèles proposés par
+  l'application (`apps/web/src/shell/builtin-templates.ts`, écrits dans chaque langue) sont décrits par le client :
+  un titre, une icône, un corps en Markdown et, s'il y a lieu, une base et ses propriétés ; le serveur les valide,
+  crée la page, sa base et son corps en une transaction. Les modèles de l'espace sont des pages proposées par
+  qui peut les modifier (`page_templates`, 200 au plus) : elles gardent leurs permissions, et chacun ne voit
+  que celles qu'il peut lire. S'en servir copie la page (`createCopier`, placement `"top"`) avec ses sous-pages
+  et ses bases, en fin de premier niveau, sans « (copie) » dans le titre ; elle est
+  partagée comme une nouvelle page, pas comme le modèle. Une ligne de base a ses propres modèles et ne peut pas être proposée. Un invité ne crée pas de page,
+  donc ne se sert pas des modèles.
 
 ## API et webhooks
 

@@ -1,4 +1,5 @@
 import { MAX_MARKDOWN_BLOCKS, MarkdownLimitError, markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
+import { builtinTemplates } from "../src/shell/builtin-templates";
 import { blocksToDocState, BODY_FRAGMENT } from "@app/shared/ydoc";
 import { getSchema, Node } from "@tiptap/core";
 import CodeBlock from "@tiptap/extension-code-block";
@@ -112,6 +113,15 @@ describe("Markdown into a page", () => {
     expect(root.child(6).attrs.language).toBe("ts");
   });
 
+  it("reads a box with nothing after it as an empty task, as Notion exports one", () => {
+    expect(read("- [ ] \n- [x]\n- [ ] Appeler")).toEqual([
+      { taskList: [{ taskItem: ["paragraph"] }, { taskItem: ["paragraph"] }, { taskItem: [{ paragraph: ["Appeler"] }] }] },
+    ]);
+    expect(markdownToBlocks("- [x]")[0]).toMatchObject({ type: "taskList", content: [{ attrs: { checked: true } }] });
+    // Brackets with something else in them stay text.
+    expect(read("- [a]")).toEqual([{ bulletList: [{ listItem: [{ paragraph: ["[a]"] }] }] }]);
+  });
+
   it("never lets a link run a script, and keeps its text", () => {
     expect(read("[clic](javascript:alert(1)) et [ici](data:text/html,x)")).toEqual([{ paragraph: ["clic et ici"] }]);
     expect(safeHref("/p/abc")).toBe("/p/abc");
@@ -192,5 +202,40 @@ describe("Markdown into a page", () => {
     const list = markdownToBlocks("- point\n".repeat(15_000));
     expect(list[0]!.content).toHaveLength(15_000);
     expect(performance.now() - start).toBeLessThan(3000);
+  });
+});
+
+describe("The templates the application offers", () => {
+  it("are pages the editor reads, in both languages, with their lists and tasks", () => {
+    for (const language of ["fr", "en"] as const) {
+      const templates = builtinTemplates(language);
+      expect(templates.map((template) => template.id)).toEqual(builtinTemplates("fr").map((template) => template.id));
+      for (const template of templates) {
+        const root = asEditorReadsIt(markdownToBlocks(template.page.markdown));
+        expect(root.childCount, template.id).toBeGreaterThan(0);
+        expect(template.title && template.description && template.page.title, template.id).toBeTruthy();
+      }
+      const meeting = read(templates.find((template) => template.id === "meeting")!.page.markdown);
+      expect(JSON.stringify(meeting)).toContain('"taskList"');
+      expect(JSON.stringify(meeting)).toContain('"orderedList"');
+      // An empty task is offered to type into, not left out.
+      expect(read(templates.find((template) => template.id === "todo")!.page.markdown).filter((block) => JSON.stringify(block).includes("taskItem"))).toHaveLength(3);
+    }
+  });
+
+  it("describe databases whose options have names and no duplicates", () => {
+    for (const language of ["fr", "en"] as const) {
+      for (const { id, page } of builtinTemplates(language)) {
+        if (!page.database) continue;
+        const names = page.database.properties.map((property) => property.name);
+        expect(new Set(names).size, id).toBe(names.length);
+        expect(names, id).not.toContain(page.database.titleName);
+        for (const property of page.database.properties) {
+          const options = property.options?.map((option) => option.name) ?? [];
+          expect(new Set(options).size, `${id}: ${property.name}`).toBe(options.length);
+          expect(options.every(Boolean), `${id}: ${property.name}`).toBe(true);
+        }
+      }
+    }
   });
 });

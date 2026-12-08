@@ -328,6 +328,27 @@ export const comments = pgTable(
   (table) => [index("comments_page_idx").on(table.pageId, table.createdAt), index("comments_thread_idx").on(table.threadId)],
 );
 
+// --- Templates ------------------------------------------------------------------
+
+/**
+ * Pages of a workspace offered as templates: using one copies it, with what it contains, as a new
+ * page. The page itself stays where it is, and is read with its own permissions.
+ */
+export const pageTemplates = pgTable(
+  "page_templates",
+  {
+    pageId: uuid("page_id")
+      .primaryKey()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    addedBy: text("added_by").references(() => user.id, { onDelete: "set null" }),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+  },
+  (table) => [index("page_templates_workspace_idx").on(table.workspaceId, table.createdAt)],
+);
+
 // --- Navigation -----------------------------------------------------------------
 
 /** The pages someone keeps at hand at the top of the sidebar, in the order they were added. */

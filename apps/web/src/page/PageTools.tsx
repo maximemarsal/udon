@@ -1,7 +1,7 @@
 import type { Page } from "@app/shared";
 import { copyText } from "../lib/clipboard";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronRight, Copy, Download, FileCode2, FileText, History, Link2, MessageSquare, MoreHorizontal, Printer, Star, Trash2 } from "lucide-react";
+import { Check, ChevronRight, Copy, Download, FileCode2, FileText, History, LayoutTemplate, Link2, MessageSquare, MoreHorizontal, Printer, Star, Trash2 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useState } from "react";
 import { CommentsPanel } from "../collab/CommentsPanel";
@@ -11,7 +11,8 @@ import { plural, t } from "../i18n";
 import { useComments } from "../lib/comments";
 import { useCanEdit } from "../lib/hooks";
 import { setFavorite, useIsFavorite } from "../lib/navigation";
-import { mutate, notify } from "../lib/store";
+import { setTemplate, useIsTemplate } from "../lib/templates";
+import { mutate, notify, useStore } from "../lib/store";
 import { closeComments, openComments, useUi } from "../lib/ui-state";
 import { cx, IconButton, menuItem, panel } from "../ui";
 import { exportPage, printPage } from "./export";
@@ -27,6 +28,8 @@ export function PageTools({ page }: { page: Page }) {
   // Only a page has a body to go back in time on; a database is made of its rows.
   const hasBody = page.kind === "page";
   const favorite = useIsFavorite(page.id);
+  // A page of its own may be offered as a template by those who may change it; a row has its database's templates.
+  const canOffer = useStore((state) => state.workspace?.role !== "guest") && canEdit && !page.databaseId && !page.deletedAt;
 
   return (
     <>
@@ -80,6 +83,7 @@ export function PageTools({ page }: { page: Page }) {
                 <History className="size-4 text-muted" /> {t("Historique")}
               </DropdownMenu.Item>
             )}
+            {canOffer && <TemplateItem pageId={page.id} />}
             <DropdownMenu.Sub>
               <DropdownMenu.SubTrigger className={cx(menuItem, "data-[state=open]:bg-hover")}>
                 <Download className="size-4 text-muted" /> <span className="flex-1">{t("Exporter")}</span>
@@ -127,6 +131,17 @@ export function PageTools({ page }: { page: Page }) {
       </DropdownMenu.Root>
       {hasBody && <HistoryDialog page={page} open={historyOpen} onOpenChange={setHistoryOpen} />}
     </>
+  );
+}
+
+/** Offers the page as a template of the workspace, or no longer. */
+function TemplateItem({ pageId }: { pageId: string }) {
+  const offered = useIsTemplate(pageId);
+  return (
+    <DropdownMenu.Item className={menuItem} onSelect={() => void setTemplate(pageId, !offered)}>
+      <LayoutTemplate className="size-4 text-muted" /> <span className="flex-1">{t("Proposer comme modèle")}</span>
+      {offered && <Check className="size-4 text-accent" />}
+    </DropdownMenu.Item>
   );
 }
 

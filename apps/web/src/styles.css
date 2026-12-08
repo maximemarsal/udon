@@ -214,6 +214,46 @@ textarea:focus-visible,
   }
 }
 
+/* What a template offered by the application holds, drawn in the gallery. */
+.template-preview h2 {
+  margin: 1em 0 0.3em;
+  font-size: 1.25em;
+  font-weight: 600;
+}
+.template-preview h3 {
+  margin: 0.8em 0 0.2em;
+  font-size: 1.1em;
+  font-weight: 600;
+}
+.template-preview p {
+  margin: 0.3em 0;
+}
+.template-preview ul,
+.template-preview ol {
+  margin: 0.2em 0;
+  padding-left: 1.5em;
+}
+.template-preview ul {
+  list-style: disc;
+}
+.template-preview ol {
+  list-style: decimal;
+}
+.template-preview ul.tasks {
+  list-style: none;
+  padding-left: 0.2em;
+}
+.template-preview ul.tasks li {
+  display: flex;
+  gap: 0.5em;
+  align-items: baseline;
+}
+.template-preview blockquote {
+  border-left: 3px solid currentColor;
+  padding-left: 0.9em;
+  margin: 0.4em 0;
+}
+
 /* ------------------------------------------------------------------ page body */
 
 .editor .ProseMirror {

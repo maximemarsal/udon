@@ -154,7 +154,14 @@ async function readableSubtree(trx: DbTx, source: Page, userId: ID, role: Role):
   return found;
 }
 
-export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
+/**
+ * Where a copy goes: beside its original ("Dupliquer"), at the end of its database as a new row made
+ * from a row template, or at the end of the top level as a new page made from a page template.
+ */
+export type Placement = "beside" | "row" | "top";
+
+/** Copies pages with everything inside them; see `copy`. */
+export function createCopier(deps: Deps) {
   const { db, hub } = deps;
 
   /** The body of a page as it is now: what people have open is ahead of what is stored. */
@@ -163,8 +170,10 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     return open ?? (stored ? documentFromState(stored) : null);
   };
 
-  /** With `asRow`, the source is a template, and the copy a new row of its database, made from it. */
-  const copy = async (trx: DbTx, sourceId: ID, userId: ID, rootId: ID, asRow: boolean): Promise<DirectWrite> => {
+  /** With "row", the source is a template, and the copy a new row of its database, made from it. */
+  const copy = async (trx: DbTx, sourceId: ID, userId: ID, rootId: ID, placement: Placement): Promise<DirectWrite> => {
+    const asRow = placement === "row";
+    const atTop = placement === "top";
     const found = await pageAccess(trx, userId, sourceId);
     if (!found || !canRead(found.access)) throw new ApiError(404, "Page introuvable.");
     const source = found.page;
@@ -174,9 +183,11 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     if (isTrashed(await loadChains(trx, source.workspaceId, [source.id]), source.id)) {
       throw new ApiError(400, "Une page dans la corbeille ne peut pas être dupliquée.");
     }
-    // The copy lands next to the original: the person must be allowed to add a page there.
-    const destination = source.parentId ? await pageAccess(trx, userId, source.parentId) : null;
-    if (source.parentId ? !destination || !canWrite(destination.access) : role === "guest") {
+    if (atTop && source.databaseId) throw new ApiError(400, "Une ligne de base ne peut pas servir de modèle de page.");
+    // The copy lands next to the original, or at the top level: the person must be allowed to add a page there.
+    const parentId = atTop ? null : source.parentId;
+    const destination = parentId ? await pageAccess(trx, userId, parentId) : null;
+    if (parentId ? !destination || !canWrite(destination.access) : role === "guest") {
       throw new ApiError(403, "Vous n'avez pas le droit d'ajouter une page à cet endroit.");
     }
 
@@ -256,7 +267,7 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     }
 
     // Positions compare character by character, as everywhere else, whatever the collation.
-    const [following] = asRow
+    const [following] = asRow || atTop
       ? []
       : await trx
           .select({ position: pages.position })
@@ -279,6 +290,15 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
           .orderBy(sql`${pages.position} collate "C" desc`)
           .limit(1)
       : [];
+    // A page made from a template comes last at the top level, as a page added there by hand does.
+    const [lastTop] = atTop
+      ? await trx
+          .select({ position: pages.position })
+          .from(pages)
+          .where(and(eq(pages.workspaceId, source.workspaceId), isNull(pages.parentId)))
+          .orderBy(sql`${pages.position} collate "C" desc`)
+          .limit(1)
+      : [];
 
     for (const { template, ...page } of originals) {
       const isRoot = page.id === source.id;
@@ -289,14 +309,21 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
         // databases inside it stay templates.
         ...(template && !(asRow && isRoot) ? { template } : {}),
         id,
-        parentId: isRoot ? page.parentId : ids.get(page.parentId!)!,
+        parentId: isRoot ? parentId : ids.get(page.parentId!)!,
         databaseId: page.databaseId ? (ids.get(page.databaseId) ?? page.databaseId) : null,
-        title: isRoot && page.title && !asRow ? `${page.title} (copie)` : page.title,
+        title: isRoot && page.title && placement === "beside" ? `${page.title} (copie)` : page.title,
         // A row is shared through its database. Whoever makes the copy may do with it what a copy is
         // for, even of a page they could only read: they decide about it, without anyone else gaining.
-        access: page.databaseId ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
+        // A page made from a template is shared as a new page of the top level is.
+        access: page.databaseId || (isRoot && atTop) ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
         props: repoint(page.props, ids),
-        position: !isRoot ? page.position : asRow ? positionBetween(lastRow?.position ?? null, null) : positionBetween(page.position, following?.position),
+        position: !isRoot
+          ? page.position
+          : asRow
+            ? positionBetween(lastRow?.position ?? null, null)
+            : atTop
+              ? positionBetween(lastTop?.position ?? null, null)
+              : positionBetween(page.position, following?.position),
         createdAt: now,
         createdBy: userId,
         updatedAt: now,
@@ -357,18 +384,27 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     };
   };
 
+  /** Makes the copy and tells everyone concerned; returns the id of the copy and what the author shows at once. */
+  return async (userId: ID, sourceId: ID, placement: Placement) => {
+    const [row] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, sourceId)).limit(1);
+    if (!row) throw new ApiError(404, "Page introuvable.");
+    const rootId = newId();
+    const changes = await commitRecords(db, hub, userId, row.workspaceId, (trx) => copy(trx, sourceId, userId, rootId, placement));
+    // The author shows the copy without waiting for the live channel; rows of copied databases load with them.
+    const shown = (change: Change) => change.id === rootId || change.channel === treeChannel(row.workspaceId);
+    return { pageId: rootId, workspaceId: row.workspaceId, changes: changes.filter(shown) };
+  };
+}
+
+export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
+  const copy = createCopier(deps);
+
   // Copies a page, or a database row, with everything inside it, right after the original. With
   // `{ as: "row" }`, makes a new row of a database from one of its templates, after its last row.
   app.post("/api/pages/:pageId/duplicate", async (c) => {
     const user = await requireUser(deps, c);
-    const sourceId = idParam(c, "pageId");
-    const [row] = await db.select({ workspaceId: pages.workspaceId }).from(pages).where(eq(pages.id, sourceId)).limit(1);
-    if (!row) throw new ApiError(404, "Page introuvable.");
     const asRow = (await c.req.json().catch(() => null))?.as === "row";
-    const rootId = newId();
-    const changes = await commitRecords(db, hub, user.id, row.workspaceId, (trx) => copy(trx, sourceId, user.id, rootId, asRow));
-    // The author shows the copy without waiting for the live channel; rows of copied databases load with them.
-    const shown = (change: Change) => change.id === rootId || change.channel === treeChannel(row.workspaceId);
-    return c.json({ pageId: rootId, changes: changes.filter(shown) });
+    const { pageId, changes } = await copy(user.id, idParam(c, "pageId"), asRow ? "row" : "beside");
+    return c.json({ pageId, changes });
   });
 }

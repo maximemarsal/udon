@@ -131,7 +131,7 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
       secours, appareil de confiance) ; `udon disable-2fa`
 - [x] Favoris, pages récentes (suivies sur tous les appareils), rétroliens
 - [x] Export d'une page (Markdown, HTML ; PDF par la fenêtre d'impression) et impression
-- [ ] Modèles de pages et galerie de modèles
+- [x] Modèles de pages : six modèles proposés (avec leurs bases) et pages de l'espace proposées comme modèles
 - [ ] Réglages de page : pleine largeur, petit texte, police, verrouillage
 - [ ] Rappels sur les dates
 - [ ] Plusieurs espaces par instance, espaces d'équipe
