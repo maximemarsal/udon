@@ -1,4 +1,4 @@
-import type { AccessLevel, ID, Member, Page, PageAccess } from "@app/shared";
+import { canShare, resolveAccess, type AccessLevel, type ID, type Member, type MembersLevel, type Page, type PageAccess } from "@app/shared";
 import { writeClipboard } from "../lib/clipboard";
 import { Link } from "@tanstack/react-router";
 import { Check, ChevronDown, Copy, Globe, Lock, ShieldCheck, UserPlus, Users } from "lucide-react";
@@ -6,11 +6,25 @@ import { DropdownMenu, Popover } from "radix-ui";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { plural, rich, t } from "../i18n";
 import { api } from "../lib/api";
-import { useCanEdit } from "../lib/hooks";
+import { useCanShare } from "../lib/hooks";
 import { mutate, notify, useStore } from "../lib/store";
-import { Avatar, Button, cx, menuItem, panel, TextInput } from "../ui";
+import { Avatar, Button, cx, menuItem, menuItemTall, panel, TextInput } from "../ui";
 
-const levelLabels: Record<AccessLevel, string> = { write: t("Peut modifier"), read: t("Peut lire"), none: t("Aucun accès") };
+const levelLabels: Record<AccessLevel, string> = {
+  full: t("Accès complet"),
+  write: t("Peut modifier"),
+  comment: t("Peut commenter"),
+  read: t("Peut lire"),
+  none: t("Aucun accès"),
+};
+const levelHints: Partial<Record<AccessLevel, string>> = {
+  full: t("Modifier et partager"),
+  write: t("Modifier, sans partager"),
+  comment: t("Lire et commenter"),
+};
+const MEMBER_LEVELS: AccessLevel[] = ["full", "write", "comment", "read", "none"];
+/** A guest never decides who else reaches a page. */
+const GUEST_LEVELS: AccessLevel[] = ["write", "comment", "read", "none"];
 const NO_SHARING: PageAccess = { restricted: false, grants: {}, publicToken: null };
 const MAX_SUGGESTIONS = 6;
 
@@ -23,12 +37,13 @@ function newPublicToken(): string {
 }
 
 /**
- * What the pages above give: who is named there, and whether one of them is restricted.
- * The closest page wins, and nothing above a restricted page counts.
+ * What the pages above give: who is named there, what members get, and whether one of them is
+ * restricted. The closest page wins, and nothing above a restricted page counts.
  */
 function inheritedSharing(pages: Record<ID, Page>, page: Page) {
   const grants = new Map<ID, { level: AccessLevel; from: Page }>();
   let restrictedBy: Page | null = null;
+  let members: { level: MembersLevel; from: Page } | null = null;
   let cursor = page.parentId ? pages[page.parentId] : undefined;
   for (let guard = 0; cursor && guard < 100; guard++) {
     for (const [userId, level] of Object.entries(cursor.access?.grants ?? {})) {
@@ -38,17 +53,17 @@ function inheritedSharing(pages: Record<ID, Page>, page: Page) {
       restrictedBy = cursor;
       break;
     }
+    if (!members && cursor.access?.members) members = { level: cursor.access.members, from: cursor };
     cursor = cursor.parentId ? pages[cursor.parentId] : undefined;
   }
-  return { grants, restrictedBy };
+  return { grants, restrictedBy, members };
 }
 
 /** The "Partager" button of the top bar: who reaches this page, and its public link. */
 export function ShareButton({ page }: { page: Page }) {
-  const canEdit = useCanEdit(page);
-  const role = useStore((state) => state.workspace?.role);
-  // A row is shared through its database; sharing belongs to those who can edit, guests aside.
-  if (page.databaseId || !canEdit || role === "guest") return null;
+  const canShareHere = useCanShare(page);
+  // A row is shared through its database; sharing belongs to those with full access.
+  if (page.databaseId || !canShareHere) return null;
   return (
     <Popover.Root>
       <Popover.Trigger asChild>
@@ -76,7 +91,13 @@ function SharePanel({ page }: { page: Page }) {
   const inherited = useMemo(() => inheritedSharing(pages, page), [pages, page]);
   const admin = isAdmin(workspace.role);
 
-  const update = (next: PageAccess) => mutate([{ type: "page.setAccess", id: page.id, access: next }]);
+  const update = (next: PageAccess) => {
+    // Whoever narrows the page for the others keeps full access to it; administrators always have it.
+    const after = { ...page, access: next };
+    const mine = resolveAccess((id) => (id === page.id ? after : pages[id]), page.id, me.id, workspace.role);
+    const kept = canShare(mine) ? next : { ...next, grants: { ...next.grants, [me.id]: "full" as const } };
+    mutate([{ type: "page.setAccess", id: page.id, access: kept }]);
+  };
 
   const setLevel = (userId: ID, level: AccessLevel | null) => {
     const grants = { ...own.grants };
@@ -85,12 +106,13 @@ function SharePanel({ page }: { page: Page }) {
     update({ ...own, grants });
   };
 
-  const setRestricted = (restricted: boolean) => {
-    const grants = { ...own.grants };
-    // Whoever closes the page to the others stays in; administrators are never locked out anyway.
-    if (restricted && !admin) grants[me.id] = "write";
-    update({ ...own, restricted, grants });
-  };
+  const inheritedMembers = inherited.members?.level ?? "full";
+  const setMembers = (level: AccessLevel) =>
+    update(
+      level === "none"
+        ? { ...own, restricted: true, members: null }
+        : { ...own, restricted: false, members: level === inheritedMembers ? null : level },
+    );
 
   // People named on this page, then those it inherits from the pages above.
   const named = Object.entries(own.grants).map(([userId, level]) => ({ userId, level, from: null as Page | null }));
@@ -98,7 +120,7 @@ function SharePanel({ page }: { page: Page }) {
     ? []
     : [...inherited.grants].filter(([userId]) => !(userId in own.grants)).map(([userId, grant]) => ({ userId, ...grant }));
   const lockedAbove = !own.restricted && inherited.restrictedBy;
-  const source = lockedAbove || fromAbove[0]?.from;
+  const source = lockedAbove || fromAbove[0]?.from || (!own.members && inherited.members?.from);
 
   const search = query.trim().toLowerCase();
   const suggestions = search
@@ -126,7 +148,7 @@ function SharePanel({ page }: { page: Page }) {
                   type="button"
                   className="flex w-full items-center gap-2.5 rounded px-1 py-1.5 text-left hover:bg-hover"
                   onClick={() => {
-                    setLevel(member.userId, member.role === "guest" ? "read" : "write");
+                    setLevel(member.userId, member.role === "guest" ? "read" : "full");
                     setQuery("");
                   }}
                 >
@@ -159,10 +181,10 @@ function SharePanel({ page }: { page: Page }) {
         >
           <LevelMenu
             label={t("Accès des membres")}
-            value={own.restricted || lockedAbove ? "none" : "write"}
-            options={["write", "none"]}
+            value={own.restricted || lockedAbove ? "none" : (own.members ?? inheritedMembers)}
+            options={MEMBER_LEVELS}
             disabled={Boolean(lockedAbove)}
-            onChange={(level) => setRestricted(level === "none")}
+            onChange={setMembers}
           />
         </Row>
         <Row icon={<ShieldCheck className="size-4" />} title={t("Propriétaires et administrateurs")}>
@@ -178,7 +200,7 @@ function SharePanel({ page }: { page: Page }) {
               <LevelMenu
                 label={t("Accès de {name}", { name: member?.name ?? t("cette personne") })}
                 value={level}
-                options={["write", "read", "none"]}
+                options={member?.role === "guest" ? GUEST_LEVELS : MEMBER_LEVELS}
                 disabled={self}
                 onChange={(next) => setLevel(userId, next)}
                 onRemove={from ? undefined : () => setLevel(userId, null)}
@@ -456,8 +478,11 @@ function LevelMenu({
         <DropdownMenu.Content align="end" sideOffset={4} className={cx(panel, "w-52 p-1")}>
           {hint && <div className="px-2 pb-1 pt-1.5 text-xs text-faint">{hint}</div>}
           {options.map((level) => (
-            <DropdownMenu.Item key={level} className={menuItem} onSelect={() => onChange(level)}>
-              <span className="flex-1">{levelLabels[level]}</span>
+            <DropdownMenu.Item key={level} className={levelHints[level] ? menuItemTall : menuItem} onSelect={() => onChange(level)}>
+              <span className="flex-1">
+                <span className="block">{levelLabels[level]}</span>
+                {levelHints[level] && <span className="block text-xs text-faint">{levelHints[level]}</span>}
+              </span>
               {level === value && <Check className="size-4 text-muted" />}
             </DropdownMenu.Item>
           ))}

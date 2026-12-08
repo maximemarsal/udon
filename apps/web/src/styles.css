@@ -462,16 +462,7 @@ textarea:focus-visible,
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
-.editor [data-comment] {
-  background: color-mix(in srgb, var(--comment-mark) 26%, transparent);
-  border-bottom: 2px solid color-mix(in srgb, var(--comment-mark) 75%, transparent);
-  cursor: pointer;
-}
-.editor.is-visitor [data-comment] {
-  background: none;
-  border-bottom: 0;
-  cursor: inherit;
-}
+/* Text under discussion: highlighted only while the discussion is open, see OpenComments in Editor.tsx. */
 .editor .held-selection {
   background: color-mix(in srgb, var(--accent) 28%, transparent);
 }

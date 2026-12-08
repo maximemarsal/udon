@@ -11,7 +11,7 @@ import {
   VIEW_TYPES,
 } from "./types";
 
-const ACCESS_LEVELS = ["none", "read", "write"] as const;
+const ACCESS_LEVELS = ["none", "read", "comment", "write", "full"] as const;
 
 const id = z.uuid();
 const position = z.string().max(200).refine(isPosition, "Position invalide.");
@@ -121,6 +121,7 @@ const viewConfigPatch = patchOf(viewConfigShape);
 
 const pageAccess = z.object({
   restricted: z.boolean(),
+  members: z.enum(["read", "comment", "write", "full"]).nullable().optional(),
   grants: z.record(z.string().min(1).max(64), z.enum(ACCESS_LEVELS)).refine((grants) => Object.keys(grants).length <= 500),
   publicToken: z.string().min(16).max(128).nullable().optional(),
 });

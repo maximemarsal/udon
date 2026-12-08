@@ -1,4 +1,4 @@
-import { resolveAccess, type Change, type EffectiveAccess, type ID, type Page, type PageAccess, type Role } from "@app/shared";
+import { canRead, resolveAccess, type Change, type EffectiveAccess, type ID, type Page, type PageAccess, type Role } from "@app/shared";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db, DbTx } from "./db";
 import { members, pages } from "./db/schema";
@@ -14,16 +14,10 @@ import { toPage } from "./mapping";
  */
 export type Access = EffectiveAccess;
 
-const roleAccess: Record<Role, Access> = { owner: "admin", admin: "admin", member: "write", guest: "read" };
+const roleAccess: Record<Role, Access> = { owner: "admin", admin: "admin", member: "full", guest: "read" };
 const ROLES = new Set<string>(["owner", "admin", "member", "guest"]);
 
-export function canRead(access: Access): boolean {
-  return access !== "none";
-}
-
-export function canWrite(access: Access): boolean {
-  return access === "write" || access === "admin";
-}
+export { canComment, canRead, canShare, canWrite } from "@app/shared";
 
 export function isAdmin(role: Role | null): boolean {
   return role === "owner" || role === "admin";

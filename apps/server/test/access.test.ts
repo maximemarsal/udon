@@ -149,7 +149,7 @@ class Client {
       provider.on("authenticationFailed", () => resolve(false));
     });
     const text = document.getText("probe");
-    return { document, text, synced, close: () => { provider.destroy(); socket.destroy(); } };
+    return { document, text, synced, provider, close: () => { provider.destroy(); socket.destroy(); } };
   }
 }
 
@@ -318,6 +318,7 @@ describe("live channels", () => {
     const tree = treeChannel(workspaceId);
     const lives = { bob: await bob.live([tree, databaseChannel(vault)]), carol: await carol.live([tree]), gina: await gina.live([tree]) };
     const rename = (id: string, title: string): Op => ({ type: "page.update", id, patch: { title } });
+    const start = (await alice.request<{ seq: number }>("GET", `/api/workspaces/${workspaceId}/snapshot`)).data.seq;
     await alice.tx([rename(secret, "Secret !"), rename(secretChild, "Sous-page secrète !"), rename(vault, "Coffre !"), rename(vaultRow, "Ligne !")]);
     await alice.tx([rename(open, "Ouvert !"), rename(shared, "Partagé !")]);
 
@@ -327,16 +328,23 @@ describe("live channels", () => {
     expect(lives.gina.ids()).toEqual(new Set([shared]));
     for (const live of Object.values(lives)) live.close();
 
-    // The journal holds everything since the beginning: a reconnection must not hand it over.
+    // The journal holds every page: a reconnection must not hand over those the person may not read.
     const hidden = [secret, secretChild, vault];
-    const carolCatchUp = await carol.live([tree], 0);
-    expect(carolCatchUp.ids().has(open)).toBe(true);
+    const carolCatchUp = await carol.live([tree], start);
+    expect(carolCatchUp.ids()).toEqual(new Set([open, shared]));
     for (const id of hidden) expect(carolCatchUp.ids().has(id)).toBe(false);
-    const ginaCatchUp = await gina.live([tree], 0);
-    expect([...ginaCatchUp.ids()].sort()).toEqual([shared, sharedChild].sort());
+    const ginaCatchUp = await gina.live([tree], start);
+    expect([...ginaCatchUp.ids()]).toEqual([shared]);
     expect(JSON.stringify(carolCatchUp.received)).not.toContain("Secret");
     carolCatchUp.close();
     ginaCatchUp.close();
+
+    // From before the sharing was set, the journal cannot say what it opened or closed: the tab loads its data again.
+    const fromTheStart = await gina.live([tree], 0);
+    await until(() => fromTheStart.resyncs.length > 0);
+    expect(fromTheStart.resyncs[0]).toEqual([tree]);
+    expect(fromTheStart.received).toEqual([]);
+    fromTheStart.close();
   });
 
   it("opens the text of a page only to its readers, and lets only its editors write", async () => {
@@ -418,16 +426,21 @@ describe("writing", () => {
   });
 
   it("checks the sharing settings themselves", async () => {
-    // Bob edits the restricted page, so he may share it, but not lock himself out…
+    // Bob edits the restricted page, but deciding who else sees it takes full access…
+    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "write", [carol.userId]: "read" } })])).toBe(403);
+    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "write" }, publicToken: "b".repeat(43) })])).toBe(403);
+    expect(await status(alice, [access(secret, { restricted: true, grants: { [bob.userId]: "full" } })])).toBe(200);
+    // …which still does not let him lock himself out…
     expect(await status(bob, [access(secret, { restricted: true, grants: { [carol.userId]: "read" } })])).toBe(400);
-    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "read" } })])).toBe(400);
+    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "write" } })])).toBe(400);
     // …nor name someone who is not in the workspace, nor publish with a guessable link.
-    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "write", [mallory.userId]: "read" } })])).toBe(400);
+    expect(await status(bob, [access(secret, { restricted: true, grants: { [bob.userId]: "full", [mallory.userId]: "read" } })])).toBe(400);
     expect(await status(alice, [access(open, { publicToken: "court" })])).toBe(400);
-    const token = "t".repeat(40);
+    expect(await status(alice, [access(open, { publicToken: "a".repeat(40) + "!!!" })])).toBe(400);
+    const token = "t".repeat(43);
     expect(await status(alice, [access(open, { publicToken: token })])).toBe(200);
     expect(await status(alice, [access(shared, { grants: { [gina.userId]: "write" }, publicToken: token })])).toBe(409);
-    expect(await status(alice, [access(vault, { publicToken: "v".repeat(40) })])).toBe(400);
+    expect(await status(alice, [access(vault, { publicToken: "v".repeat(43) })])).toBe(400);
     expect(await status(alice, [access(vaultRow, { grants: { [carol.userId]: "read" } })])).toBe(400);
     expect(await status(alice, [access(open, null)])).toBe(200);
     // An administrator may leave themselves out: they keep access whatever the settings.
@@ -443,6 +456,76 @@ describe("writing", () => {
     const stolen = await carol.tx([{ type: "page.update", id: open, patch: { title: "Ouvert" } }], txId);
     expect(stolen.status).toBe(409);
     expect(JSON.stringify(stolen.data)).not.toContain("Secret");
+  });
+});
+
+describe("levels of access", () => {
+  const status = async (person: Client, ops: Op[]) => (await person.tx(ops)).status;
+  const rename = (id: string): Op => ({ type: "page.update", id, patch: { title: "Renommé" } });
+  const wiki = newId();
+  const notes = newId();
+  const comment = (client: Client, pageId: string, body = "Une remarque") =>
+    client.request<{ comment: { id: string } }>("POST", `/api/pages/${pageId}/comments`, { body });
+  const resolve = (client: Client, commentId: string) => client.request("POST", `/api/comments/${commentId}/resolve`, { resolved: true });
+
+  it("lets each person read, comment, edit or share, as the page says", async () => {
+    expect(await status(alice, [page(wiki, null, "Wiki"), page(notes, wiki, "Notes")])).toBe(200);
+
+    // Every member may read the wiki, nothing more.
+    expect(await status(alice, [access(wiki, { members: "read" })])).toBe(200);
+    expect(await status(carol, [rename(notes)])).toBe(403);
+    expect((await comment(bob, notes)).status).toBe(403);
+
+    // Bob may also comment; Carol may also edit, without deciding who sees the page.
+    expect(await status(alice, [access(wiki, { members: "read", grants: { [bob.userId]: "comment", [carol.userId]: "write" } })])).toBe(200);
+    const asked = await comment(bob, notes);
+    expect(asked.status).toBe(200);
+    expect(await status(bob, [rename(notes)])).toBe(403);
+    expect(await status(carol, [rename(notes)])).toBe(200);
+    expect(await status(carol, [access(notes, { restricted: true, grants: { [carol.userId]: "write" } })])).toBe(403);
+    // Moving the notes out of the wiki would show them to everyone: that is sharing too.
+    expect(await status(carol, [{ type: "page.move", id: notes, parentId: null, position: "a0" }])).toBe(403);
+    expect(await status(carol, [{ type: "page.move", id: notes, parentId: wiki, position: "a1" }])).toBe(200);
+
+    // A discussion is closed by those who edit the page or took part in it.
+    const started = await comment(alice, notes, "À relire");
+    expect((await resolve(bob, started.data.comment.id)).status).toBe(403);
+    expect((await resolve(bob, asked.data.comment.id)).status).toBe(200);
+    expect((await resolve(carol, started.data.comment.id)).status).toBe(200);
+
+    // Full access is what sharing takes.
+    expect(await status(alice, [access(wiki, { members: "full" })])).toBe(200);
+    // Carol has it now, through every member: lowering everyone would lower her too.
+    expect(await status(carol, [access(notes, { members: "write" })])).toBe(400);
+    expect(await status(carol, [access(notes, { members: "read", grants: { [carol.userId]: "full" } })])).toBe(200);
+    expect(await status(bob, [rename(notes)])).toBe(403);
+    expect((await comment(bob, notes)).status).toBe(403);
+    expect(await status(alice, [access(notes, null), access(wiki, null), { type: "page.trash", id: wiki }])).toBe(200);
+  });
+
+  it("lets nobody remove for others what they cannot edit, hidden inside a page they can", async () => {
+    const [folder, hr, notes] = [newId(), newId(), newId()];
+    expect(await status(alice, [page(folder, null, "Équipe"), page(hr, folder, "Salaires"), page(notes, folder, "Notes")])).toBe(200);
+    expect(await status(alice, [access(hr, { restricted: true, grants: { [bob.userId]: "write" } })])).toBe(200);
+    // Carol edits the folder but does not even know the salaries are there.
+    for (const op of ["page.trash", "page.delete"] as const) expect(await status(carol, [{ type: op, id: folder }])).toBe(403);
+    expect(await status(carol, [{ type: "page.trash", id: notes }])).toBe(200);
+    // Bob may edit everything inside: he may put it all in the trash, then delete it.
+    expect(await status(bob, [{ type: "page.trash", id: folder }])).toBe(200);
+    expect(await status(bob, [{ type: "page.delete", id: folder }])).toBe(200);
+  });
+
+  it("never lets a guest decide who sees a page, not even by moving it", async () => {
+    const [area, inner, lobby] = [newId(), newId(), newId()];
+    expect(await status(alice, [page(area, null, "Dossier client"), page(inner, area, "Plans"), page(lobby, null, "Accueil")])).toBe(200);
+    expect(await status(alice, [access(area, { restricted: true, grants: { [gina.userId]: "full" } }), access(lobby, { grants: { [gina.userId]: "write" } })])).toBe(200);
+    // Full access given to a guest is editing.
+    expect(await status(gina, [rename(inner)])).toBe(200);
+    expect(await status(gina, [access(inner, { grants: { [carol.userId]: "read" } })])).toBe(403);
+    // Out of the restricted area, the plans would be open to every member.
+    expect(await status(gina, [{ type: "page.move", id: inner, parentId: lobby, position: "a0" }])).toBe(403);
+    expect(await status(gina, [{ type: "page.move", id: inner, parentId: area, position: "a1" }])).toBe(200);
+    expect(await status(alice, [{ type: "page.trash", id: area }, { type: "page.trash", id: lobby }])).toBe(200);
   });
 });
 
@@ -541,13 +624,16 @@ describe("invitations", () => {
     const first = new Client("first");
     const second = new Client("second");
     expect((await first.signUp(single.data.token)).status).toBe(200);
-    expect((await second.signUp(single.data.token)).status).toBe(200);
+    // The first account claims the link: no second one is created with it.
+    expect((await second.signUp(single.data.token)).status).toBe(403);
+    expect((await first.request("GET", `/api/invites/${single.data.token}`)).status).toBe(200);
+    expect((await mallory.request("POST", `/api/invites/${single.data.token}/accept`)).status).toBe(404);
     expect((await first.request("POST", `/api/invites/${single.data.token}/accept`)).status).toBe(200);
-    expect((await second.request("POST", `/api/invites/${single.data.token}/accept`)).status).toBe(404);
+    expect((await first.request("POST", `/api/invites/${single.data.token}/accept`)).status).toBe(404);
     expect((await anonymous.request("GET", `/api/invites/${single.data.token}`)).status).toBe(404);
     expect((await new Client("third").signUp(single.data.token)).status).toBe(403);
     expect([...(await first.sees())]).toEqual([open]);
-    expect((await second.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).status).toBe(404);
+    expect((await mallory.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).status).toBe(404);
 
     const listed = async () => (await alice.request<{ invites: { token: string; role: string }[] }>("GET", url())).data.invites.map((invite) => invite.token);
     expect(await listed()).toContain(memberInvite);
@@ -618,6 +704,14 @@ describe("members", () => {
     expect(Object.keys(row!.access!.grants)).not.toContain(carol.userId);
     expect((await gina.request("DELETE", member(gina.userId))).status).toBe(200); // anyone may leave
     expect((await gina.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).status).toBe(404);
+
+    // A tab of hers that was away comes back to channels closed to her: it is told to load them
+    // again, which is how it finds out they are gone.
+    const back = await carol.live([treeChannel(workspaceId), databaseChannel(vault)], 0);
+    await until(() => back.resyncs.length > 0);
+    expect(back.allowed).toEqual([]);
+    expect(back.resyncs[0]).toEqual([treeChannel(workspaceId), databaseChannel(vault)]);
+    back.close();
   });
 });
 
@@ -654,6 +748,22 @@ describe("public link", () => {
     reader.text.insert(0, "vandale ");
     await pause(300);
     expect(author.text.toString()).toBe("nos tarifs");
+
+    // Who has the page open is for the people of the workspace, not for whoever holds the link,
+    // whether they were there first or came after.
+    const colleague = bob.collab(published);
+    expect(await colleague.synced).toBe(true);
+    author.provider.setAwarenessField("user", { name: "alice", color: "#112233" });
+    const late = visitor.collab(published, `public:${token}`);
+    expect(await late.synced).toBe(true);
+    const others = (connection: { provider: HocuspocusProvider }) =>
+      [...connection.provider.awareness!.getStates()].filter(([clientId, state]) => clientId !== connection.provider.awareness!.clientID && state.user);
+    await until(() => others(colleague).length > 0);
+    await pause(200);
+    expect(others(reader)).toEqual([]);
+    expect(others(late)).toEqual([]);
+    colleague.close();
+    late.close();
 
     // The link is for that page alone.
     for (const other of [child, secret, open]) {

@@ -244,11 +244,23 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 
 - Un rôle par espace : propriétaire, administrateur, membre, invité. Propriétaires et administrateurs
   ont toujours tous les droits.
-- Chaque page peut restreindre ou élargir ce que donne le rôle (`pages.access`) : niveau pour les membres,
-  personnes nommées, lien public en lecture. Une page sans réglage hérite de son parent.
-- Un invité ne voit que les pages partagées avec lui, et ce qu'elles contiennent. Il ne peut pas changer
-  un partage, ni directement ni en déplaçant dans une base une page qui a ses propres réglages (une ligne
-  n'en a pas : elle est partagée par sa base).
+- Cinq niveaux, du plus faible au plus fort : aucun accès, lecture, commentaire, modification, accès complet
+  (`AccessLevel`). L'accès complet ajoute à la modification le droit de décider qui voit la page. Le code
+  passe par `canRead`, `canComment`, `canWrite`, `canShare` : il ne compare jamais des niveaux à la main.
+- Chaque page peut restreindre ou élargir ce que donne le rôle (`pages.access`) : niveau pour les membres
+  (`members`), personnes nommées (`grants`), lien public en lecture. Une page sans réglage hérite de son parent ;
+  sans aucun réglage, un membre a l'accès complet et un invité rien. Un invité nommé avec l'accès complet
+  est ramené à la modification.
+- Changer le partage d'une page demande l'accès complet. Le déplacer aussi, quand le déplacement change
+  la page qui décide de son partage (`sharingSource`) : sinon pouvoir modifier suffirait pour ouvrir une page
+  à tous. Personne ne peut se retirer à lui-même l'accès complet ; l'interface s'ajoute d'office quand un
+  réglage le lui retirerait. Mettre à la corbeille ou supprimer une page demande de pouvoir modifier chacune
+  des pages partagées à part qu'elle contient. Un invité ne change jamais un partage, ni directement ni en
+  déplaçant dans une base une page qui a ses propres réglages (une ligne n'en a pas : elle est partagée par
+  sa base).
+- Une invitation à usage unique est réservée au compte créé avec elle (`invites.claimed_by`). Promouvoir un
+  invité retire les droits nommés qui ne lui donnent plus rien de plus que son nouveau rôle ; un administrateur
+  rétrogradé perd les invitations qu'il avait créées.
 - Rien n'est mis en cache : chaque décision relit la chaîne des parents dans la transaction en cours.
   Déplacer une page ou changer son partage prend donc effet immédiatement.
 - L'instantané de l'espace, les canaux temps réel, la recherche, les commentaires, les notifications,
@@ -257,8 +269,15 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   les réévaluations d'un espace passent l'une après l'autre, celles qui attendent sont fusionnées, et seules
   les personnes que le changement peut toucher rechargent leur arbre (`AccessScope`). Une page mise à la
   corbeille ou supprimée coupe aussi les lecteurs de ses liens publics et de son corps ; une page déplacée
-  (peut-être sous une page de la corbeille) fait revérifier ses liens publics.
-- Lien public : jeton d'au moins 32 caractères, unique et indexé (`pages_public_token_idx`), lecture seule,
+  fait revérifier ses liens publics.
+- Chaque changement d'accès marque l'espace (`workspaces.access_seq`, pris dans la séquence du journal).
+  Un client qui rattrape son retard depuis avant cette marque recharge tout, plutôt que de rejouer un journal
+  filtré par des droits qui ont changé entre-temps ; de même pour un canal que le serveur lui refuse. Un
+  abonnement ou une connexion d'édition qui s'ouvre pendant une réévaluation est revérifié (`hub.accessEpoch`),
+  et un changement de rôle s'applique aux connexions ouvertes avant la réponse.
+- Le lecteur anonyme d'un lien public ne reçoit pas la présence des autres (noms, curseurs) : le serveur
+  retire ces messages de ce qu'il lui envoie.
+- Lien public : jeton aléatoire de 43 caractères (256 bits), unique et indexé (`pages_public_token_idx`), lecture seule,
   sans compte ; la page est servie par `GET /api/public/:token`.
 - Invitations : par rôle, ou limitées à une page (invité) ; révocables, à usage unique en option, valables 7 jours.
 
@@ -266,6 +285,10 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 
 `apps/server/src/features/` regroupe ce qui n'est pas une opération du réducteur :
 
+- Corbeille : une page mise à la corbeille y emporte tout ce qu'elle contient. Rien ne peut être créé ni déplacé
+  sous une page de la corbeille, à quelque hauteur qu'elle soit, et une page ne peut pas revenir seule sous une
+  page qui y est encore : elle n'apparaîtrait nulle part. Restaurée depuis la corbeille, elle revient donc à la
+  racine ; une ligne revient avec sa base. La suppression définitive n'efface pas encore les fichiers téléversés.
 - `files.ts` : téléversement, service des fichiers avec contrôle d'accès. Le contenu va sur le disque
   (`DATA_DIR/files`) ou dans un bucket S3 (`storage.ts`, `S3_BUCKET`) : la signature AWS v4 y est écrite à la
   main (une centaine de lignes, vérifiée sur les valeurs de test publiées par AWS) plutôt que d'ajouter le SDK.
@@ -277,20 +300,35 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   public est atteint : l'adresse est vérifiée au moment d'ouvrir la connexion (et à chaque redirection),
   ce qui ferme aussi la porte à un nom qui changerait d'adresse entre la vérification et la requête.
 - `search.ts` : recherche dans les titres et le texte des pages (projection du texte des documents Yjs),
-  insensible à la casse et aux accents, filtrée par les permissions. Les candidats sont lus par paquets dans
+  insensible à la casse et aux accents des alphabets latin, grec et cyrillique, filtrée par les permissions.
+  La base replie le texte avec la fonction SQL `app_fold` (migration `0011`), générée depuis `foldText` du
+  navigateur pour donner lettre pour lettre le même résultat ; des index trigrammes (`pg_trgm`) sur
+  `app_fold(title)` et `app_fold(text)` évitent de relire toutes les pages à chaque frappe, et la boîte de
+  recherche annule la requête précédente. Les candidats sont lus par paquets dans
   un ordre fixe (titres d'abord) jusqu'à avoir assez de pages lisibles : un invité trouve ses pages même
   au milieu de centaines d'autres. Seul l'extrait autour du mot trouvé quitte la base, pas le texte des
   pages parcourues. La corbeille est lue de la même façon.
 - `comments.ts`, `notifications.ts` : fils de discussion par page ou par passage de texte, réponses,
   résolution ; boîte de réception. Les événements temps réel ne transportent aucun contenu : le client recharge.
+  Commenter demande le niveau commentaire ; résoudre, de pouvoir modifier la page ou d'avoir écrit dans le fil.
   Un commentaire peut mentionner une personne (`comments.mentions`) : elle reçoit une notification, à condition
-  de pouvoir lire la page. Supprimer un commentaire retire les notifications qu'il avait envoyées.
+  de pouvoir lire la page. Modifier un commentaire met à jour les extraits, prévient les personnes ajoutées et
+  retire la notification de celles qui ne sont plus nommées ; le supprimer retire celles qu'il avait envoyées.
+  Réponses et notifications sont liées à leur commentaire par des clés étrangères (`ON DELETE CASCADE`). La boîte
+  de réception est lue par paquets jusqu'à 100 notifications lisibles, et le compteur ne compte que celles-là.
+  Les notifications lues sont effacées après 90 jours, les autres après un an (`purgeNotifications`).
 - `history.ts` : versions d'une page (état Yjs), aperçu et restauration ; une sauvegarde est prise avant de restaurer.
-  Chaque version garde la liste des personnes qui ont écrit depuis la précédente.
+  Une version garde l'état qu'une sauvegarde va remplacer, au plus toutes les 10 minutes : ce qui était écrit
+  juste avant une erreur (une page vidée par mégarde) se retrouve toujours. Chaque version garde la liste des
+  personnes qui ont écrit depuis la précédente. Les versions s'espacent avec l'âge : toutes celles du dernier
+  jour, la dernière de chaque heure pendant une semaine, la dernière de chaque jour pendant trois mois.
 - `duplicate.ts` : copie d'une page avec ses sous-pages, ses bases, leurs lignes et les corps de page, en une
   transaction. Tout ce qui nomme un enregistrement copié (relations, liens, blocs) pointe vers sa copie ; ce qui
-  nomme l'extérieur continue d'y mener. Seul ce que la personne peut lire est copié. Une page restreinte reste
-  privée à qui la copie ; les autres héritent de l'endroit où la copie arrive ; un lien public n'est jamais copié.
+  nomme l'extérieur continue d'y mener. Seul ce que la personne peut lire est copié. La copie est
+  partagée comme l'original, dont les réglages sont copiés sauf le lien public ; qui n'avait pas l'accès complet
+  à l'original le reçoit sur sa copie. Le reflet d'une relation restée hors de la copie devient une relation
+  propre à la copie, qui garde les lignes qu'il montrait : la copie et ses agrégations montrent ce que montrait
+  l'original.
   Avec `{ as: "row" }`, un modèle de ligne devient une ligne : même titre, placée en fin de base, numérotée.
 
 ## Base de données et déploiement

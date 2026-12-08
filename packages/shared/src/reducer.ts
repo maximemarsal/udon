@@ -179,6 +179,30 @@ function assertNoCycle(records: Records, pageId: ID, newParentId: ID | null): vo
   }
 }
 
+/**
+ * The nearest page above `id` that is in the trash, or `null`. Everything under a page in the trash
+ * is in the trash with it. A chain that leaves the pages known stops there.
+ */
+export function trashedAbove(pages: Record<ID, Page | undefined>, id: ID): Page | null {
+  let cursor = pages[id]?.parentId ?? null;
+  for (let guard = 0; cursor !== null && guard < 10_000; guard++) {
+    const page = pages[cursor];
+    if (!page) return null;
+    if (page.deletedAt) return page;
+    cursor = page.parentId;
+  }
+  return null;
+}
+
+/** Whether a page is in the trash, by itself or through a page above it. */
+export function isInTrash(pages: Record<ID, Page | undefined>, id: ID): boolean {
+  return Boolean(pages[id]?.deletedAt) || trashedAbove(pages, id) !== null;
+}
+
+function assertLiveParent(records: Records, parentId: ID): void {
+  if (isInTrash(records.pages, parentId)) throw new OpError("invalid", "a page in the trash takes no new pages");
+}
+
 function defaultConfigFor(type: Property["type"]): PropertyConfig {
   return requireDef(type).defaultConfig();
 }
@@ -204,6 +228,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       let databaseId: ID | null = null;
       if (op.parentId !== null) {
         const parent = getPage(records, op.parentId, ctx);
+        assertLiveParent(records, parent.id);
         if (parent.kind === "database") {
           if (op.kind !== "page") throw new OpError("invalid", "a database row must be a page, not a database");
           databaseId = parent.id;
@@ -258,6 +283,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       if (op.parentId !== null) {
         const parent = getPage(records, op.parentId, ctx);
         assertNoCycle(records, page.id, op.parentId);
+        assertLiveParent(records, parent.id);
         if (parent.kind === "database") {
           if (page.kind === "database") throw new OpError("invalid", "a database cannot be a row of another database");
           databaseId = parent.id;
@@ -283,6 +309,8 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
     case "page.restore": {
       const page = getPage(records, op.id, ctx);
       if (!page.deletedAt) return records;
+      // Back under a page still in the trash, it would show nowhere: neither in the tree nor in the trash.
+      if (trashedAbove(records.pages, page.id)) throw new OpError("invalid", "a page inside a page in the trash comes back with it, or moved elsewhere");
       return putPage(records, { ...touch(page, ctx), deletedAt: null });
     }
 
@@ -295,8 +323,11 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
     case "page.setAccess": {
       const page = getPage(records, op.id, ctx);
       if (page.databaseId) throw new OpError("invalid", "a database row is shared through its database");
-      const access = op.access && (op.access.restricted || Object.keys(op.access.grants).length > 0 || op.access.publicToken)
-        ? { restricted: op.access.restricted, grants: op.access.grants, publicToken: op.access.publicToken ?? null }
+      const given = op.access;
+      // Members are given a level only where the page is open to them.
+      const members = given && !given.restricted ? (given.members ?? null) : null;
+      const access = given && (given.restricted || members || Object.keys(given.grants).length > 0 || given.publicToken)
+        ? { restricted: given.restricted, members, grants: given.grants, publicToken: given.publicToken ?? null }
         : null;
       return putPage(records, { ...touch(page, ctx), access });
     }
@@ -518,12 +549,18 @@ export function referencedIds(op: Op): {
   switch (op.type) {
     case "page.create":
       refs.pages.push(op.id);
-      if (op.parentId) refs.pages.push(op.parentId);
+      if (op.parentId) {
+        refs.pages.push(op.parentId);
+        refs.ancestorsOf.push(op.parentId);
+      }
       if (op.props) refs.properties.push(...Object.keys(op.props));
+      break;
+    case "page.restore":
+      refs.pages.push(op.id);
+      refs.ancestorsOf.push(op.id);
       break;
     case "page.update":
     case "page.trash":
-    case "page.restore":
     case "page.delete":
     case "page.setAccess":
       refs.pages.push(op.id);

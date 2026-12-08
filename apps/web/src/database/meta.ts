@@ -9,6 +9,7 @@ import {
   newId,
   nextValueContext,
   positionBetween,
+  canWrite,
   resolveAccess,
   toJsDate,
   viewColumns,
@@ -376,7 +377,7 @@ export function linkDatabase(databaseId: ID): ID | null {
   const { records, user, workspace } = useStore.getState();
   if (!user || !workspace) return null;
   const access = resolveAccess((id) => records.pages[id], databaseId, user.id, workspace.role);
-  if (access !== "write" && access !== "admin") return null;
+  if (!canWrite(access)) return null;
   const linkId = newId();
   const created = mutate([{ type: "view.create", id: newId(), databaseId, linkId, name: viewMeta.table.label, viewType: "table", position: positionBetween(null, null) }]);
   return created ? linkId : null;

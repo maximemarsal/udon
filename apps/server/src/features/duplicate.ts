@@ -18,7 +18,7 @@ import type { DbTx } from "../db";
 import { pageDocs, pages, properties, views } from "../db/schema";
 import { ApiError } from "../errors";
 import { toPage, toProperty, toView } from "../mapping";
-import { accessOf, canRead, canWrite, isAdmin, isTrashed, loadChains, memberRole, pageAccess } from "../permissions";
+import { accessOf, canRead, canShare, canWrite, isAdmin, isTrashed, loadChains, memberRole, pageAccess } from "../permissions";
 import { commitRecords, type DirectWrite } from "../store";
 import { idParam, requireUser } from "./http";
 import { bodyText, copyOfBody, documentFromState, eachBodyNode } from "./text";
@@ -101,9 +101,21 @@ function linkedBlocks(bodies: Iterable<Y.Doc>): { databaseId: ID; linkId: ID }[]
   return found;
 }
 
-/** A restricted page stays private to whoever copies it; anything else inherits from where the copy lands. */
-function accessOfCopy(access: PageAccess | null, userId: ID): PageAccess | null {
-  return access?.restricted ? { restricted: true, grants: { [userId]: "write" }, publicToken: null } : null;
+/**
+ * A copy is shared as its original is: it lands beside it, under the same pages, so the same people
+ * reach it, and nobody kept out of the original finds the copy open to them. Only the public link
+ * stays with the original: publishing the copy is a choice of its own.
+ */
+function accessOfCopy(access: PageAccess | null): PageAccess | null {
+  if (!access) return null;
+  const { publicToken: _link, ...settings } = access;
+  return { ...settings, grants: { ...settings.grants }, publicToken: null };
+}
+
+/** Settings that give `userId` full access, the rest as it was. */
+function withOwner(access: PageAccess | null, userId: ID): PageAccess {
+  const base = access ?? { restricted: false, grants: {}, publicToken: null };
+  return { ...base, grants: { ...base.grants, [userId]: "full" } };
 }
 
 /** The page and everything inside it that is not in the trash and that the person may read. */
@@ -177,19 +189,24 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     // Schema and views of every database inside the copy. A row copied alone stays in its database.
     const databaseIds = originals.filter((page) => page.kind === "database").map((page) => page.id);
     const schema: Property[] = [];
+    // Mirrors of a relation that stays outside, by the id of that relation. Read from the outside, they
+    // would show nothing in the copy: nothing there points at its rows. They become relations of their
+    // own instead, holding the rows they showed: the copy shows what the original did, its rollups too.
+    const frozen = new Map<ID, ID>();
     if (databaseIds.length > 0) {
       const rows = await trx.select().from(properties).where(inArray(properties.databaseId, databaseIds));
       for (const row of rows) {
         const property = toProperty(row);
-        // The mirror of a relation that stays outside would only ever show the rows of the original.
-        if (typeof property.config.reverseOf === "string" && !rows.some((other) => other.id === property.config.reverseOf)) continue;
+        const { reverseOf } = property.config;
+        if (typeof reverseOf === "string" && !rows.some((other) => other.id === reverseOf)) frozen.set(reverseOf, property.id);
         schema.push(property);
         ids.set(property.id, newId());
       }
       for (const property of schema) {
-        const { pairedId, ...config } = property.config;
-        // A relation whose mirror is in a database left outside shows on this side only.
-        const kept = typeof pairedId === "string" && !ids.has(pairedId) ? config : property.config;
+        const { pairedId, reverseOf, ...config } = property.config;
+        // A relation whose other side is in a database left outside shows on this side only.
+        const alone = typeof reverseOf === "string" ? !ids.has(reverseOf) : typeof pairedId === "string" && !ids.has(pairedId);
+        const kept = alone ? config : property.config;
         const id = ids.get(property.id)!;
         after.properties[id] = { ...property, id, databaseId: ids.get(property.databaseId)!, config: repoint(kept, ids), seq: 0 };
       }
@@ -275,7 +292,9 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
         parentId: isRoot ? page.parentId : ids.get(page.parentId!)!,
         databaseId: page.databaseId ? (ids.get(page.databaseId) ?? page.databaseId) : null,
         title: isRoot && page.title && !asRow ? `${page.title} (copie)` : page.title,
-        access: accessOfCopy(page.access, userId),
+        // A row is shared through its database. Whoever makes the copy may do with it what a copy is
+        // for, even of a page they could only read: they decide about it, without anyone else gaining.
+        access: page.databaseId ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
         props: repoint(page.props, ids),
         position: !isRoot ? page.position : asRow ? positionBetween(lastRow?.position ?? null, null) : positionBetween(page.position, following?.position),
         createdAt: now,
@@ -284,6 +303,26 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
         updatedBy: userId,
         seq: 0,
       };
+    }
+
+    for (const [relationId, mirrorId] of frozen) {
+      const mirror = ids.get(mirrorId)!;
+      const sources = await trx
+        .select({ id: pages.id, props: pages.props })
+        .from(pages)
+        .where(and(eq(pages.workspaceId, source.workspaceId), isNull(pages.deletedAt), sql`jsonb_exists(${pages.props}, ${relationId})`))
+        .orderBy(sql`${pages.position} collate "C"`, pages.id);
+      const pointing = new Map<ID, ID[]>();
+      for (const row of sources) {
+        const targets = (row.props as Record<ID, unknown>)[relationId];
+        if (!Array.isArray(targets)) continue;
+        for (const target of targets) if (typeof target === "string") pointing.set(target, [...(pointing.get(target) ?? []), row.id]);
+      }
+      for (const [originalId, found] of pointing) {
+        const copy = after.pages[ids.get(originalId) ?? ""];
+        if (!copy || copy.databaseId !== after.properties[mirror]!.databaseId) continue;
+        after.pages[copy.id] = { ...copy, props: { ...copy.props, [mirror]: found } };
+      }
     }
 
     // A row copied inside its own database is a new row: it takes the next number of each identifier.

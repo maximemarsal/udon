@@ -1,5 +1,5 @@
 import { positionBetween, type ID, type Op, type Page } from "@app/shared";
-import { ROOT } from "../lib/hooks";
+import { listedUnder, ROOT } from "../lib/hooks";
 
 export type Place = "before" | "after" | "inside";
 
@@ -39,21 +39,24 @@ export function dropOn(input: {
   const { pages, tree, dragged, target, place, depth, isOpen } = input;
   if (target.id === dragged.id) return null;
   const others = (parentId: ID | null) => (tree.get(parentId ?? ROOT) ?? []).filter((page) => page.id !== dragged.id);
+  // Next to a row is among the rows around it: a page shared on its own shows at the top level,
+  // whatever its parent, which the person cannot see.
+  const shownParent = listedUnder(pages, target) === ROOT ? null : target.parentId;
 
   let drop: Drop;
   if (place === "inside") {
     drop = { parentId: target.id, beforeId: null, marker: { rowId: target.id, place, depth } };
   } else if (place === "before") {
-    drop = { parentId: target.parentId, beforeId: target.id, marker: { rowId: target.id, place, depth } };
+    drop = { parentId: shownParent, beforeId: target.id, marker: { rowId: target.id, place, depth } };
   } else {
     const children = others(target.id);
     if (isOpen && children.length > 0) {
       // Just under an open page is the top of its children, as the eye reads it.
       drop = { parentId: target.id, beforeId: children[0]!.id, marker: { rowId: target.id, place, depth: depth + 1 } };
     } else {
-      const siblings = others(target.parentId);
+      const siblings = others(shownParent);
       const next = siblings[siblings.findIndex((page) => page.id === target.id) + 1];
-      drop = { parentId: target.parentId, beforeId: next?.id ?? null, marker: { rowId: target.id, place, depth } };
+      drop = { parentId: shownParent, beforeId: next?.id ?? null, marker: { rowId: target.id, place, depth } };
     }
   }
   // A page cannot contain itself.

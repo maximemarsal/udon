@@ -1,14 +1,19 @@
 import { newId, treeChannel, type ID, type Notification, type NotificationKind } from "@app/shared";
-import { and, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, lt, or, type SQL } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { Deps } from "../app";
+import type { Db } from "../db";
 import { notifications, pages, user as users } from "../db/schema";
 import { ApiError } from "../errors";
 import { canWrite, filterReadable, readersAmong } from "../permissions";
 import { idParam, jsonBody, requirePage, requireUser, requireWorkspace, UNKNOWN_PERSON } from "./http";
 
 const MAX_LISTED = 100;
+/** How many batches the inbox reads at most to fill its list, when many notifications are about hidden pages. */
+const MAX_BATCHES = 5;
+/** How much of a comment a notification quotes. */
+export const EXCERPT_LENGTH = 200;
 /** Mentioning the same person on the same page again within this window does not notify twice. */
 const MENTION_WINDOW_MS = 10 * 60 * 1000;
 
@@ -33,10 +38,34 @@ export async function notifyUsers(
       kind: event.kind,
       pageId: event.pageId,
       commentId: event.commentId ?? null,
-      excerpt: (event.excerpt ?? "").slice(0, 200),
+      excerpt: (event.excerpt ?? "").slice(0, EXCERPT_LENGTH),
     })),
   );
   deps.hub.emit(treeChannel(event.workspaceId), "notifications", {}, reached);
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** A notification read this long ago is removed, and any other after a year: an inbox is not an archive. */
+export const READ_NOTIFICATION_RETENTION_MS = 90 * DAY_MS;
+export const NOTIFICATION_RETENTION_MS = 365 * DAY_MS;
+
+/** Removes old notifications; returns how many. Runs with the purge of the journal. */
+export async function purgeNotifications(db: Db, now = Date.now()): Promise<number> {
+  const removed = await db
+    .delete(notifications)
+    .where(
+      or(
+        and(isNotNull(notifications.readAt), lt(notifications.readAt, new Date(now - READ_NOTIFICATION_RETENTION_MS))),
+        lt(notifications.createdAt, new Date(now - NOTIFICATION_RETENTION_MS)),
+      ),
+    )
+    .returning({ id: notifications.id });
+  return removed.length;
+}
+
+/** `notifyUsers` after what it is about is saved: a failure is logged, the action itself stands. */
+export async function notifySafely(...args: Parameters<typeof notifyUsers>): Promise<void> {
+  await notifyUsers(...args).catch((error: unknown) => console.error("notification failed", error));
 }
 
 /** Withdraws what was sent about comments that no longer exist: nobody is pointed to a discussion that is gone. */
@@ -52,31 +81,58 @@ export function registerNotificationRoutes(app: Hono, deps: Deps): void {
   app.get("/api/workspaces/:workspaceId/notifications", async (c) => {
     const user = await requireUser(deps, c);
     const { workspaceId } = await requireWorkspace(deps, c, user.id);
-    const rows = await db
-      .select({ notification: notifications, pageTitle: pages.title, actorName: users.name })
+    const mine = and(eq(notifications.workspaceId, workspaceId), eq(notifications.userId, user.id));
+    // Access may have been withdrawn since, or the page put in the trash: what was said about a page
+    // goes with it. Pages are checked as the list is read, so hidden ones never shorten it.
+    const readable = async (rows: { pageId: ID }[]) =>
+      new Set(await filterReadable(db, user.id, workspaceId, [...new Set(rows.map((row) => row.pageId))], { live: true }));
+
+    const list: Notification[] = [];
+    let before: { createdAt: Date; id: ID } | null = null;
+    for (let batch = 0; list.length < MAX_LISTED && batch < MAX_BATCHES; batch++) {
+      const after: SQL | undefined = before
+        ? or(lt(notifications.createdAt, before.createdAt), and(eq(notifications.createdAt, before.createdAt), lt(notifications.id, before.id)))
+        : undefined;
+      const rows: { notification: typeof notifications.$inferSelect; pageTitle: string; actorName: string | null }[] = await db
+        .select({ notification: notifications, pageTitle: pages.title, actorName: users.name })
+        .from(notifications)
+        .innerJoin(pages, eq(pages.id, notifications.pageId))
+        .leftJoin(users, eq(users.id, notifications.actorId))
+        .where(and(mine, after))
+        .orderBy(desc(notifications.createdAt), desc(notifications.id))
+        .limit(MAX_LISTED);
+      const open = await readable(rows.map((row) => row.notification));
+      for (const { notification, pageTitle, actorName } of rows) {
+        if (!open.has(notification.pageId) || list.length >= MAX_LISTED) continue;
+        list.push({
+          id: notification.id,
+          kind: notification.kind as NotificationKind,
+          pageId: notification.pageId,
+          pageTitle,
+          actorId: notification.actorId,
+          actorName: actorName ?? UNKNOWN_PERSON,
+          commentId: notification.commentId,
+          excerpt: notification.excerpt,
+          createdAt: notification.createdAt.toISOString(),
+          readAt: notification.readAt ? notification.readAt.toISOString() : null,
+        });
+      }
+      if (rows.length < MAX_LISTED) break;
+      const last: typeof notifications.$inferSelect = rows[rows.length - 1]!.notification;
+      before = { createdAt: last.createdAt, id: last.id };
+    }
+
+    // The badge counts every unread notification about a page still open to the person, listed or not.
+    const unreadRows = await db
+      .selectDistinct({ pageId: notifications.pageId })
       .from(notifications)
-      .innerJoin(pages, eq(pages.id, notifications.pageId))
-      .leftJoin(users, eq(users.id, notifications.actorId))
-      .where(and(eq(notifications.workspaceId, workspaceId), eq(notifications.userId, user.id)))
-      .orderBy(desc(notifications.createdAt))
-      .limit(MAX_LISTED);
-    // Access may have been withdrawn since: what was said about a page goes with the page.
-    const readable = new Set(await filterReadable(db, user.id, workspaceId, [...new Set(rows.map((row) => row.notification.pageId))]));
-    const list: Notification[] = rows
-      .filter((row) => readable.has(row.notification.pageId))
-      .map(({ notification, pageTitle, actorName }) => ({
-        id: notification.id,
-        kind: notification.kind as NotificationKind,
-        pageId: notification.pageId,
-        pageTitle,
-        actorId: notification.actorId,
-        actorName: actorName ?? UNKNOWN_PERSON,
-        commentId: notification.commentId,
-        excerpt: notification.excerpt,
-        createdAt: notification.createdAt.toISOString(),
-        readAt: notification.readAt ? notification.readAt.toISOString() : null,
-      }));
-    return c.json({ notifications: list, unread: list.filter((item) => item.readAt === null).length });
+      .where(and(mine, isNull(notifications.readAt)));
+    const openUnread = await readable(unreadRows);
+    const unread =
+      openUnread.size === 0
+        ? 0
+        : await db.$count(notifications, and(mine, isNull(notifications.readAt), inArray(notifications.pageId, [...openUnread])));
+    return c.json({ notifications: list, unread });
   });
 
   app.post("/api/notifications/:notificationId/read", async (c) => {

@@ -42,9 +42,12 @@ export async function openDatabase(options: DatabaseOptions): Promise<Database> 
   }
 
   const { PGlite } = await import("@electric-sql/pglite");
+  // Search indexes text by trigrams (see the migration `search_folding`).
+  const { pg_trgm } = await import("@electric-sql/pglite/contrib/pg_trgm");
   const { drizzle } = await import("drizzle-orm/pglite");
   const { migrate } = await import("drizzle-orm/pglite/migrator");
-  const client = options.dataDir ? new PGlite(path.join(options.dataDir, "pg")) : new PGlite();
+  const extensions = { pg_trgm };
+  const client = options.dataDir ? new PGlite(path.join(options.dataDir, "pg"), { extensions }) : new PGlite({ extensions });
   await client.waitReady;
   const db = drizzle(client, { schema });
   await migrate(db, { migrationsFolder: options.migrationsDir });

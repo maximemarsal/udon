@@ -73,7 +73,8 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Présence : qui est sur la page, curseurs nommés
 - [x] Commentaires sur la page et sur un passage de texte, réponses, résolution ; boîte de réception
 - [x] Historique des pages : versions, aperçu, restauration
-- [x] Permissions par page avec héritage, invités limités aux pages partagées, lien public en lecture seule
+- [x] Permissions par page avec héritage, à cinq niveaux (aucun accès, lecture, commentaire, modification,
+      accès complet) ; invités limités aux pages partagées, lien public en lecture seule
 - [x] Membres : rôles, retrait, invitations révocables et à usage unique
 - [x] Mode lecture seule complet (invité, lecteur, visiteur d'un lien public)
 - [x] Corbeille : restauration et suppression définitive
@@ -84,13 +85,14 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Dupliquer une page, avec ses sous-pages, ses bases et leurs lignes
 - [x] Cellule en cours d'édition visible par les autres (table et page de la ligne)
 
-Vérifié par : 74 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
-filtres, tris, accès, CSV, annulation), 132 tests d'intégration du serveur (synchronisation, permissions,
-commentaires, historique, recherche, fichiers, duplication, modèles, blocs synchronisés et texte qu'ils laissent,
-montée en charge, pagination, présence dans les cellules, purge du journal, positions), 6 tests de traduction et
-17 du client, joués sur la base
-embarquée et sur Postgres 14 ; essais dans le navigateur à deux comptes plus un invité et un visiteur sans
-compte, en français et en anglais.
+Vérifié par : 77 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
+filtres, tris, niveaux d'accès, corbeille, CSV, annulation), 147 tests d'intégration du serveur (synchronisation,
+permissions et partage, commentaires, notifications, historique, recherche et ses index, fichiers, duplication,
+modèles, blocs synchronisés, montée en charge, pagination, présence, purge du journal, positions), 6 tests de
+traduction et 19 du client, joués sur la base embarquée et sur Postgres 14 ; essais dans le navigateur à deux
+comptes plus un invité et un visiteur sans compte, en français et en anglais. Les nouveaux tests de sécurité
+(partage en déplaçant, suppression d'une page qui en contient d'autres partagées, présence des visiteurs, chaîne
+de la corbeille) ont été vérifiés en retirant la règle qu'ils protègent : ils échouent alors.
 
 Pas vérifié à la main : le glisser-déposer des blocs à la souris et au doigt (l'outil d'essai ne sait pas
 glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test).

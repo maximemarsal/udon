@@ -16,21 +16,24 @@ export function isNarrowScreen(): boolean {
 export const useUi = create<{
   sidebarOpen: boolean;
   peers: Peer[];
-  /** The discussions panel beside the page, and the discussion to bring into view. */
-  comments: { open: boolean; threadId: ID | null };
+  /**
+   * The discussions panel beside the page, and the discussion to bring into view. `asked` changes
+   * at each request, so asking again for the same discussion brings it back into view.
+   */
+  comments: { open: boolean; threadId: ID | null; asked: number };
 }>(() => ({
   sidebarOpen: !isNarrowScreen() && localStorage.getItem("sidebar") !== "closed",
   peers: [],
-  comments: { open: false, threadId: null },
+  comments: { open: false, threadId: null, asked: 0 },
 }));
 
 /** Opens the discussions panel, on one discussion when given. */
 export function openComments(threadId: ID | null = null): void {
-  useUi.setState({ comments: { open: true, threadId } });
+  useUi.setState((state) => ({ comments: { open: true, threadId, asked: state.comments.asked + 1 } }));
 }
 
 export function closeComments(): void {
-  useUi.setState({ comments: { open: false, threadId: null } });
+  useUi.setState((state) => ({ comments: { ...state.comments, open: false, threadId: null } }));
 }
 
 export function setSidebarOpen(open: boolean): void {

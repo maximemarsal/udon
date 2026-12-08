@@ -294,8 +294,8 @@ describe("duplicating a page", () => {
     // The author already has what the tree shows; rows come with their database.
     expect(result.data.changes.map((change) => change.id).sort()).toEqual(tree.filter((item) => item.createdAt === copy.createdAt).map((item) => item.id).sort());
 
-    // A restricted page stays so, for the person who copied it.
-    expect(inside.find((item) => item.title === "Budget")!.access).toEqual({ restricted: true, grants: { [alice.userId]: "write" }, publicToken: null });
+    // A page inside keeps its settings: the copy of the budget is as closed as the budget.
+    expect(inside.find((item) => item.title === "Budget")!.access).toEqual({ restricted: true, members: null, grants: { [alice.userId]: "write" }, publicToken: null });
 
     // Bob sees the copy arrive, without the budget he may not read.
     await until(async () => bobLive.changes, (changes) => changes.some((change) => change.id === copyId));
@@ -351,6 +351,28 @@ describe("duplicating a page", () => {
     expect(hits.data.hits).toHaveLength(2);
   });
 
+  it("keeps the rows a mirror showed when the relation behind it stays outside, rollups included", async () => {
+    const countId = newId();
+    await alice.tx(workspaceId, [property(countId, clients.databaseId, "Nombre de tâches", "rollup", { relationId: ids.outerMirror, aggregate: "count" })]);
+
+    const result = await alice.duplicate(clients.databaseId);
+    expect(result.status).toBe(200);
+    const copy = await alice.database(result.data.pageId);
+    const mirror = named(copy, "Tâches");
+    // A relation of its own now, to the same tasks: nothing outside points at the copied clients.
+    expect(mirror.config).toEqual({ databaseId: tasks.databaseId });
+    expect(named(copy, "Nombre de tâches").config).toMatchObject({ relationId: mirror.id, aggregate: "count" });
+    expect(copy.rows.find((row) => row.title === "Menuiserie Durand")!.props[mirror.id]).toEqual([ids.task1]);
+
+    // The tasks gain no column, and still point at the original clients only.
+    expect((await alice.database(tasks.databaseId)).rows.find((row) => row.id === ids.task1)!.props[ids.outer]).toEqual([ids.client1]);
+    await alice.tx(workspaceId, [
+      { type: "page.trash", id: result.data.pageId },
+      { type: "page.delete", id: result.data.pageId },
+      { type: "property.delete", id: countId },
+    ]);
+  });
+
   it("copies the body as it is on screen, with links following the copies and without the discussions", async () => {
     const tree = await alice.tree(workspaceId);
     const planCopy = tree.find((item) => item.parentId === copyId && item.title === "Plan")!;
@@ -399,11 +421,19 @@ describe("duplicating a page", () => {
       { type: "page.setAccess", id: shared, access: { restricted: true, grants: { [bob.userId]: "read" } } },
     ]);
     expect((await bob.duplicate(child)).status).toBe(403);
-    // At the top level a member may: the copy is then private to him, never wider than the original.
+    // At the top level a member may: the copy reaches the same people as the original, and he decides about it.
     const own = await bob.duplicate(shared);
     expect(own.status).toBe(200);
     const copy = (await bob.tree(workspaceId)).find((item) => item.id === own.data.pageId)!;
-    expect(copy.access).toEqual({ restricted: true, grants: { [bob.userId]: "write" }, publicToken: null });
+    expect(copy.access).toEqual({ restricted: true, members: null, grants: { [bob.userId]: "full" }, publicToken: null });
+
+    // Whoever the original keeps out, the copy keeps out too, even on a page open to every member.
+    const memo = newId();
+    await alice.tx(workspaceId, [page(memo, "Note de service", null, "a8"), { type: "page.setAccess", id: memo, access: { restricted: false, grants: { [bob.userId]: "none" } } }]);
+    const memoCopy = await alice.duplicate(memo);
+    expect(memoCopy.status).toBe(200);
+    expect((await bob.tree(workspaceId)).some((item) => item.id === memoCopy.data.pageId)).toBe(false);
+    expect((await alice.tree(workspaceId)).find((item) => item.id === memoCopy.data.pageId)!.access?.grants).toEqual({ [bob.userId]: "none" });
 
     expect((await bob.duplicate(ids.secret)).status).toBe(404);
     expect((await mallory.duplicate(ids.project)).status).toBe(404);

@@ -60,8 +60,11 @@ export function TextInput({ className, ...props }: InputHTMLAttributes<HTMLInput
 
 /** Shared look of every floating panel: menus, popovers, pickers. */
 export const panel = "pop z-50 rounded-lg bg-raised text-ink shadow-pop";
-export const menuItem =
-  "flex h-7 w-full cursor-default select-none items-center gap-2 rounded px-2 text-left text-sm text-ink outline-none data-[highlighted]:bg-hover data-[disabled]:opacity-40 hover:bg-hover";
+const menuEntry =
+  "flex w-full cursor-default select-none items-center gap-2 rounded px-2 text-left text-sm text-ink outline-none data-[highlighted]:bg-hover data-[disabled]:opacity-40 hover:bg-hover";
+export const menuItem = `h-7 ${menuEntry}`;
+/** A menu entry with a second line under its name. */
+export const menuItemTall = `min-h-7 py-1 ${menuEntry}`;
 export const menuLabel = "px-2 pb-1 pt-1.5 text-xs font-medium text-faint";
 
 export function Avatar({ id, name, size = 22 }: { id: string; name: string; size?: number }) {

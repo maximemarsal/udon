@@ -1,4 +1,4 @@
-import { foldText, resolveAccess, validMentions, type Comment, type CommentMention, type ID, type Member, type Page } from "@app/shared";
+import { foldText, resolveAccess, validMentions, type Comment, type CommentMention, type ID, type Member } from "@app/shared";
 import { createContext, Fragment, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { locale, t } from "../i18n";
@@ -51,8 +51,7 @@ export function mentionQueryAt(text: string, caret: number, mentions: CommentMen
 }
 
 /** The people who may open a page, the person themself aside: those it makes sense to name in a comment on it. */
-export function useMentionable(page: Page): Member[] {
-  const pageId = page.id;
+export function useMentionable(pageId: ID): Member[] {
   // Compared one by one: the panel is not drawn again each time some page of the workspace changes.
   const people = useStore(
     useShallow((state) =>

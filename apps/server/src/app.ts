@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { APP_NAME, newId, positionBetween, type Role } from "@app/shared";
+import { APP_NAME, newId, positionBetween, type ID, type Op, type Role } from "@app/shared";
 import { txSchema } from "@app/shared/schema";
 import type { HttpBindings } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -11,7 +11,7 @@ import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
 import { setCookie } from "hono/cookie";
 import { z } from "zod";
-import { CLIENT_IP_HEADER, isTrustedOrigin, type Auth } from "./auth";
+import { CLIENT_IP_HEADER, getSessionUser, isTrustedOrigin, type Auth } from "./auth";
 import type { Collab } from "./collab";
 import type { Config } from "./config";
 import type { Db, DbTx } from "./db";
@@ -22,7 +22,18 @@ import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
 import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
-import { databaseRows, databaseSnapshot, executeAsServer, executeTx, listMembers, readGrantOps, trashedPages, unnameOps, workspaceSnapshot } from "./store";
+import {
+  databaseRows,
+  databaseSnapshot,
+  executeAsServer,
+  executeTx,
+  listMembers,
+  narrowingGrantOps,
+  readGrantOps,
+  trashedPages,
+  unnameOps,
+  workspaceSnapshot,
+} from "./store";
 
 export interface Deps {
   db: Db;
@@ -46,12 +57,22 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
  */
 export const PUBLIC_COOKIE = "public_token";
 const PUBLIC_COOKIE_MAX_AGE = 24 * 60 * 60;
+/** Roles from least to most: an invitation may raise a role, never lower it. */
+const ROLE_RANK: Record<Role, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
 
-/** An invitation still works while it is not expired, not revoked, and not used up. */
-const usableInvites = () =>
-  and(gt(invites.expiresAt, new Date()), isNull(invites.revokedAt), sql`not (${invites.singleUse} and ${invites.usedAt} is not null)`);
+/**
+ * An invitation still works while it is not expired, not revoked, and not used up. A single-use
+ * one is claimed by the account created with it: from then on it works for that account only.
+ */
+const usableInvites = (userId: ID | null) =>
+  and(
+    gt(invites.expiresAt, new Date()),
+    isNull(invites.revokedAt),
+    sql`not (${invites.singleUse} and ${invites.usedAt} is not null)`,
+    userId === null ? isNull(invites.claimedBy) : sql`(${invites.claimedBy} is null or ${invites.claimedBy} = ${userId})`,
+  );
 
-export async function findValidInvite(db: Db | DbTx, token: string) {
+export async function findValidInvite(db: Db | DbTx, token: string, userId: ID | null = null) {
   const [row] = await db
     .select({
       token: invites.token,
@@ -64,7 +85,7 @@ export async function findValidInvite(db: Db | DbTx, token: string) {
     })
     .from(invites)
     .innerJoin(workspaces, eq(workspaces.id, invites.workspaceId))
-    .where(and(eq(invites.token, token), usableInvites()))
+    .where(and(eq(invites.token, token), usableInvites(userId)))
     .limit(1);
   return row ?? null;
 }
@@ -121,15 +142,18 @@ export function createApp(deps: Deps): Hono {
 
   app.get("/api/instance", async (c) => c.json({ name: APP_NAME, setupRequired: !(await hasWorkspace(db)) }));
 
-  // Once the instance has a workspace, creating an account requires an invitation.
+  // Once the instance has a workspace, creating an account requires an invitation. A single-use
+  // one is claimed by the account it creates: the same link cannot create a second account.
   app.post("/api/auth/sign-up/email", async (c, next) => {
-    if (await hasWorkspace(db)) {
-      const token = c.req.header("x-invite-token");
-      if (!token || !(await findValidInvite(db, token))) {
-        throw new ApiError(403, "Une invitation valide est nécessaire pour créer un compte.");
-      }
-    }
+    if (!(await hasWorkspace(db))) return next();
+    const token = c.req.header("x-invite-token");
+    const invite = token ? await findValidInvite(db, token) : null;
+    if (!token || !invite) throw new ApiError(403, "Une invitation valide est nécessaire pour créer un compte.");
     await next();
+    if (!invite.singleUse || !c.res.ok) return;
+    const created = (await c.res.clone().json().catch(() => null)) as { user?: { id?: unknown } } | null;
+    const userId = typeof created?.user?.id === "string" ? created.user.id : null;
+    if (userId) await db.update(invites).set({ claimedBy: userId }).where(and(eq(invites.token, token), isNull(invites.claimedBy)));
   });
 
   app.on(["GET", "POST"], "/api/auth/*", (c) => {
@@ -241,7 +265,7 @@ export function createApp(deps: Deps): Hono {
       })
       .from(invites)
       .leftJoin(pages, eq(pages.id, invites.pageId))
-      .where(and(eq(invites.workspaceId, workspaceId), usableInvites()))
+      .where(and(eq(invites.workspaceId, workspaceId), usableInvites(null)))
       .orderBy(invites.createdAt);
     return c.json({
       invites: rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString(), expiresAt: row.expiresAt.toISOString() })),
@@ -258,7 +282,9 @@ export function createApp(deps: Deps): Hono {
   });
 
   app.get("/api/invites/:token", async (c) => {
-    const invite = await findValidInvite(db, c.req.param("token"));
+    // The account a single-use link created still sees it, to accept it.
+    const viewer = await getSessionUser(auth, c.req.raw.headers);
+    const invite = await findValidInvite(db, c.req.param("token"), viewer?.id ?? null);
     if (!invite) throw new ApiError(404, "Invitation invalide ou expirée.");
     const [page] = invite.pageId ? await db.select({ title: pages.title }).from(pages).where(eq(pages.id, invite.pageId)).limit(1) : [];
     return c.json({ workspaceName: invite.workspaceName, role: invite.role as Role, pageId: invite.pageId, pageTitle: page?.title ?? null });
@@ -268,17 +294,25 @@ export function createApp(deps: Deps): Hono {
     const user = await requireUser(deps, c);
     const token = c.req.param("token");
     // Read once to know which workspace to lock, and again under the lock, which decides.
-    const invite = await findValidInvite(db, token);
+    const invite = await findValidInvite(db, token, user.id);
     if (!invite) throw new ApiError(404, "Invitation invalide ou expirée.");
-    // Joining and opening the page happen together or not at all, in the name of whoever invited:
-    // their own rights are not asked for, they may have left since.
+    // Joining and opening the page happen together or not at all, in the name of whoever invited.
     await executeAsServer(db, hub, invite.createdBy, invite.workspaceId, async (trx) => {
       // Transactions of a workspace run one at a time: two people cannot use a single-use invitation at once.
-      if (!(await findValidInvite(trx, token))) throw new ApiError(404, "Invitation invalide ou expirée.");
-      // Someone already in the workspace keeps their role: an invitation never demotes.
-      await trx.insert(members).values({ workspaceId: invite.workspaceId, userId: user.id, role: invite.role }).onConflictDoNothing();
+      if (!(await findValidInvite(trx, token, user.id))) throw new ApiError(404, "Invitation invalide ou expirée.");
       if (invite.singleUse) await trx.update(invites).set({ usedAt: new Date() }).where(eq(invites.token, token));
-      return invite.pageId ? readGrantOps(trx, { workspaceId: invite.workspaceId, id: invite.pageId }, user.id) : [];
+      const role = invite.role as Role;
+      const current = await memberRole(trx, user.id, invite.workspaceId);
+      let narrowing: Op[] = [];
+      if (!current) {
+        await trx.insert(members).values({ workspaceId: invite.workspaceId, userId: user.id, role });
+      } else if (ROLE_RANK[role] > ROLE_RANK[current]) {
+        // An invitation never demotes; one that gives more, a guest invited as a member, promotes.
+        await trx.update(members).set({ role }).where(and(eq(members.workspaceId, invite.workspaceId), eq(members.userId, user.id)));
+        if (current === "guest") narrowing = await narrowingGrantOps(trx, invite.workspaceId, user.id, role);
+      }
+      const opening = invite.pageId ? await readGrantOps(trx, { workspaceId: invite.workspaceId, id: invite.pageId }, user.id) : [];
+      return [...narrowing, ...opening];
     });
     // Everyone reloads the list of people, which the journal does not carry.
     void hub.accessChanged(invite.workspaceId);
@@ -320,9 +354,18 @@ export function createApp(deps: Deps): Hono {
         if (owners.length <= 1) throw new ApiError(409, "L'espace doit garder au moins un propriétaire.");
       }
       const target = and(eq(members.workspaceId, workspaceId), eq(members.userId, targetId));
+      // Invitations go with the right to make them: someone removed could otherwise come back
+      // through a link of their own.
+      if (isAdmin(targetRole) && !isAdmin(nextRole)) {
+        await trx
+          .update(invites)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(invites.workspaceId, workspaceId), eq(invites.createdBy, targetId), isNull(invites.revokedAt)));
+      }
       if (nextRole) {
+        const ops = targetRole === "guest" && nextRole !== "guest" ? await narrowingGrantOps(trx, workspaceId, targetId, nextRole) : [];
         await trx.update(members).set({ role: nextRole }).where(target);
-        return [];
+        return ops;
       }
       await trx.delete(members).where(target);
       // Their name leaves every sharing setting too: invited again later, they start from nothing.
@@ -330,6 +373,7 @@ export function createApp(deps: Deps): Hono {
     };
     // Someone removed is not sent what their removal changes.
     await executeAsServer(db, hub, user.id, workspaceId, prepare, { unseenBy: nextRole ? undefined : targetId });
+    hub.setRole(workspaceId, targetId, nextRole);
     // Everyone reloads the list of people, and the person concerned what they may now see.
     void hub.accessChanged(workspaceId);
     return c.json({ ok: true });

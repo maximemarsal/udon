@@ -318,6 +318,36 @@ describe("real-time data", () => {
     expect(after.data.pages.map((page) => page.id)).not.toContain(deleted.id);
   });
 
+  it("puts nothing under a page in the trash, however far up it is", async () => {
+    const [top, middle, child, loose] = [newId(), newId(), newId(), newId()];
+    const made = await bob.tx(workspaceId, [
+      { type: "page.create", id: loose, parentId: null, kind: "page", title: "Brouillon", position: "a7" },
+      { type: "page.create", id: top, parentId: null, kind: "page", title: "Archives", position: "a8" },
+      { type: "page.create", id: middle, parentId: top, kind: "page", title: "2025", position: "a0" },
+      { type: "page.create", id: child, parentId: middle, kind: "page", title: "Bilan", position: "a0" },
+    ]);
+    expect(made.status).toBe(200);
+    expect((await bob.tx(workspaceId, [{ type: "page.trash", id: child }])).status).toBe(200);
+    expect((await bob.tx(workspaceId, [{ type: "page.trash", id: top }])).status).toBe(200);
+
+    // The server reads the whole chain, not only the pages the operation names.
+    const refused = [
+      await bob.tx(workspaceId, [{ type: "page.restore", id: child }]),
+      await bob.tx(workspaceId, [{ type: "page.create", id: newId(), parentId: middle, kind: "page", position: "a1" }]),
+      await bob.tx(workspaceId, [{ type: "page.move", id: loose, parentId: middle, position: "a1" }]),
+    ];
+    expect(refused.map((result) => [result.status, /trash/.test(JSON.stringify(result.data))])).toEqual([
+      [400, true],
+      [400, true],
+      [400, true],
+    ]);
+    const back = await bob.tx(workspaceId, [
+      { type: "page.move", id: child, parentId: null, position: "a9" },
+      { type: "page.restore", id: child },
+    ]);
+    expect(back.status).toBe(200);
+  });
+
   it("keeps both options when two users add one to the same property at once", async () => {
     const statusId = newId();
     await alice.tx(workspaceId, [

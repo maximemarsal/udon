@@ -1,4 +1,4 @@
-import { newId, type FileRef, type ID } from "@app/shared";
+import { covers, newId, type FileRef, type ID } from "@app/shared";
 import { and, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -40,7 +40,10 @@ async function mayUpload(db: Db, userId: ID, workspaceId: ID): Promise<boolean> 
     .select()
     .from(pages)
     .where(and(eq(pages.workspaceId, workspaceId), sql`jsonb_exists(${pages.access}->'grants', ${userId}::text)`));
-  return shared.some((row) => row.access?.grants[userId] === "write");
+  return shared.some((row) => {
+    const granted = row.access?.grants[userId];
+    return granted !== undefined && covers(granted, "write");
+  });
 }
 
 /** Writes a file on disk and records it for the workspace. */

@@ -15,7 +15,7 @@ import {
 } from "@dnd-kit/core";
 import { copyText } from "../lib/clipboard";
 import { useUndoKeys } from "./undo-keys";
-import { createDatabaseOps, newId, positionBetween, type ID, type Page } from "@app/shared";
+import { createDatabaseOps, newId, positionBetween, trashedAbove, type ID, type Op, type Page } from "@app/shared";
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import {
   Check,
@@ -37,12 +37,12 @@ import {
 import { DropdownMenu, Popover } from "radix-ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { create } from "zustand";
-import { duplicatePage } from "../collab/duplicate";
+import { duplicatePage, useCanDuplicate } from "../collab/duplicate";
 import { MoveDialog } from "../collab/MoveDialog";
 import { PageIcon } from "../collab/PageIcon";
 import { dropOn, moveOp, placeIn, type Drop } from "../collab/treeMove";
 import { language, languageNames, setLanguage, t, type Language } from "../i18n";
-import { currentTree, ROOT, useChildPages, usePage, useTrashed } from "../lib/hooks";
+import { currentTree, ROOT, useCanEdit, useChildPages, usePage, useTrashed } from "../lib/hooks";
 import { loadTrash, mutate, notify, signOut, useStore } from "../lib/store";
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
@@ -141,7 +141,8 @@ function Sidebar() {
   const [membersOpen, setMembersOpen] = useState(false);
   const [movingId, setMovingId] = useState<ID | null>(null);
   const [draggedId, setDraggedId] = useState<ID | null>(null);
-  const canEdit = workspace.role !== "guest";
+  // Pages at the top level are the members' to create; what happens to a page depends on that page.
+  const canCreate = workspace.role !== "guest";
   const moving = usePage(movingId);
   const dragged = usePage(draggedId);
 
@@ -212,7 +213,7 @@ function Sidebar() {
   };
 
   // Rows are only drawn again when what they are given changes: what they call stays the same from one render to the next.
-  const state = useMemo<TreeState>(() => ({ activeId, canEdit, onToggle: toggle, onMoveRequest: setMovingId }), [activeId, canEdit, toggle]);
+  const state = useMemo<TreeState>(() => ({ activeId, onToggle: toggle, onMoveRequest: setMovingId }), [activeId, toggle]);
 
   return (
     <aside className="group/side flex w-[264px] flex-none flex-col border-r border-line bg-side max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(300px,85vw)] max-md:shadow-xl">
@@ -274,7 +275,7 @@ function Sidebar() {
       <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
           <span className="text-xs font-medium text-faint">{t("Pages")}</span>
-          {canEdit && (
+          {canCreate && (
             <IconButton label={t("Nouvelle page")} className="opacity-0 group-hover/head:opacity-100" onClick={() => createPage(null, "page", roots)}>
               <Plus className="size-4" />
             </IconButton>
@@ -312,7 +313,7 @@ function Sidebar() {
         </DndContext>
         {/* A guest reads and comments: nothing here lets them create, move or delete. */}
         <div className="space-y-px">
-          {canEdit && (
+          {canCreate && (
             <>
               <SideAction icon={<Plus className="size-4" />} onClick={() => createPage(null, "page", roots)}>
                 {t("Nouvelle page")}
@@ -322,7 +323,7 @@ function Sidebar() {
               </SideAction>
             </>
           )}
-          <Trash activeId={activeId} canEdit={canEdit} />
+          <Trash activeId={activeId} />
         </div>
       </nav>
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
@@ -361,14 +362,15 @@ export function SideAction({ icon, children, ...props }: { icon: ReactNode; chil
 
 interface TreeState {
   activeId: string | undefined;
-  canEdit: boolean;
   onToggle(id: string, open?: boolean): void;
   onMoveRequest(id: ID): void;
 }
 
 /** A row of the tree and what is under it. Each row follows its own children, so a change redraws its branch only. */
 const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; depth: number; state: TreeState }) {
-  const { activeId, canEdit, onToggle } = state;
+  const { activeId, onToggle } = state;
+  const canEdit = useCanEdit(page);
+  const canDuplicate = useCanDuplicate(page);
   const navigate = useNavigate();
   const children = useChildPages(page.id);
   const isOpen = useTreeView((view) => view.expanded.includes(page.id));
@@ -442,11 +444,13 @@ const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; de
                 >
                   <Link2 className="size-4 text-muted" /> {t("Copier le lien")}
                 </DropdownMenu.Item>
+                {canDuplicate && (
+                  <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(page)}>
+                    <Copy className="size-4 text-muted" /> {t("Dupliquer")}
+                  </DropdownMenu.Item>
+                )}
                 {canEdit && (
                   <>
-                    <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(page)}>
-                      <Copy className="size-4 text-muted" /> {t("Dupliquer")}
-                    </DropdownMenu.Item>
                     <DropdownMenu.Item className={menuItem} onSelect={() => state.onMoveRequest(page.id)}>
                       <CornerUpRight className="size-4 text-muted" /> {t("Déplacer vers…")}
                     </DropdownMenu.Item>
@@ -498,8 +502,27 @@ function OriginLabel({ databaseId }: { databaseId: ID }) {
   return <span className="max-w-[40%] shrink-0 truncate text-xs text-faint">{database.title || t("Sans titre")}</span>;
 }
 
-function Trash({ activeId, canEdit }: { activeId: string | undefined; canEdit: boolean }) {
-  const navigate = useNavigate();
+/**
+ * What brings a page back from the trash. Under a page still in the trash it would show nowhere,
+ * so it comes back at the top of the tree, as in Notion; a row belongs to its database, and comes
+ * back with it.
+ */
+function restoreOps(page: Page): Op[] {
+  const pages = useStore.getState().records.pages;
+  if (!trashedAbove(pages, page.id)) return [{ type: "page.restore", id: page.id }];
+  if (page.databaseId) {
+    const chain: Op[] = [];
+    for (let cursor: Page | null = page; cursor; cursor = trashedAbove(pages, cursor.id)) chain.unshift({ type: "page.restore", id: cursor.id });
+    return chain;
+  }
+  const roots = currentTree().get(ROOT) ?? [];
+  return [
+    { type: "page.move", id: page.id, parentId: null, position: positionBetween(roots.at(-1)?.position, null) },
+    { type: "page.restore", id: page.id },
+  ];
+}
+
+function Trash({ activeId }: { activeId: string | undefined }) {
   // Deleting for good takes a second, deliberate click.
   const [confirming, setConfirming] = useState<ID | null>(null);
   const trashed = useTrashed();
@@ -521,49 +544,60 @@ function Trash({ activeId, canEdit }: { activeId: string | undefined; canEdit: b
           ) : (
             <div className="min-h-0 overflow-y-auto">
               {trashed.map((page) => (
-                <div key={page.id} className={cx("rounded", confirming === page.id && "bg-hover")}>
-                  <div
-                    className="flex h-8 cursor-pointer items-center gap-2 rounded px-2 hover:bg-hover"
-                    onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}
-                  >
-                    <PageIcon page={page} />
-                    <span className={cx("min-w-0 flex-1 truncate", !page.title && "text-faint")}>{page.title || t("Sans titre")}</span>
-                    {page.databaseId && <OriginLabel databaseId={page.databaseId} />}
-                    {canEdit && (
-                      <span className="flex flex-none items-center" onClick={(event) => event.stopPropagation()}>
-                        <IconButton label={t("Restaurer")} onClick={() => mutate([{ type: "page.restore", id: page.id }])}>
-                          <RotateCcw className="size-3.5" />
-                        </IconButton>
-                        <IconButton label={t("Supprimer définitivement")} onClick={() => setConfirming(confirming === page.id ? null : page.id)}>
-                          <X className="size-4" />
-                        </IconButton>
-                      </span>
-                    )}
-                  </div>
-                  {confirming === page.id && (
-                    <div className="flex items-center gap-1.5 px-2 pb-1.5 pt-0.5">
-                      <span className="min-w-0 flex-1 text-xs text-muted">{t("Suppression définitive, avec tout son contenu.")}</span>
-                      <button type="button" className="h-6 flex-none rounded px-2 text-xs text-muted hover:bg-active" onClick={() => setConfirming(null)}>
-                        {t("Annuler")}
-                      </button>
-                      <button
-                        type="button"
-                        className="h-6 flex-none rounded bg-danger px-2 text-xs font-medium text-white hover:brightness-110"
-                        onClick={() => {
-                          setConfirming(null);
-                          if (mutate([{ type: "page.delete", id: page.id }]) && page.id === activeId) void navigate({ to: "/" });
-                        }}
-                      >
-                        {t("Supprimer")}
-                      </button>
-                    </div>
-                  )}
-                </div>
+                <TrashRow
+                  key={page.id}
+                  page={page}
+                  isActive={page.id === activeId}
+                  confirming={confirming === page.id}
+                  onConfirm={(asked) => setConfirming(asked ? page.id : null)}
+                />
               ))}
             </div>
           )}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+function TrashRow({ page, isActive, confirming, onConfirm }: { page: Page; isActive: boolean; confirming: boolean; onConfirm(asked: boolean): void }) {
+  const navigate = useNavigate();
+  const canEdit = useCanEdit(page);
+  return (
+    <div className={cx("rounded", confirming && "bg-hover")}>
+      <div className="flex h-8 cursor-pointer items-center gap-2 rounded px-2 hover:bg-hover" onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}>
+        <PageIcon page={page} />
+        <span className={cx("min-w-0 flex-1 truncate", !page.title && "text-faint")}>{page.title || t("Sans titre")}</span>
+        {page.databaseId && <OriginLabel databaseId={page.databaseId} />}
+        {canEdit && (
+          <span className="flex flex-none items-center" onClick={(event) => event.stopPropagation()}>
+            <IconButton label={t("Restaurer")} onClick={() => mutate(restoreOps(page))}>
+              <RotateCcw className="size-3.5" />
+            </IconButton>
+            <IconButton label={t("Supprimer définitivement")} onClick={() => onConfirm(!confirming)}>
+              <X className="size-4" />
+            </IconButton>
+          </span>
+        )}
+      </div>
+      {confirming && (
+        <div className="flex items-center gap-1.5 px-2 pb-1.5 pt-0.5">
+          <span className="min-w-0 flex-1 text-xs text-muted">{t("Suppression définitive, avec toutes ses sous-pages.")}</span>
+          <button type="button" className="h-6 flex-none rounded px-2 text-xs text-muted hover:bg-active" onClick={() => onConfirm(false)}>
+            {t("Annuler")}
+          </button>
+          <button
+            type="button"
+            className="h-6 flex-none rounded bg-danger px-2 text-xs font-medium text-white hover:brightness-110"
+            onClick={() => {
+              onConfirm(false);
+              if (mutate([{ type: "page.delete", id: page.id }]) && isActive) void navigate({ to: "/" });
+            }}
+          >
+            {t("Supprimer")}
+          </button>
+        </div>
+      )}
+    </div>
   );
 }

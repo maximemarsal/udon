@@ -22,6 +22,10 @@ import {
   propertiesOf,
   queryView,
   readValue,
+  canComment,
+  canRead,
+  canShare,
+  canWrite,
   resolveAccess,
   resolveDays,
   sortRows,
@@ -729,15 +733,35 @@ describe("access to a page", () => {
     private: { parentId: "root", access: { restricted: true, grants: { paul: "read" } } },
     inside: { parentId: "private", access: null },
     shared: { parentId: null, access: { restricted: false, grants: { guest: "write", paul: "none" } } },
+    handbook: { parentId: null, access: { restricted: false, members: "read", grants: { lea: "comment", guest: "full" } } },
+    chapter: { parentId: "handbook", access: null },
+    draft: { parentId: "handbook", access: { restricted: false, members: "write", grants: {} } },
   };
   const access = (page: string, user: string, role: "owner" | "admin" | "member" | "guest") => resolveAccess((id) => pages[id], page, user, role);
 
   it("inherits from the closest page that says something about the person", () => {
-    expect(access("root", "anne", "member")).toBe("write");
+    expect(access("root", "anne", "member")).toBe("full");
     expect(access("inside", "anne", "member")).toBe("none");
     expect(access("inside", "paul", "member")).toBe("read");
     expect(access("shared", "paul", "member")).toBe("none");
     expect(access("inside", "anne", "admin")).toBe("admin");
+  });
+
+  it("gives members the level a page sets for all of them, unless they are named", () => {
+    expect(access("chapter", "anne", "member")).toBe("read");
+    expect(access("chapter", "lea", "member")).toBe("comment");
+    expect(access("draft", "anne", "member")).toBe("write");
+    // The closest page decides: a level for every member there wins over a name further up.
+    expect(access("draft", "lea", "member")).toBe("write");
+    // Guests are not members: a level for every member gives them nothing.
+    expect(access("chapter", "nobody", "guest")).toBe("none");
+  });
+
+  it("orders the levels, and never lets a guest share", () => {
+    expect(access("chapter", "guest", "guest")).toBe("write");
+    expect([canRead, canComment, canWrite, canShare].map((can) => can("comment"))).toEqual([true, true, false, false]);
+    expect([canRead, canComment, canWrite, canShare].map((can) => can("full"))).toEqual([true, true, true, true]);
+    expect(canRead("none")).toBe(false);
   });
 
   it("gives guests nothing but what was shared with them", () => {

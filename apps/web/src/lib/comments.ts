@@ -55,10 +55,13 @@ export function useComments(pageId: ID): Comment[] {
   return comments ?? none;
 }
 
-/** Ids of the discussions of a page that are resolved, so the text they were about stops being highlighted. */
-export function useResolvedThreads(pageId: ID): ReadonlySet<ID> {
+/** Ids of the discussions of a page still open: only the text they are about is highlighted. */
+export function useOpenThreads(pageId: ID): ReadonlySet<ID> {
   const comments = useComments(pageId);
-  return useMemo(() => new Set(comments.filter((comment) => comment.resolvedAt !== null).map((comment) => comment.id)), [comments]);
+  return useMemo(
+    () => new Set(comments.filter((comment) => comment.threadId === comment.id && comment.resolvedAt === null).map((comment) => comment.id)),
+    [comments],
+  );
 }
 
 /** Shows the outcome of a write of ours at once; the event that follows confirms it with a read. */

@@ -60,8 +60,10 @@ export function useNotifications(): { items: Notification[]; unread: number } {
 function markLocally(match: (item: Notification) => boolean): void {
   const now = new Date().toISOString();
   useNotificationStore.setState((state) => {
-    const items = state.items.map((item) => (item.readAt === null && match(item) ? { ...item, readAt: now } : item));
-    return { items, unread: items.filter((item) => item.readAt === null).length };
+    let marked = 0;
+    const items = state.items.map((item) => (item.readAt === null && match(item) ? (marked++, { ...item, readAt: now }) : item));
+    // The count covers more than the list shows: it goes down by what was marked here.
+    return { items, unread: Math.max(0, state.unread - marked) };
   });
 }
 
@@ -74,6 +76,7 @@ export function markAllNotificationsRead(): void {
   const workspace = useStore.getState().workspace;
   if (!workspace) return;
   markLocally(() => true);
+  useNotificationStore.setState({ unread: 0 });
   void api("POST", `/api/workspaces/${workspace.id}/notifications/read-all`, {}).catch(outdated);
 }
 

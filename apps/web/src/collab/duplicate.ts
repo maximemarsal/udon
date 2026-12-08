@@ -1,4 +1,4 @@
-import type { Change, ID, Page, PropValue } from "@app/shared";
+import { isInTrash, type Change, type ID, type Page, type PropValue } from "@app/shared";
 import { t } from "../i18n";
 import { api } from "../lib/api";
 import { useCanEdit, usePage } from "../lib/hooks";
@@ -12,7 +12,9 @@ import { router } from "../router";
 export function useCanDuplicate(page: Page): boolean {
   const canWriteParent = useCanEdit(usePage(page.parentId));
   const role = useStore((state) => state.workspace?.role);
-  if (page.deletedAt || !role) return false;
+  // A copy lands next to the original: nothing new goes inside a page in the trash.
+  const inTrash = useStore((state) => isInTrash(state.records.pages, page.id));
+  if (inTrash || !role) return false;
   return page.parentId ? canWriteParent : role !== "guest";
 }
 

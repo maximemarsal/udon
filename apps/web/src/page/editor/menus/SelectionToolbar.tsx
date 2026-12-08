@@ -1,15 +1,16 @@
-import type { ID } from "@app/shared";
+import type { CommentMention, ID } from "@app/shared";
 import type { Editor } from "@tiptap/core";
 import { TextSelection } from "@tiptap/pm/state";
 import { useEditorState } from "@tiptap/react";
 import { BubbleMenu } from "@tiptap/react/menus";
 import { Baseline, Bold, ChevronDown, Code, Italic, Link2, MessageSquareText, Strikethrough, Underline } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
+import { Composer } from "../../../collab/Composer";
+import { Mentionable, useMentionable } from "../../../collab/mentions";
 import { t } from "../../../i18n";
 import { createThread } from "../../../lib/comments";
 import { notify } from "../../../lib/store";
 import { openComments } from "../../../lib/ui-state";
-import { Spinner } from "../../../ui";
 import { backgroundColor, colorIdOf, textColor } from "../colors";
 import { follow } from "../anchor";
 import { holdSelection } from "../held-selection";
@@ -30,7 +31,6 @@ type Mode = "tools" | "link" | "comment";
 /** The toolbar that appears over selected text: what the block is, how the text looks, links and comments. */
 export function SelectionToolbar({ editor, pageId, commentable }: { editor: Editor; pageId: ID; commentable: boolean }) {
   const [mode, setMode] = useState<Mode>("tools");
-  const [busy, setBusy] = useState(false);
 
   const state = useEditorState({
     editor,
@@ -70,35 +70,34 @@ export function SelectionToolbar({ editor, pageId, commentable }: { editor: Edit
     editor.chain().focus().extendMarkRange("link").setLink({ href }).run();
   };
 
-  const comment = (body: string) => {
+  /** Fails when the thread could not be created: the comment box then keeps what was typed. */
+  const comment = async (body: string, mentions: CommentMention[]) => {
     const { from, to } = editor.state.selection;
-    if (!body.trim() || from === to) return;
-    setBusy(true);
+    if (from === to) return;
     // Others may write while the thread is created: the passage is found again afterwards.
     const start = follow(editor, from);
     const finish = follow(editor, to);
-    createThread(pageId, body.trim(), editor.state.doc.textBetween(from, to, " "))
-      .then(
-        (threadId) => {
-          leave();
-          if (editor.isDestroyed) return;
-          // Read-only since: the thread stays in the panel, the text cannot carry its mark any more.
-          if (!editor.isEditable) return openComments(threadId);
-          const [now, end] = [start(), finish()];
-          if (now === null || end === null || now >= end) return notify(t("Le passage commenté a été supprimé entre-temps : le commentaire reste dans le panneau."));
-          editor
-            .chain()
-            .command(({ tr }) => {
-              tr.addMark(now, end, editor.schema.marks.comment!.create({ threadId }));
-              tr.setSelection(TextSelection.near(tr.doc.resolve(end)));
-              return true;
-            })
-            .run();
-          openComments(threadId);
-        },
-        (error: unknown) => notify(error instanceof Error ? error.message : t("Le commentaire n'a pas pu être enregistré.")),
-      )
-      .finally(() => setBusy(false));
+    const threadId = await createThread(pageId, body, editor.state.doc.textBetween(from, to, " "), mentions);
+    leave();
+    if (editor.isDestroyed) return;
+    // Read-only since: the thread stays in the panel, the text cannot carry its mark any more.
+    if (!editor.isEditable) return openComments(threadId);
+    const [now, end] = [start(), finish()];
+    if (now === null || end === null || now >= end) {
+      notify(t("Le passage commenté a été supprimé entre-temps : le commentaire reste dans le panneau."));
+    } else {
+      // The keyboard goes back to the text, after the passage: the toolbar has nothing left to show.
+      editor
+        .chain()
+        .command(({ tr }) => {
+          tr.addMark(now, end, editor.schema.marks.comment!.create({ threadId }));
+          tr.setSelection(TextSelection.near(tr.doc.resolve(end)));
+          return true;
+        })
+        .focus()
+        .run();
+    }
+    openComments(threadId);
   };
 
   const cancel = (refocus: boolean) => {
@@ -117,12 +116,7 @@ export function SelectionToolbar({ editor, pageId, commentable }: { editor: Edit
       className={toolbar}
     >
       {mode === "link" && <Field initial={state.href} placeholder={t("Collez un lien, puis Entrée")} label={t("Adresse du lien")} onSubmit={applyLink} onCancel={cancel} />}
-      {mode === "comment" && (
-        <>
-          <Field initial="" placeholder={t("Votre commentaire, puis Entrée")} label={t("Commentaire")} busy={busy} onSubmit={comment} onCancel={cancel} />
-          {busy && <Spinner className="mx-1.5" />}
-        </>
-      )}
+      {mode === "comment" && <CommentField pageId={pageId} onSubmit={comment} onCancel={() => cancel(true)} />}
       {mode === "tools" && (
         <>
           {state.turnable && (
@@ -218,19 +212,28 @@ const shouldShow: NonNullable<React.ComponentProps<typeof BubbleMenu>["shouldSho
   return !state.selection.$from.parent.type.spec.code && state.doc.textBetween(from, to, " ", " ").trim().length > 0;
 };
 
+/** A first comment on the selected passage, which may name people as in the discussions panel. */
+function CommentField({ pageId, onSubmit, onCancel }: { pageId: ID; onSubmit(body: string, mentions: CommentMention[]): Promise<void>; onCancel(): void }) {
+  const people = useMentionable(pageId);
+  return (
+    <Mentionable.Provider value={people}>
+      <div className="w-80 p-0.5">
+        <Composer compact autoFocus placeholder={t("Votre commentaire…")} submitLabel={t("Commenter")} onSubmit={onSubmit} onCancel={onCancel} />
+      </div>
+    </Mentionable.Provider>
+  );
+}
+
 function Field({
   initial,
   placeholder,
   label,
-  busy,
   onSubmit,
   onCancel,
 }: {
   initial: string;
   placeholder: string;
   label: string;
-  /** What was typed is being saved: the field keeps the keyboard but takes no more input. */
-  busy?: boolean;
   onSubmit(value: string): void;
   /** The field is abandoned, with Escape (the keyboard goes back to the text) or by leaving it. */
   onCancel(refocus: boolean): void;
@@ -240,18 +243,16 @@ function Field({
     <input
       autoFocus
       value={value}
-      readOnly={busy}
       placeholder={placeholder}
       aria-label={label}
       className="h-7 w-72 bg-transparent px-2 text-sm placeholder:text-faint"
       onChange={(event) => setValue(event.target.value)}
       onFocus={(event) => event.target.select()}
       onKeyDown={(event) => {
-        if (busy) return;
         if (event.key === "Enter" && !event.nativeEvent.isComposing) onSubmit(value);
         if (event.key === "Escape") onCancel(true);
       }}
-      onBlur={() => !busy && onCancel(false)}
+      onBlur={() => onCancel(false)}
     />
   );
 }

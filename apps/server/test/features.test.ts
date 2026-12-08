@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   createDatabaseOps,
+  foldText,
   newId,
   positionBetween,
   treeChannel,
@@ -14,11 +15,13 @@ import {
   type WorkspaceSnapshot,
 } from "@app/shared";
 import { HocuspocusProvider, HocuspocusProviderWebsocket } from "@hocuspocus/provider";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
-import { members } from "../src/db/schema";
+import { comments as commentsTable, members, notifications as notificationsTable, pageVersions } from "../src/db/schema";
+import { purgeNotifications } from "../src/features/notifications";
+import { versionsToKeep } from "../src/features/history";
 import { startServer } from "../src/server";
 
 // Stands in for per-page permissions: pages listed here are unreadable for everyone.
@@ -213,6 +216,30 @@ describe("search", () => {
     expect(await titles(bob, "%")).toEqual([]);
   });
 
+  it("folds every alphabet as the interface does, through an index", async () => {
+    const names = ["Dvořák", "Łódź", "Ştefan", "Ελληνικά", "Привет мир"];
+    expect((await alice.tx(workspaceId, names.map((name) => page(newId(), name)))).status).toBe(200);
+    expect(await titles(bob, "dvorak")).toEqual(["Dvořák"]);
+    expect(await titles(bob, "ŁÓDŹ")).toEqual(["Łódź"]);
+    expect(await titles(bob, "stefan")).toEqual(["Ştefan"]);
+    expect(await titles(bob, "ελληνικα")).toEqual(["Ελληνικά"]);
+    expect(await titles(bob, "ПРИВЕТ")).toEqual(["Привет мир"]);
+
+    // The database folds each letter exactly as foldText does: a match is found in the same place on both sides.
+    const letters = [[0xc0, 0x24f], [0x370, 0x3ff], [0x400, 0x4ff], [0x1e00, 0x1eff]]
+      .flatMap(([start, end]) => Array.from({ length: end! - start! + 1 }, (_, index) => String.fromCharCode(start! + index)))
+      .join("");
+    const { rows } = await server.db.execute<{ folded: string }>(sql`select app_fold(${letters}) as folded`);
+    expect([...rows[0]!.folded]).toEqual([...foldText(letters)]);
+
+    // A handful of pages is read faster in full: the plan is checked as it will be once the table is large.
+    const plan = await server.db.transaction(async (trx) => {
+      await trx.execute(sql`set local enable_seqscan = off`);
+      return (await trx.execute(sql`explain select id from pages where app_fold(title) like ${"%dvorak%"}`)).rows;
+    });
+    expect(JSON.stringify(plan)).toContain("pages_title_fold_idx");
+  });
+
   it("finds a page by the text of its body, with the passage that matched", async () => {
     const editor = alice.collab(recipeId);
     await editor.synced;
@@ -298,7 +325,7 @@ describe("comments and notifications", () => {
     expect((await alice.request("POST", `/api/pages/${welcomeId}/comments`, { body: "   " })).status).toBe(400);
   });
 
-  it("reserves editing and deleting to the author, and lets anyone resolve", async () => {
+  it("reserves editing and deleting to the author, and lets those who edit the page resolve", async () => {
     expect((await alice.request("POST", `/api/comments/${threadId}/edit`, { body: "Réécrit" })).status).toBe(403);
     expect((await alice.request("POST", `/api/comments/${threadId}/delete`)).status).toBe(403);
     const edited = await bob.request<{ comment: Comment }>("POST", `/api/comments/${threadId}/edit`, { body: "Peut-on préciser ?" });
@@ -433,9 +460,13 @@ describe("mentions in comments", () => {
     expect(await about(bob)).toHaveLength(before + 1);
 
     await edit("À faire vite avec @bob", [{ userId: bob.userId, start: 18, length: 4 }]);
-    expect(await about(bob)).toHaveLength(before + 1);
-    // An edit that says nothing of mentions removes them.
+    const told = await about(bob);
+    expect(told).toHaveLength(before + 1);
+    // What he was sent quotes the comment as it reads now.
+    expect(told.find((item) => item.commentId === note.data.comment.id)?.excerpt).toBe("À faire vite avec @bob");
+    // An edit that says nothing of mentions removes them, and with them what told him he was named.
     expect((await edit("À faire", [])).data.comment.mentions).toEqual([]);
+    expect(await about(bob)).toHaveLength(before);
   });
 
   it("withdraws what was sent about a comment that is deleted", async () => {
@@ -450,41 +481,121 @@ describe("mentions in comments", () => {
     expect(ids(await about(bob))).not.toContain(sent.data.comment.id);
     expect(ids(await about(alice))).not.toContain(reply.data.comment.id);
   });
+
+  it("never keeps a reply without its discussion, nor a notification without its comment", async () => {
+    const sent = await alice.request<{ comment: Comment }>("POST", comments, { body: "@bob une question", mentions: [{ userId: bob.userId, start: 0, length: 4 }] });
+    const reply = await bob.request<{ comment: Comment }>("POST", comments, { body: "Oui ?", threadId: sent.data.comment.id });
+    // However the first comment goes, the database takes its replies and what was said about them.
+    await server.db.delete(commentsTable).where(eq(commentsTable.id, sent.data.comment.id));
+    const left = await server.db.select().from(commentsTable).where(eq(commentsTable.id, reply.data.comment.id));
+    expect(left).toEqual([]);
+    expect((await about(bob)).map((item) => item.commentId)).not.toContain(sent.data.comment.id);
+    expect((await about(alice)).map((item) => item.commentId)).not.toContain(reply.data.comment.id);
+    // Answering it now is answering nothing.
+    expect((await alice.request("POST", comments, { body: "Trop tard", threadId: sent.data.comment.id })).status).toBe(404);
+  });
+});
+
+describe("inbox", () => {
+  const inbox = (client: Client) =>
+    client.request<{ notifications: Notification[]; unread: number }>("GET", `/api/workspaces/${workspaceId}/notifications`);
+  const notification = (pageId: string, minutesAgo: number, read = false) => ({
+    id: newId(),
+    workspaceId,
+    userId: bob.userId,
+    actorId: alice.userId,
+    kind: "mention",
+    pageId,
+    excerpt: "",
+    createdAt: new Date(Date.now() - minutesAgo * 60_000),
+    readAt: read ? new Date(Date.now() - minutesAgo * 60_000) : null,
+  });
+
+  it("lists what remains readable even when most of the latest is about pages gone from view", async () => {
+    const [seen, gone] = [newId(), newId()];
+    await alice.tx(workspaceId, [page(seen, "Visible"), page(gone, "Retirée")]);
+    await bob.request("POST", `/api/workspaces/${workspaceId}/notifications/read-all`);
+    // The oldest are about a page Bob still reads; the 150 latest about one he no longer does.
+    await server.db.insert(notificationsTable).values([
+      notification(seen, 300),
+      notification(seen, 301, true),
+      ...Array.from({ length: 150 }, (_, index) => notification(gone, index + 1)),
+    ]);
+    hidden.add(gone);
+    try {
+      const { notifications, unread } = (await inbox(bob)).data;
+      expect(notifications.filter((item) => item.pageId === seen)).toHaveLength(2);
+      expect(notifications.some((item) => item.pageId === gone)).toBe(false);
+      expect(unread).toBe(1);
+    } finally {
+      hidden.clear();
+    }
+    // Readable again, it counts again, beyond what one list shows.
+    const { notifications, unread } = (await inbox(bob)).data;
+    expect(notifications).toHaveLength(100);
+    expect(unread).toBe(151);
+    await bob.request("POST", `/api/workspaces/${workspaceId}/notifications/read-all`);
+  });
+
+  it("forgets what was read long ago, and anything after a year", async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "Archives")]);
+    const day = 24 * 60;
+    await server.db.insert(notificationsTable).values([
+      notification(id, 89 * day, true),
+      notification(id, 91 * day, true),
+      notification(id, 200 * day),
+      notification(id, 366 * day),
+    ]);
+    expect(await purgeNotifications(server.db)).toBe(2);
+    const left = await server.db.select().from(notificationsTable).where(eq(notificationsTable.pageId, id)).orderBy(notificationsTable.createdAt);
+    expect(left.map((item) => item.readAt !== null)).toEqual([false, true]);
+  });
 });
 
 describe("history", () => {
   const pageId = newId();
   const versions = (client: Client) => client.request<{ versions: PageVersion[] }>("GET", `/api/pages/${pageId}/versions`);
+  const preview = (client: Client, id: string, versionId: string) => client.request<{ text: string }>("GET", `/api/pages/${id}/versions/${versionId}`);
+  /** Waits until a body is stored: the search finds the word. */
+  const stored = (word: string) =>
+    until(
+      () => bob.request<{ hits: SearchHit[] }>("GET", `/api/workspaces/${workspaceId}/search?q=${encodeURIComponent(word)}`),
+      (result) => result.data.hits.length > 0,
+    );
+  /** Makes the latest version of a page old enough for the next save to keep one. */
+  const ageVersions = (id: string) =>
+    server.db.update(pageVersions).set({ createdAt: sql`${pageVersions.createdAt} - interval '11 minutes'` }).where(eq(pageVersions.pageId, id));
 
-  it("keeps a version of a body being written, with its author, but not one per save", async () => {
+  it("keeps the state a save replaces, with its author, but not one per save", { timeout: 15_000 }, async () => {
     await alice.tx(workspaceId, [page(pageId, "Compte rendu")]);
     const editor = alice.collab(pageId);
     await editor.synced;
     setBody(editor.document, ["Première rédaction"]);
+    await stored("première");
+    // The state being written is the page itself, not yet history.
+    expect((await versions(bob)).data.versions).toHaveLength(0);
+
+    setBody(editor.document, ["Deuxième rédaction", "avec une suite"]);
     const first = await until(() => versions(bob), (result) => result.data.versions.length === 1);
     expect(first.data.versions[0]).toMatchObject({ pageId, title: "Compte rendu", authors: [{ id: alice.userId, name: "alice" }] });
 
-    setBody(editor.document, ["Deuxième rédaction", "avec une suite"]);
-    // Wait for that save to be searchable: it went through the same hook and added no version.
-    await until(
-      () => bob.request<{ hits: SearchHit[] }>("GET", `/api/workspaces/${workspaceId}/search?q=suite`),
-      (result) => result.data.hits.length === 1,
-    );
+    setBody(editor.document, ["Deuxième rédaction", "avec une suite", "et une fin"]);
+    await stored("fin");
     expect((await versions(bob)).data.versions).toHaveLength(1);
     editor.close();
   });
 
   it("previews a version as text", async () => {
     const [version] = (await versions(alice)).data.versions;
-    const preview = await bob.request<{ text: string }>("GET", `/api/pages/${pageId}/versions/${version!.id}`);
-    expect(preview.data.text).toBe("Première rédaction");
+    expect((await preview(bob, pageId, version!.id)).data.text).toBe("Première rédaction");
     expect((await bob.request("GET", `/api/pages/${pageId}/versions/${newId()}`)).status).toBe(404);
   });
 
   it("restores a version in front of the people who have the page open, and keeps what it replaced", async () => {
     const reader = bob.collab(pageId);
     await reader.synced;
-    expect(paragraphsOf(reader.document)).toEqual(["Deuxième rédaction", "avec une suite"]);
+    expect(paragraphsOf(reader.document)).toEqual(["Deuxième rédaction", "avec une suite", "et une fin"]);
 
     const [version] = (await versions(alice)).data.versions;
     expect((await alice.request("POST", `/api/pages/${pageId}/versions/${version!.id}/restore`)).status).toBe(200);
@@ -497,40 +608,94 @@ describe("history", () => {
     expect(after).toHaveLength(2);
     // It names who wrote it, not merely who asked for the restore.
     expect(after[0]!.authors).toEqual([{ id: alice.userId, name: "alice" }]);
-    const undone = await alice.request<{ text: string }>("GET", `/api/pages/${pageId}/versions/${after[0]!.id}`);
-    expect(undone.data.text).toBe("Deuxième rédaction\navec une suite");
+    expect((await preview(alice, pageId, after[0]!.id)).data.text).toBe("Deuxième rédaction\navec une suite\net une fin");
   });
 
-  it("names everyone who wrote in a version, present or not when it is saved", async () => {
-    const sharedId = newId();
-    const leftId = newId();
-    await alice.tx(workspaceId, [page(sharedId, "À quatre mains"), page(leftId, "Vite fait")]);
-    const versionsOf = (id: string) => () => bob.request<{ versions: PageVersion[] }>("GET", `/api/pages/${id}/versions`);
+  it("keeps what was written just before a page is emptied, even long after the last version", { timeout: 15_000 }, async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "Notes de chantier")]);
+    const writer = alice.collab(id);
+    await writer.synced;
+    setBody(writer.document, ["Brouillon"]);
+    await stored("brouillon");
+    setBody(writer.document, ["Mesures du salon"]);
+    const kept = await until(versionsOf(id), (result) => result.data.versions.length === 1);
+    expect((await preview(bob, id, kept.data.versions[0]!.id)).data.text).toBe("Brouillon");
+    // Written soon after that version: no new one is due.
+    setBody(writer.document, ["Mesures du salon : 4,20 m sur 3,10 m de largeur"]);
+    await stored("largeur");
+    writer.close();
 
-    // Two people write before the page is saved: the version is theirs both.
-    const first = alice.collab(sharedId);
-    const second = bob.collab(sharedId);
+    // Later, someone empties the page by mistake.
+    await ageVersions(id);
+    const careless = bob.collab(id);
+    await careless.synced;
+    setBody(careless.document, ["oups"]);
+    const after = await until(versionsOf(id), (result) => result.data.versions.length === 2);
+    const [latest] = after.data.versions;
+    expect((await preview(bob, id, latest!.id)).data.text).toBe("Mesures du salon : 4,20 m sur 3,10 m de largeur");
+    // Named after who wrote that state, not after who emptied the page.
+    expect(latest!.authors).toEqual([{ id: alice.userId, name: "alice" }]);
+    careless.close();
+  });
+
+  const versionsOf = (id: string) => () => bob.request<{ versions: PageVersion[] }>("GET", `/api/pages/${id}/versions`);
+
+  const paragraph = (text: string) => {
+    const node = new Y.XmlElement("paragraph");
+    node.insert(0, [new Y.XmlText(text)]);
+    return node;
+  };
+
+  it("names everyone who wrote the state a version keeps", { timeout: 15_000 }, async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "À quatre mains")]);
+    const first = alice.collab(id);
+    const second = bob.collab(id);
     await Promise.all([first.synced, second.synced]);
-    const paragraph = (text: string) => {
-      const node = new Y.XmlElement("paragraph");
-      node.insert(0, [new Y.XmlText(text)]);
-      return node;
-    };
     first.document.getXmlFragment("default").insert(0, [paragraph("Alice écrit")]);
     second.document.getXmlFragment("default").insert(0, [paragraph("Bob aussi")]);
-    const together = await until(versionsOf(sharedId), (result) => result.data.versions.length === 1);
+    await until(
+      () => bob.request<{ hits: SearchHit[] }>("GET", `/api/workspaces/${workspaceId}/search?q=aussi`),
+      (result) => result.data.hits.some((hit) => hit.page.id === id),
+    );
+    first.document.getXmlFragment("default").insert(0, [paragraph("Alice encore")]);
+    const together = await until(versionsOf(id), (result) => result.data.versions.length === 1);
     expect(together.data.versions[0]!.authors.map((author) => author.name).sort()).toEqual(["alice", "bob"]);
     first.close();
     second.close();
+  });
 
-    // Someone writes and leaves at once: the page is saved after they are gone, and still names them.
-    const hurried = alice.collab(leftId);
+  it("names someone who wrote and left, not the next person to write", { timeout: 15_000 }, async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "Vite fait")]);
+    const hurried = alice.collab(id);
     await hurried.synced;
     hurried.document.getXmlFragment("default").insert(0, [paragraph("Un mot en passant")]);
     await new Promise((resolve) => setTimeout(resolve, 200));
     hurried.close();
-    const alone = await until(versionsOf(leftId), (result) => result.data.versions.length === 1);
+    await stored("passant");
+    const next = bob.collab(id);
+    await next.synced;
+    next.document.getXmlFragment("default").insert(0, [paragraph("La suite")]);
+    const alone = await until(versionsOf(id), (result) => result.data.versions.length === 1);
     expect(alone.data.versions[0]!.authors).toEqual([{ id: alice.userId, name: "alice" }]);
+    next.close();
+  });
+
+  it("thins versions out with age: all of today, one an hour this week, one a day for three months", () => {
+    const now = Date.parse("2026-12-08T12:00:00Z");
+    const at = (id: string, hoursAgo: number) => ({ id, createdAt: new Date(now - hoursAgo * 3_600_000) });
+    const kept = versionsToKeep(
+      [
+        at("recent-a", 0.2), at("recent-b", 0.5), at("recent-c", 23),
+        at("hour-late", 30.1), at("hour-early", 30.9), at("other-hour", 31.5),
+        at("day-late", 24 * 10 + 1), at("day-early", 24 * 10 + 5), at("other-day", 24 * 12),
+        at("too-old", 24 * 91),
+      ],
+      now,
+    );
+    expect([...kept].sort()).toEqual(["day-late", "hour-late", "other-day", "other-hour", "recent-a", "recent-b", "recent-c"].sort());
   });
 
   it("refuses a restore to someone who may not write, and everything to someone outside", async () => {

@@ -22,6 +22,8 @@ import {
   type Tx,
   type View,
   type WorkspaceSnapshot,
+  covers,
+  sharingSource,
   writeTargets,
 } from "@app/shared";
 import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
@@ -34,8 +36,10 @@ import { fromPage, toPage, toProperty, toView } from "./mapping";
 import {
   accessOf,
   canRead,
+  canShare,
   canWrite,
   filterReadable,
+  isAdmin,
   loadChains,
   memberRole,
   MIN_PUBLIC_TOKEN_LENGTH,
@@ -85,7 +89,7 @@ async function loadRecords(trx: DbTx, workspaceId: ID, ops: Op[]): Promise<Recor
 
   await loadPages([...pageIds]);
 
-  // Ancestor chains, needed to refuse moving a page inside its own subtree.
+  // Ancestor chains: a page cannot go inside itself, nor under a page in the trash.
   let frontier = [...walkUp];
   for (let depth = 0; frontier.length > 0 && depth < 200; depth++) {
     await loadPages(frontier);
@@ -330,13 +334,59 @@ function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role:
       if (!canRead(access)) throw new ApiError(404, "Page introuvable.");
       if (!canWrite(access)) throw new ApiError(403, "Vous avez un accès en lecture seule à cette page.");
     }
-    // Dropped into a database, a page loses its own settings (a row is shared through its database):
-    // for a guest, that would be changing the sharing by another way.
-    const unshares = op.type === "page.move" && op.parentId !== null && before.pages[op.id]?.access && before.pages[op.parentId]?.kind === "database";
-    if ((op.type === "page.setAccess" || unshares) && role === "guest") throw new ApiError(403, "Les invités ne peuvent pas modifier le partage d'une page.");
+    const reshares = op.type === "page.setAccess" || (op.type === "page.move" && resharesByMoving(op, before, lookup));
+    if (reshares && !canShare(accessOf(lookup, op.id, userId, role))) {
+      if (role === "guest") throw new ApiError(403, "Les invités ne peuvent pas modifier le partage d'une page.");
+      throw new ApiError(403, "Il faut un accès complet à cette page pour changer qui la voit.");
+    }
     if (op.type === "page.create") created.set(op.id, { parentId: op.parentId, access: null, deleted: false });
   }
 }
+
+/**
+ * Putting a page in the trash, or deleting it for good, takes everything inside with it: refused
+ * when something inside has settings of its own that keep it from the author. Nobody removes for
+ * others what they cannot even see, and someone named on a page inside does not find it gone.
+ */
+async function authorizeRemoval(trx: DbTx, workspaceId: ID, ops: Op[], userId: ID, role: Role): Promise<void> {
+  const roots = ops.flatMap((op) => (op.type === "page.trash" || op.type === "page.delete" ? [op.id] : []));
+  if (roots.length === 0) return;
+  // A page without settings of its own decides as the closest page above with some: only those need a look.
+  const { rows } = await trx.execute<{ id: ID }>(sql`
+    with recursive inside as (
+      select id from ${pages} where ${eq(pages.workspaceId, workspaceId)} and ${inArray(pages.id, roots)}
+      union
+      select child.id from ${pages} child join inside on child.parent_id = inside.id
+    )
+    select page.id from ${pages} page join inside on inside.id = page.id where page.access is not null`);
+  const guarded = rows.map((row) => row.id);
+  if (guarded.length === 0) return;
+  const chains = await loadChains(trx, workspaceId, guarded);
+  if (guarded.some((id) => !canWrite(accessOf((pageId) => chains.get(pageId), id, userId, role)))) {
+    throw new ApiError(403, "Cette page contient des pages auxquelles vous n'avez pas accès en modification : seule une personne qui peut toutes les modifier peut la supprimer.");
+  }
+}
+
+/**
+ * Whether a move changes who sees the page, which is deciding its sharing by another way: from
+ * under the settings of one page to under those of another, or dropped into a database, where it
+ * loses its own settings (a row is shared through its database). A page with settings of its own
+ * keeps them wherever it goes, unless it becomes a row.
+ */
+function resharesByMoving(
+  op: Extract<Op, { type: "page.move" }>,
+  before: Records,
+  lookup: (id: ID) => Pick<Page, "parentId" | "access"> | undefined,
+): boolean {
+  const page = before.pages[op.id];
+  if (!page || page.parentId === op.parentId) return false;
+  if (op.parentId !== null && before.pages[op.parentId]?.kind === "database") return page.access !== null;
+  if (page.access?.restricted) return false;
+  return sharingSource(lookup, page.parentId) !== sharingSource(lookup, op.parentId);
+}
+
+/** A public link is 256 random bits written in base64url, as the interface makes them. */
+const PUBLIC_TOKEN = /^[A-Za-z0-9_-]{43}$/;
 
 /** Checks the new sharing settings themselves: who is named, the public link, and that the author stays in. */
 async function authorizeSharing(
@@ -365,7 +415,7 @@ async function authorizeSharing(
     const token = page.access.publicToken;
     if (token) {
       if (page.kind !== "page") throw new ApiError(400, "Seule une page peut avoir un lien public.");
-      if (token.length < MIN_PUBLIC_TOKEN_LENGTH) throw new ApiError(400, "Ce lien public est trop court pour rester secret.");
+      if (!PUBLIC_TOKEN.test(token) || token.length < MIN_PUBLIC_TOKEN_LENGTH) throw new ApiError(400, "Ce lien public n'est pas assez aléatoire pour rester secret.");
       const [taken] = await trx
         .select({ id: pages.id })
         .from(pages)
@@ -376,8 +426,8 @@ async function authorizeSharing(
 
     // Administrators keep access whatever the settings; anyone else could lock themselves out for good.
     const lookup = (id: ID) => after.pages[id] ?? chains.get(id);
-    if (!canWrite(accessOf(lookup, page.id, userId, role))) {
-      throw new ApiError(400, "Vous ne pouvez pas vous retirer l'accès à cette page.");
+    if (!canShare(accessOf(lookup, page.id, userId, role))) {
+      throw new ApiError(400, "Vous ne pouvez pas vous retirer l'accès complet à cette page.");
     }
   }
 }
@@ -400,8 +450,8 @@ function hasSharing(chains: Chains, from: ID | null): boolean {
  *   everyone when the page becomes restricted or stops being so; for holders of public links when
  *   the link changes. Anyone else goes up past the page exactly as before.
  * - A move across a shared boundary, or one that changes the page's own settings: everyone.
- * - A page going to the trash, or deleted, or moved (perhaps under a page in the trash): holders
- *   of public links, which may be anywhere inside.
+ * - A page going to the trash, or deleted, or moved: holders of public links, which may be anywhere
+ *   inside.
  */
 function accessScope(ops: Op[], before: Records, after: Records, chains: Chains): AccessScope | null {
   const users = new Set<ID>();
@@ -410,7 +460,7 @@ function accessScope(ops: Op[], before: Records, after: Records, chains: Chains)
   for (const op of ops) {
     if (op.type === "page.setAccess") {
       const [was, now] = [before.pages[op.id]?.access ?? null, after.pages[op.id]?.access ?? null];
-      everyone ||= Boolean(was?.restricted) !== Boolean(now?.restricted);
+      everyone ||= Boolean(was?.restricted) !== Boolean(now?.restricted) || (was?.members ?? null) !== (now?.members ?? null);
       publicLinks ||= (was?.publicToken ?? null) !== (now?.publicToken ?? null);
       for (const userId of new Set([...Object.keys(was?.grants ?? {}), ...Object.keys(now?.grants ?? {})])) {
         if (was?.grants[userId] !== now?.grants[userId]) users.add(userId);
@@ -420,7 +470,7 @@ function accessScope(ops: Op[], before: Records, after: Records, chains: Chains)
     } else if (op.type === "page.move") {
       const page = before.pages[op.id];
       if (!page || page.parentId === op.parentId) continue;
-      // Moved under a page in the trash, a public page inside goes with it: its link stops there.
+      // A public page inside goes with it, and may leave the reach of its link.
       publicLinks = true;
       everyone ||= page.access !== (after.pages[op.id]?.access ?? null) || hasSharing(chains, page.parentId) || hasSharing(chains, op.parentId);
     }
@@ -480,6 +530,7 @@ async function commit(
     // The chain of parents of every page written to decides who may do it, and who sees the result.
     const chains = await loadChains(trx, workspaceId, ops.flatMap((op) => writeTargets(op, before).pages));
     if (role) authorize(ops, before, chains, userId, role);
+    if (role && !isAdmin(role)) await authorizeRemoval(trx, workspaceId, ops, userId, role);
     let after: Records;
     try {
       after = applyOps(before, ops, ctx);
@@ -488,11 +539,16 @@ async function commit(
       throw error;
     }
     if (role) await authorizeSharing(trx, workspaceId, ops, after, chains, userId, role);
+    // What the server writes on its own authority changes who belongs to the workspace.
+    const scope = accessScope(ops, before, after, chains);
+    // Marked before the entries are written: those carry higher numbers, so a tab that receives them
+    // live is past the mark and is not made to load everything again when it reconnects.
+    if (scope || system) await markAccessChanged(trx, workspaceId);
     const changes = await persistDiff(trx, before, after, { workspaceId, txId, actorId: userId });
 
     const readable = visibleTo((id) => after.pages[id] ?? chains.get(id));
     const visible: Visibility = (change, subscriber) => subscriber.userId !== unseenBy && readable(change, subscriber);
-    return { replayed: false as const, changes, visible, scope: accessScope(ops, before, after, chains) };
+    return { replayed: false as const, changes, visible, scope };
   });
 
   if (!published.replayed) {
@@ -592,11 +648,56 @@ export async function unnameOps(trx: DbTx, workspaceId: ID, userId: ID): Promise
   });
 }
 
-/** Where the journal of a workspace stands: its last entry, or the last one purged if none is left. */
+/**
+ * For someone who stops being a guest: the entries naming them that only hold them below what
+ * their new role gives (read access to a page open to every member, say) are removed, so they are
+ * not left behind their colleagues. Entries that open a restricted page to them stay.
+ */
+export async function narrowingGrantOps(trx: DbTx, workspaceId: ID, userId: ID, role: Role): Promise<Op[]> {
+  const named = await trx
+    .select({ id: pages.id, access: pages.access })
+    .from(pages)
+    .where(and(eq(pages.workspaceId, workspaceId), isNull(pages.databaseId), sql`jsonb_exists(${pages.access}->'grants', ${userId}::text)`));
+  if (named.length === 0) return [];
+  const chains = await loadChains(trx, workspaceId, named.map((page) => page.id));
+  return named.flatMap(({ id, access }): Op[] => {
+    const level = access?.grants[userId];
+    const node = chains.get(id);
+    if (!access || !level || !node) return [];
+    const { [userId]: _given, ...grants } = access.grants;
+    const without = { ...access, grants };
+    const lookup = (pageId: ID) => (pageId === id ? { parentId: node.parentId, access: without } : chains.get(pageId));
+    return covers(resolveAccess(lookup, id, userId, role), level) ? [{ type: "page.setAccess", id, access: without }] : [];
+  });
+}
+
+/** Takes a number of the journal's sequence as the mark of a change of who sees what (`workspaces.accessSeq`). */
+async function markAccessChanged(trx: DbTx, workspaceId: ID): Promise<void> {
+  await trx
+    .update(workspaces)
+    .set({ accessSeq: sql`nextval(pg_get_serial_sequence('changes', 'seq'))` })
+    .where(eq(workspaces.id, workspaceId));
+}
+
+/** Whether who sees what changed in one of the workspaces after `since`: the journal alone cannot catch up then. */
+export async function accessChangedSince(db: Db, workspaceIds: ID[], since: number): Promise<boolean> {
+  if (workspaceIds.length === 0) return false;
+  const [row] = await db
+    .select({ id: workspaces.id })
+    .from(workspaces)
+    .where(and(inArray(workspaces.id, workspaceIds), gt(workspaces.accessSeq, since)))
+    .limit(1);
+  return Boolean(row);
+}
+
+/**
+ * Where the journal of a workspace stands: its last entry, the last one purged if none is left, or
+ * the last change of access if more recent: a tab that loads its data now is past all of them.
+ */
 async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
   const [row] = await db
     .select({
-      seq: sql<number>`greatest(${workspaces.journalFloor}, coalesce((select max(${changes.seq}) from ${changes} where ${changes.workspaceId} = ${workspaceId}), 0))`.mapWith(Number),
+      seq: sql<number>`greatest(${workspaces.journalFloor}, ${workspaces.accessSeq}, coalesce((select max(${changes.seq}) from ${changes} where ${changes.workspaceId} = ${workspaceId}), 0))`.mapWith(Number),
     })
     .from(workspaces)
     .where(eq(workspaces.id, workspaceId));

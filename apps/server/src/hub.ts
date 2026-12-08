@@ -150,6 +150,26 @@ export class Hub {
     }
   }
 
+  /**
+   * Gives the live connections of a person their new role in a workspace at once (`null`: they left
+   * it), before the re-check that follows a change of role runs: what is published meanwhile is
+   * filtered by the role they have now.
+   */
+  setRole(workspaceId: ID, userId: ID, role: Role | null): void {
+    for (const subscriber of this.subscribersIn(workspaceId).keys()) {
+      if (subscriber.userId !== userId) continue;
+      if (role) subscriber.roles.set(workspaceId, role);
+      else subscriber.roles.delete(workspaceId);
+    }
+  }
+
+  /**
+   * Counts the changes of who sees what. Whoever checks access before joining something live
+   * (following a channel, opening a page body) compares it before and after: if it moved, the
+   * re-check may have run before they joined, and they ask for one of their own.
+   */
+  accessEpoch = 0;
+
   /** Registers what must be re-checked when who-sees-what changes in a workspace. Listeners run in order. */
   onAccessChanged(listener: AccessListener): void {
     this.accessListeners.push(listener);
@@ -165,6 +185,7 @@ export class Hub {
    * one can never undo what a newer one decided; those waiting meanwhile are folded into one.
    */
   accessChanged(workspaceId: ID, scope: AccessScope = EVERYONE): Promise<void> {
+    this.accessEpoch++;
     const waiting = this.waiting.get(workspaceId);
     if (waiting) {
       waiting.scope = widened(waiting.scope, scope);

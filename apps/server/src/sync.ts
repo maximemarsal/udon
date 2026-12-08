@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { Db } from "./db";
 import type { Hub, Subscriber } from "./hub";
 import { accessOf, canRead, canWrite, filterVisibleChanges, loadChains, memberRole, pageAccess, rolesOf, type Access } from "./permissions";
-import { changesSince, MAX_CATCH_UP } from "./store";
+import { accessChangedSince, changesSince, MAX_CATCH_UP } from "./store";
 
 const HEARTBEAT_MS = 30_000;
 const MAX_CHANNELS = 200;
@@ -146,6 +146,7 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
 
         if (message.t === "sub") {
           const channels = message.channels.slice(0, MAX_CHANNELS);
+          const epoch = hub.accessEpoch;
           const allowed: { channel: string; workspaceId: ID; role: Role; access: Access }[] = [];
           for (const channel of channels) {
             const found = await followable(db, userId, channel);
@@ -153,6 +154,10 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
           }
           if (ws.readyState !== ws.OPEN) return; // closed while access was being checked
           const names = allowed.map((item) => item.channel);
+          // A channel refused now was followed before, from a tab that has not heard it was closed to
+          // it: told to load it again, the tab finds it is gone.
+          const refused = channels.filter((channel) => !names.includes(channel));
+          if (refused.length > 0) send({ t: "resync", channels: refused });
           // Go live first, then catch up: duplicates are harmless, gaps are not.
           for (const item of allowed) {
             subscriber.roles.set(item.workspaceId, item.role);
@@ -163,14 +168,22 @@ export function attachSync(wss: WebSocketServer, deps: { db: Db; hub: Hub }): vo
               hub.focus(item.channel, subscriber, null);
             }
           }
+          // Access changed while it was being checked: the re-check may have missed this connection.
+          if (hub.accessEpoch !== epoch) {
+            for (const workspaceId of new Set(allowed.map((item) => item.workspaceId))) {
+              void hub.accessChanged(workspaceId, { users: new Set([userId]), publicLinks: false });
+            }
+          }
           catchingUp++;
           try {
             if (message.since !== null && names.length > 0) {
               const workspaceIds = [...new Set(allowed.map((item) => item.workspaceId))];
               const missed = await changesSince(db, workspaceIds, names, message.since);
-              // Too much was missed, or the journal no longer goes back that far: the data is loaded again.
-              if (missed === null || missed.length > MAX_CATCH_UP) send({ t: "resync", channels: names });
-              else {
+              // Too much was missed, the journal no longer goes back that far, or what the person may
+              // see changed meanwhile (the journal does not say what that opened): loaded again.
+              if (missed === null || missed.length > MAX_CATCH_UP || (await accessChangedSince(db, workspaceIds, message.since))) {
+                send({ t: "resync", channels: names });
+              } else {
                 // The journal holds every page of the tree: only those this person may see now leave.
                 const visible = await filterVisibleChanges(db, missed, userId, subscriber.roles);
                 if (visible.length > 0) send({ t: "changes", changes: visible });

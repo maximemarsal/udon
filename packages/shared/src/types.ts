@@ -23,7 +23,14 @@ export interface FileRef {
 
 export type PropValue = string | number | boolean | string[] | DateValue | FileRef[] | null;
 
-export type AccessLevel = "none" | "read" | "write";
+/**
+ * What someone may do with a page, from least to most: read it, comment on it, edit it, and
+ * with full access also decide who else reaches it (sharing, public link).
+ */
+export type AccessLevel = "none" | "read" | "comment" | "write" | "full";
+
+/** The levels a page can give every member at once; "no access" is `restricted`. */
+export type MembersLevel = Exclude<AccessLevel, "none">;
 
 /**
  * Who reaches a page, when it differs from the rest of the workspace. Pages inside inherit it.
@@ -32,6 +39,8 @@ export type AccessLevel = "none" | "read" | "write";
 export interface PageAccess {
   /** When true, members reach the page only through an entry in `grants`. */
   restricted: boolean;
+  /** When not restricted, what every member gets here; absent, what the page above gives (full access at the top). */
+  members?: MembersLevel | null;
   /** Level per user id. An entry wins over the workspace role, for members and guests alike. */
   grants: Record<ID, AccessLevel>;
   /** Secret of the public read-only link, when one is enabled. */

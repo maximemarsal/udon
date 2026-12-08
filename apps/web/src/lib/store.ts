@@ -7,6 +7,7 @@ import {
   newId,
   OpError,
   parseChannel,
+  canWrite,
   resolveAccess,
   treeChannel,
   writeTargets,
@@ -513,7 +514,7 @@ function perform(ops: Op[], origin: "change" | Direction, onVerdict?: (accepted:
     const readOnly = (pageId: ID) => {
       if (!state.records.pages[pageId]) return false; // created by this very batch, or checked by the server
       const access = resolveAccess((id) => state.records.pages[id], pageId, userId, role);
-      return access !== "write" && access !== "admin";
+      return !canWrite(access);
     };
     return (targets.root && role === "guest") || targets.pages.some(readOnly);
   });

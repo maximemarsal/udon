@@ -57,6 +57,34 @@
       "when": 1796690763898,
       "tag": "0007_handy_reptil",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1796737926078,
+      "tag": "0008_brainy_krista_starr",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796738381664,
+      "tag": "0009_mean_butterfly",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1796738641286,
+      "tag": "0010_square_harry_osborn",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796738901949,
+      "tag": "0011_search_folding",
+      "breakpoints": true
     }
   ]
 }

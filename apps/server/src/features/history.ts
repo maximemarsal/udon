@@ -1,62 +1,81 @@
 import { newId, type ID, type PageVersion } from "@app/shared";
-import { and, desc, eq, inArray, notInArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import * as Y from "yjs";
 import type { Deps } from "../app";
 import type { Db } from "../db";
-import { pages, pageVersions, user as users } from "../db/schema";
+import { pageDocs, pages, pageVersions, user as users } from "../db/schema";
 import { ApiError } from "../errors";
 import { canWrite } from "../permissions";
-import { takeWriters } from "./documents";
+import { takeAuthors } from "./documents";
 import { idParam, requirePage, requireUser, UNKNOWN_PERSON } from "./http";
 import { bodyText, documentFromState, replaceBody } from "./text";
 
 /** A page being edited gets a new version at most this often. */
 const VERSION_INTERVAL_MS = 10 * 60 * 1000;
-const MAX_VERSIONS_PER_PAGE = 50;
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
 
-/** Saves a state of a page body, with everyone who wrote in it since the version before, and forgets the oldest ones beyond the cap. */
+/**
+ * Which versions of a page stay, newest first: all of the last day, then the last of each hour for a
+ * week, then the last of each day for three months. A page worked on every day keeps months of
+ * history, at a few hundred versions at most.
+ */
+export function versionsToKeep(versions: { id: ID; createdAt: Date }[], now: number): Set<ID> {
+  const kept = new Set<ID>();
+  const buckets = new Set<string>();
+  for (const version of [...versions].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())) {
+    const age = now - version.createdAt.getTime();
+    if (age < DAY) {
+      kept.add(version.id);
+      continue;
+    }
+    if (age >= 90 * DAY) continue;
+    const span = age < 7 * DAY ? HOUR : DAY;
+    const bucket = `${span}:${Math.floor(version.createdAt.getTime() / span)}`;
+    if (buckets.has(bucket)) continue;
+    buckets.add(bucket);
+    kept.add(version.id);
+  }
+  return kept;
+}
+
+/** Saves a state of a page body, with everyone who wrote in it since the version before, and thins out the older ones. */
 export async function saveVersion(db: Db, input: { pageId: ID; state: Uint8Array; contributors: ID[] }): Promise<void> {
   const [page] = await db.select({ title: pages.title }).from(pages).where(eq(pages.id, input.pageId)).limit(1);
   if (!page) return;
   await db
     .insert(pageVersions)
     .values({ id: newId(), pageId: input.pageId, state: input.state, title: page.title, contributors: input.contributors });
-  const kept = await db
-    .select({ id: pageVersions.id })
+  const versions = await db
+    .select({ id: pageVersions.id, createdAt: pageVersions.createdAt })
     .from(pageVersions)
-    .where(eq(pageVersions.pageId, input.pageId))
-    .orderBy(desc(pageVersions.createdAt))
-    .limit(MAX_VERSIONS_PER_PAGE);
-  if (kept.length === MAX_VERSIONS_PER_PAGE) {
-    await db.delete(pageVersions).where(
-      and(
-        eq(pageVersions.pageId, input.pageId),
-        notInArray(pageVersions.id, kept.map((row) => row.id)),
-      ),
-    );
-  }
+    .where(eq(pageVersions.pageId, input.pageId));
+  const kept = versionsToKeep(versions, Date.now());
+  const dropped = versions.filter((version) => !kept.has(version.id)).map((version) => version.id);
+  if (dropped.length > 0) await db.delete(pageVersions).where(inArray(pageVersions.id, dropped));
 }
 
 /**
- * Called on every save of a body: keeps a version when the last one is old enough.
- * Returns whether it did, so the caller knows the contributors it passed have been named.
+ * Asked before a body is saved: when the last version is old enough, the state stored until now,
+ * which this save is about to replace. That state is what a version keeps: had it kept the state
+ * being saved, what was written just before a change (a page emptied by mistake) would be in no version.
+ * A page nobody has written in yet has nothing worth going back to.
  */
-export async function saveVersionIfDue(
-  db: Db,
-  saved: { pageId: ID; state: Uint8Array; text: string; contributors: ID[] },
-): Promise<boolean> {
+export async function stateToKeep(db: Db, pageId: ID): Promise<Uint8Array | null> {
   const [latest] = await db
     .select({ createdAt: pageVersions.createdAt })
     .from(pageVersions)
-    .where(eq(pageVersions.pageId, saved.pageId))
+    .where(eq(pageVersions.pageId, pageId))
     .orderBy(desc(pageVersions.createdAt))
     .limit(1);
-  // A page nobody has written in yet has nothing worth going back to.
-  if (!latest && saved.text.trim() === "") return false;
-  if (latest && Date.now() - latest.createdAt.getTime() < VERSION_INTERVAL_MS) return false;
-  await saveVersion(db, { pageId: saved.pageId, state: saved.state, contributors: saved.contributors });
-  return true;
+  if (latest && Date.now() - latest.createdAt.getTime() < VERSION_INTERVAL_MS) return null;
+  const [stored] = await db
+    .select({ state: pageDocs.state })
+    .from(pageDocs)
+    .where(and(eq(pageDocs.pageId, pageId), sql`btrim(${pageDocs.text}) <> ''`))
+    .limit(1);
+  return stored ? new Uint8Array(stored.state) : null;
 }
 
 export function registerHistoryRoutes(app: Hono, deps: Deps): void {
@@ -123,7 +142,7 @@ export function registerHistoryRoutes(app: Hono, deps: Deps): void {
       if (!connection.document) throw new ApiError(409, "Cette page ne peut pas être restaurée pour le moment.");
       // What is being replaced becomes a version itself: a restore can always be undone. It is the
       // work of whoever wrote since the last version, or simply kept by the person restoring.
-      const writers = takeWriters(page.id);
+      const writers = takeAuthors(page.id);
       await saveVersion(db, {
         pageId: page.id,
         state: Y.encodeStateAsUpdate(connection.document),

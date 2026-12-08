@@ -5,7 +5,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { t } from "../i18n";
 import { openPageDoc, type PageDoc } from "../lib/collab";
 import { colorOf } from "../lib/collab-state";
-import { useResolvedThreads } from "../lib/comments";
+import { useOpenThreads } from "../lib/comments";
 import { useStore, VISITOR_ID } from "../lib/store";
 import { openComments, useUi, type Peer } from "../lib/ui-state";
 import { cx } from "../ui";
@@ -57,15 +57,15 @@ interface TextProps {
   nested?: Omit<NestedTextProps, "pageId" | "doc" | "editable">;
 }
 
-/** Discussions of the page that are resolved, shared by the body with the texts nested in it. */
-const ResolvedThreads = createContext<RefObject<ReadonlySet<ID>> | null>(null);
+/** Discussions of the page still open, shared by the body with the texts nested in it. */
+const OpenThreads = createContext<RefObject<ReadonlySet<ID>> | null>(null);
 
 /** One editable text of a page document, with its menus: the body of the page, or the content of a synced block. */
 function Text({ pageId, doc, synced, editable, nested }: TextProps) {
   // Null for a visitor reading a page published on the web: the stand-in the public page uses is not an account.
   const user = useStore((state) => (state.user?.id === VISITOR_ID ? null : state.user));
   const own = useRef<ReadonlySet<ID>>(NO_THREADS);
-  const resolved = useContext(ResolvedThreads) ?? own;
+  const open = useContext(OpenThreads) ?? own;
   // Discussions belong to people with an account, and show where the page they are about is on screen.
   const discussed = Boolean(user) && (nested?.commentable ?? true);
   const [link, setLink] = useState<LinkTarget | null>(null);
@@ -91,7 +91,7 @@ function Text({ pageId, doc, synced, editable, nested }: TextProps) {
         handleClick(view, pos, event) {
           const target = event.target as HTMLElement;
           const threadId = discussed ? commentAt(target) : null;
-          if (threadId && !resolved.current.has(threadId)) openComments(threadId);
+          if (threadId && open.current.has(threadId)) openComments(threadId);
 
           // Links drawn by a block (a bookmark, a file) open by themselves; while reading, so do links of the text.
           const anchor = target.closest("a");
@@ -148,9 +148,9 @@ function Text({ pageId, doc, synced, editable, nested }: TextProps) {
 
   return (
     <div className={cx("editor", !discussed && "is-visitor", synced ? "fade-in" : "invisible")}>
-      <ResolvedThreads value={resolved}>
+      <OpenThreads value={open}>
         <EditorContent editor={editor} />
-      </ResolvedThreads>
+      </OpenThreads>
       {editor && editable && (
         <>
           <SelectionToolbar editor={editor} pageId={pageId} commentable={discussed} />
@@ -160,7 +160,7 @@ function Text({ pageId, doc, synced, editable, nested }: TextProps) {
         </>
       )}
       <SuggestionMenu editor={editor} />
-      {user && !nested && <ResolvedComments pageId={pageId} known={own} />}
+      {user && !nested && <OpenComments pageId={pageId} known={own} />}
     </div>
   );
 }
@@ -174,19 +174,23 @@ function writtenLink(view: EditorView, anchor: HTMLAnchorElement): string | null
 const NO_THREADS: ReadonlySet<ID> = new Set();
 
 /**
- * Text whose discussion is resolved stops being highlighted, without touching the document.
- * `known` lets the click handler of the editor tell a live discussion from a resolved one.
+ * Only text whose discussion is open on this page is highlighted, without touching the document:
+ * a mark outlives its discussion once resolved or deleted, and travels with text copied elsewhere.
+ * `known` lets the click handler of the editor tell such a mark from a live discussion.
  */
-function ResolvedComments({ pageId, known }: { pageId: ID; known: RefObject<ReadonlySet<ID>> }) {
-  const ids = useResolvedThreads(pageId);
+function OpenComments({ pageId, known }: { pageId: ID; known: RefObject<ReadonlySet<ID>> }) {
+  const ids = useOpenThreads(pageId);
   known.current = ids;
   const css = useMemo(
     () =>
       [...ids]
         .filter((id) => /^[\w-]+$/.test(id))
-        .map((id) => `.editor [data-comment="${id}"]{background:none;border-bottom:0;cursor:inherit}`)
+        .map((id) => `.editor:not(.is-visitor) [data-comment="${id}"]{${OPEN_MARK}}`)
         .join(""),
     [ids],
   );
   return css ? <style>{css}</style> : null;
 }
+
+const OPEN_MARK =
+  "background:color-mix(in srgb,var(--comment-mark) 26%,transparent);border-bottom:2px solid color-mix(in srgb,var(--comment-mark) 75%,transparent);cursor:pointer";

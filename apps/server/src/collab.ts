@@ -1,12 +1,13 @@
 import { Database } from "@hocuspocus/extension-database";
-import { Hocuspocus, type Connection } from "@hocuspocus/server";
+import { Connection, Hocuspocus, MessageType } from "@hocuspocus/server";
 import { eq, inArray, sql } from "drizzle-orm";
 import type { WebSocket } from "ws";
 import { z } from "zod";
 import { getSessionUser, type Auth } from "./auth";
 import type { Db } from "./db";
 import { pageDocs, pages } from "./db/schema";
-import { noteWriter, onDocumentStored } from "./features/documents";
+import { noteWriter, onDocumentStored, takeUnsaved } from "./features/documents";
+import { stateToKeep } from "./features/history";
 import type { Hub } from "./hub";
 import { accessOf, canRead, canWrite, findPublicPage, loadChains, pageAccess, rolesOf, type Access } from "./permissions";
 
@@ -16,11 +17,44 @@ const PUBLIC_TOKEN_PREFIX = "public:";
 const uuid = z.uuid();
 const FORBIDDEN = { code: 4403, reason: "forbidden" };
 
-/** Who is behind a connection to a page body: a signed-in person, or the holder of a public link. */
-type Reader = { userId: string; name: string } | { publicToken: string };
+/**
+ * Who is behind a connection to a page body: a signed-in person, or the holder of a public link;
+ * with the workspace of the page and `hub.accessEpoch` as access was checked.
+ */
+type Reader = ({ userId: string; name: string } | { publicToken: string }) & { workspaceId?: string; epoch?: number };
 
 /** What a visitor without an account is called on the cursors of others, in the languages of the interface. */
 const VISITOR_NAMES = new Set(["Visiteur", "Visitor"]);
+
+/** The type of a Hocuspocus message: it follows the name of the document, a length-prefixed string. */
+function messageType(message: Uint8Array): number | null {
+  let offset = 0;
+  const varUint = (): number | null => {
+    let value = 0;
+    for (let shift = 0; offset < message.length && shift < 35; shift += 7) {
+      const byte = message[offset++]!;
+      value += (byte & 0x7f) * 2 ** shift;
+      if (byte < 0x80) return value;
+    }
+    return null;
+  };
+  const length = varUint();
+  if (length === null) return null;
+  offset += length;
+  return varUint();
+}
+
+/**
+ * Someone reading through a public link is not told who else has the page open, as on any page
+ * published on the web. Hocuspocus sends presence to every connection of a document, from places no
+ * hook reaches (the first message of a connection among them): the connection is where it stops.
+ */
+const send = Connection.prototype.send;
+Connection.prototype.send = function (this: Connection, message: Uint8Array) {
+  const reader = this.context as Reader | undefined;
+  if (reader && "publicToken" in reader && messageType(message) === MessageType.Awareness) return;
+  send.call(this, message);
+};
 
 function pageIdOf(documentName: string): string | null {
   if (!documentName.startsWith(DOCUMENT_PREFIX)) return null;
@@ -50,6 +84,7 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
     debounce: 1_500,
     maxDebounce: 8_000,
     async onAuthenticate({ token, documentName, requestHeaders, connectionConfig }): Promise<Reader> {
+      const epoch = hub.accessEpoch;
       const pageId = pageIdOf(documentName);
       if (!pageId) throw new Error("unauthorized");
       let reader: Reader;
@@ -63,7 +98,17 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
       const found = await rights(reader, pageId);
       if (!found?.read) throw new Error("forbidden");
       if (!found.write) connectionConfig.readOnly = true;
-      return reader;
+      return { ...reader, workspaceId: found.workspaceId, epoch };
+    },
+    // Access changed between the check and now: the re-check may have run before this connection
+    // joined its document, so it asks for one of its own.
+    async connected({ context }) {
+      const reader = context as Reader;
+      if (reader.workspaceId === undefined || reader.epoch === hub.accessEpoch) return;
+      void hub.accessChanged(
+        reader.workspaceId,
+        "userId" in reader ? { users: new Set([reader.userId]), publicLinks: false } : { users: new Set(), publicLinks: true },
+      );
     },
     // Presence is what each browser says of itself: it is rewritten here with who the connection is,
     // so that nobody's cursor can carry the name, or the place in the list of readers, of someone else.
@@ -97,7 +142,10 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
         async store({ documentName, state, document }) {
           const pageId = pageIdOf(documentName);
           if (!pageId) return;
+          const wrote = takeUnsaved(pageId);
           const values = { pageId, state: new Uint8Array(state), updatedAt: new Date() };
+          // Read before it is replaced: when a version is due, it keeps the state stored until now.
+          const previous = await stateToKeep(db, pageId).catch((error: unknown) => (console.error(error), null));
           // Only while the page exists: one deleted for good while open has nowhere to be saved.
           const [stored] = await db
             .insert(pageDocs)
@@ -110,7 +158,7 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
             .onConflictDoUpdate({ target: pageDocs.pageId, set: { state: sql`excluded.state`, updatedAt: sql`excluded.updated_at` } })
             .returning({ pageId: pageDocs.pageId });
           if (!stored) return closeAll(documentName);
-          await onDocumentStored(db, { pageId, state: values.state, document }).catch((error) => console.error(error));
+          await onDocumentStored(db, { pageId, document, wrote, previous }).catch((error) => console.error(error));
         },
       }),
     ],

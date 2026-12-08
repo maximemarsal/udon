@@ -7,17 +7,16 @@ import { firstReadable } from "../store";
 import { requireUser, requireWorkspace } from "./http";
 
 const MAX_HITS = 30;
+/** Title matches leave at least this many places to matches in the text: a large database does not hide every page. */
+const BODY_SHARE = 10;
 const EXCERPT_RADIUS = 60;
 
-const ACCENTED = "àáâãäåçèéêëìíîïñòóôõöùúûüýÿ";
-const PLAIN = "aaaaaaceeeeiiiinooooouuuuyy";
-// Capitals are listed too: under the "C" locale, `lower` leaves accented capitals as they are.
-const FROM = ACCENTED + ACCENTED.toUpperCase();
-const TO = PLAIN + PLAIN;
-
-/** The database-side twin of `foldText`: lower case, common accents removed. Needs no extension. */
+/**
+ * The database-side twin of `foldText`: lower case, accents removed, one character for one. Defined
+ * by the migration `search_folding`, which indexes titles and texts by it.
+ */
 function folded(column: SQL | typeof pages.title | typeof pageDocs.text): SQL {
-  return sql`translate(lower(${column}), ${FROM}, ${TO})`;
+  return sql`app_fold(${column})`;
 }
 
 const hitColumns = {
@@ -63,43 +62,41 @@ export function registerSearchRoutes(app: Hono, deps: Deps): void {
     const inTitle = sql`${folded(pages.title)} like ${`%${escaped}%`}`;
     const reader = { userId: user.id, workspaceId };
 
-    // Titles first, those that start with the words first: the order results are shown in.
+    // Titles first: those that start with the words, then pages before the rows of a database, the
+    // most recently changed first. This is the order results are shown in.
     const byTitle = await firstReadable(db, reader, MAX_HITS, (offset, size) =>
       db
         .select(hitColumns)
         .from(pages)
         .where(and(live, inTitle))
-        .orderBy(desc(sql`${folded(pages.title)} like ${`${escaped}%`}`), asc(pages.title), asc(pages.id))
+        .orderBy(
+          desc(sql`${folded(pages.title)} like ${`${escaped}%`}`),
+          desc(isNull(pages.databaseId)),
+          desc(pages.updatedAt),
+          asc(pages.id),
+        )
         .limit(size)
         .offset(offset),
       // Nothing a person cannot open may show in their results, not even a title; nor what sits in the trash.
       { live: true },
     );
-    const byBody = await firstReadable(db, reader, MAX_HITS - byTitle.length, (offset, size) =>
+    const byBody = await firstReadable(db, reader, MAX_HITS - Math.min(byTitle.length, MAX_HITS - BODY_SHARE), (offset, size) =>
       db
         .select({ ...hitColumns, ...excerptColumns(needle) })
         .from(pageDocs)
         .innerJoin(pages, eq(pages.id, pageDocs.pageId))
         .where(and(live, not(inTitle), sql`${folded(pageDocs.text)} like ${`%${escaped}%`}`))
-        .orderBy(asc(pages.title), asc(pages.id))
+        .orderBy(desc(isNull(pages.databaseId)), desc(pages.updatedAt), asc(pages.id))
         .limit(size)
         .offset(offset),
       { live: true },
     );
 
-    const titled = new Set(byTitle.map((row) => row.id));
     const excerpts = new Map(byBody.map((row) => [row.id, excerptOf(row)]));
-    const rank = (page: { id: ID; title: string }) => {
-      if (!titled.has(page.id)) return 2;
-      return foldText(page.title).startsWith(needle) ? 0 : 1;
-    };
-    const hits: SearchHit[] = [...byTitle, ...byBody]
-      .sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title))
-      .slice(0, MAX_HITS)
-      .map((page) => ({
-        page: { id: page.id, title: page.title, icon: page.icon, kind: page.kind, parentId: page.parentId, databaseId: page.databaseId },
-        excerpt: excerpts.get(page.id) ?? null,
-      }));
+    const hits: SearchHit[] = [...byTitle.slice(0, MAX_HITS - byBody.length), ...byBody].map((page) => ({
+      page: { id: page.id, title: page.title, icon: page.icon, kind: page.kind, parentId: page.parentId, databaseId: page.databaseId },
+      excerpt: excerpts.get(page.id) ?? null,
+    }));
     return c.json({ hits });
   });
 }

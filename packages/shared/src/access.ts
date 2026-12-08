@@ -1,15 +1,28 @@
 import type { Op } from "./ops";
 import type { AccessLevel, ID, Page, Records, Role } from "./types";
 
-export type EffectiveAccess = "none" | "read" | "write" | "admin";
+export type EffectiveAccess = AccessLevel | "admin";
+
+const RANK: Record<EffectiveAccess, number> = { none: 0, read: 1, comment: 2, write: 3, full: 4, admin: 5 };
+
+/** Whether `access` gives at least what `level` gives. */
+export const covers = (access: EffectiveAccess, level: EffectiveAccess): boolean => RANK[access] >= RANK[level];
+
+export const canRead = (access: EffectiveAccess): boolean => RANK[access] >= RANK.read;
+export const canComment = (access: EffectiveAccess): boolean => RANK[access] >= RANK.comment;
+export const canWrite = (access: EffectiveAccess): boolean => RANK[access] >= RANK.write;
+/** Whether the person decides who else reaches the page: sharing settings and public link. */
+export const canShare = (access: EffectiveAccess): boolean => RANK[access] >= RANK.full;
 
 /**
  * What a person may do with a page. The same function decides on the server and shapes the interface.
  *
- * - Owners and administrators always have full access, so no page can be locked away from everyone.
+ * - Owners and administrators always have every right, so no page can be locked away from everyone.
  * - Otherwise the closest page on the way up that names the person decides (a row counts as inside
  *   its database). A page marked restricted stops the search: without an entry, there is no access.
- * - With nothing on the way up, members may write and guests have no access.
+ *   For a member, a page that gives members a level decides too.
+ * - With nothing on the way up, members have full access and guests none.
+ * - A guest never decides who else reaches a page: full access given to a guest is editing.
  *
  * `lookup` returns the pages the caller knows; an unknown ancestor ends the walk.
  */
@@ -25,11 +38,27 @@ export function resolveAccess(
     const page = lookup(cursor);
     if (!page) break;
     const granted: AccessLevel | undefined = page.access?.grants[userId];
-    if (granted !== undefined) return granted;
+    if (granted !== undefined) return role === "guest" && granted === "full" ? "write" : granted;
     if (page.access?.restricted) return "none";
+    if (role === "member" && page.access?.members) return page.access.members;
     cursor = page.parentId;
   }
-  return role === "member" ? "write" : "none";
+  return role === "member" ? "full" : "none";
+}
+
+/**
+ * The page whose settings decide access below `from` (itself included), or null when nothing on
+ * the way up has any: moving a page from under one to under another changes who sees it.
+ */
+export function sharingSource(lookup: (id: ID) => Pick<Page, "parentId" | "access"> | undefined, from: ID | null): ID | null {
+  let cursor = from;
+  for (let guard = 0; cursor !== null && guard < 1_000; guard++) {
+    const page = lookup(cursor);
+    if (!page) return null;
+    if (page.access) return cursor;
+    cursor = page.parentId;
+  }
+  return null;
 }
 
 /**

@@ -1,23 +1,15 @@
-import type { Comment, CommentMention, ID, Member, Page } from "@app/shared";
+import type { Comment, ID, Page } from "@app/shared";
 import { Check, MessageSquare, MoreHorizontal, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { personName, t } from "../i18n";
 import { createThread, deleteComment, editComment, replyToThread, setThreadResolved, useComments } from "../lib/comments";
+import { useCanComment, useCanEdit } from "../lib/hooks";
 import { notify, useStore } from "../lib/store";
 import { closeComments, useUi } from "../lib/ui-state";
 import { Avatar, Button, cx, IconButton, menuItem, panel } from "../ui";
-import {
-  CommentBody,
-  matchingPeople,
-  Mentionable,
-  MentionBackdrop,
-  mentionQueryAt,
-  MentionSuggestions,
-  shiftMentions,
-  trimmed,
-  useMentionable,
-} from "./mentions";
+import { Composer } from "./Composer";
+import { CommentBody, Mentionable, useMentionable } from "./mentions";
 import { exactTime, timeAgo } from "./time";
 
 interface Thread {
@@ -38,8 +30,10 @@ const failed = (error: unknown) => notify(error instanceof Error ? error.message
 /** The discussions of a page, in a panel beside it. */
 export function CommentsPanel({ page }: { page: Page }) {
   const comments = useComments(page.id);
-  const people = useMentionable(page);
+  const people = useMentionable(page.id);
+  const may = { comment: useCanComment(page), edit: useCanEdit(page) };
   const focusedId = useUi((state) => state.comments.threadId);
+  const asked = useUi((state) => state.comments.asked);
   const threads = useMemo(() => threadsOf(comments), [comments]);
   const open = threads.filter((thread) => thread.root.resolvedAt === null);
   const resolved = threads.filter((thread) => thread.root.resolvedAt !== null);
@@ -47,8 +41,8 @@ export function CommentsPanel({ page }: { page: Page }) {
   const [flash, setFlash] = useState<ID | null>(null);
   const list = useRef<HTMLDivElement>(null);
 
-  // Something asked for one discussion (a click on commented text, a notification): bring it into view.
-  // The id may name a reply; its discussion is what gets shown.
+  // Something asked for one discussion (a click on commented text, a notification): bring it into
+  // view, and the passage it is about too. The id may name a reply; its discussion is what gets shown.
   const focusedThread = focusedId ? (comments.find((comment) => comment.id === focusedId)?.threadId ?? null) : null;
   useEffect(() => {
     if (!focusedThread) return;
@@ -56,10 +50,11 @@ export function CommentsPanel({ page }: { page: Page }) {
     if (!thread) return;
     setTab(thread.root.resolvedAt === null ? "open" : "resolved");
     setFlash(focusedThread);
+    document.querySelector(`.editor [data-comment="${CSS.escape(focusedThread)}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     const timer = setTimeout(() => setFlash(null), 1_600);
     return () => clearTimeout(timer);
-    // Only when the request changes, not each time the discussions refresh.
-  }, [focusedThread]); // eslint-disable-line react-hooks/exhaustive-deps
+    // Only when asked, not each time the discussions refresh.
+  }, [focusedThread, asked]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useLayoutEffect(() => {
     if (flash) list.current?.querySelector(`[data-thread="${flash}"]`)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -98,7 +93,7 @@ export function CommentsPanel({ page }: { page: Page }) {
       </div>
       <div ref={list} className="min-h-0 flex-1 space-y-2 overflow-y-auto px-3 pb-6">
         <Mentionable.Provider value={people}>
-          {tab === "open" && (
+          {tab === "open" && may.comment && (
             <Composer
               placeholder={t("Ajouter un commentaire sur la page…")}
               submitLabel={t("Commenter")}
@@ -111,7 +106,7 @@ export function CommentsPanel({ page }: { page: Page }) {
               {tab === "open" ? t("Aucune discussion ouverte sur cette page.") : t("Aucune discussion résolue.")}
             </div>
           ) : (
-            shown.map((thread) => <ThreadCard key={thread.root.id} thread={thread} flashing={flash === thread.root.id} />)
+            shown.map((thread) => <ThreadCard key={thread.root.id} thread={thread} flashing={flash === thread.root.id} may={may} />)
           )}
         </Mentionable.Provider>
       </div>
@@ -119,9 +114,18 @@ export function CommentsPanel({ page }: { page: Page }) {
   );
 }
 
-function ThreadCard({ thread, flashing }: { thread: Thread; flashing: boolean }) {
+/** What the person may do in the discussions of the page, as the server decides it. */
+interface Rights {
+  comment: boolean;
+  edit: boolean;
+}
+
+function ThreadCard({ thread, flashing, may }: { thread: Thread; flashing: boolean; may: Rights }) {
   const { root, replies } = thread;
   const isResolved = root.resolvedAt !== null;
+  const me = useStore((state) => state.user?.id);
+  // Closing a discussion is for those who edit the page, or who took part in it.
+  const mayResolve = may.comment && (may.edit || [root, ...replies].some((comment) => comment.authorId === me));
   return (
     <section
       data-thread={root.id}
@@ -137,18 +141,20 @@ function ThreadCard({ thread, flashing }: { thread: Thread; flashing: boolean })
       <CommentItem
         comment={root}
         actions={
-          <IconButton
-            label={isResolved ? t("Rouvrir la discussion") : t("Résoudre la discussion")}
-            onClick={() => void setThreadResolved(root, !isResolved).catch(failed)}
-          >
-            {isResolved ? <RotateCcw className="size-3.5" /> : <Check className="size-4" />}
-          </IconButton>
+          mayResolve && (
+            <IconButton
+              label={isResolved ? t("Rouvrir la discussion") : t("Résoudre la discussion")}
+              onClick={() => void setThreadResolved(root, !isResolved).catch(failed)}
+            >
+              {isResolved ? <RotateCcw className="size-3.5" /> : <Check className="size-4" />}
+            </IconButton>
+          )
         }
       />
       {replies.map((reply) => (
         <CommentItem key={reply.id} comment={reply} />
       ))}
-      {!isResolved && (
+      {!isResolved && may.comment && (
         <div className="mt-2">
           <Composer compact placeholder={t("Répondre…")} submitLabel={t("Répondre")} onSubmit={(body, mentions) => replyToThread(root.pageId, root.id, body, mentions)} />
         </div>
@@ -229,154 +235,5 @@ function CommentItem({ comment, actions }: { comment: Comment; actions?: React.R
         )}
       </div>
     </article>
-  );
-}
-
-/**
- * A text box that sends on Enter (Shift+Enter for a new line) and keeps the text when sending fails.
- * Typing "@" offers the people who may open the page; a mention is the name in the text plus a note of whom it stands for.
- */
-function Composer({
-  placeholder,
-  submitLabel,
-  onSubmit,
-  onCancel,
-  initial,
-  compact = false,
-  autoFocus = false,
-}: {
-  placeholder: string;
-  submitLabel: string;
-  onSubmit(body: string, mentions: CommentMention[]): Promise<void>;
-  onCancel?(): void;
-  initial?: { body: string; mentions: CommentMention[] };
-  compact?: boolean;
-  autoFocus?: boolean;
-}) {
-  const people = useContext(Mentionable);
-  const [draft, setDraft] = useState({ text: initial?.body ?? "", mentions: initial?.mentions ?? [] });
-  const { text, mentions } = draft;
-  const [caret, setCaret] = useState(text.length);
-  const [sending, setSending] = useState(false);
-  const [focused, setFocused] = useState(autoFocus);
-  const [scrollTop, setScrollTop] = useState(0);
-  // The list of people: which one is highlighted, and the "@" it was closed on with Escape.
-  const [active, setActive] = useState(0);
-  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
-  const area = useRef<HTMLTextAreaElement>(null);
-  /** Where the caret goes once a picked name is in the text. */
-  const caretAfter = useRef<number | null>(null);
-
-  useLayoutEffect(() => {
-    const element = area.current;
-    if (!element) return;
-    element.style.height = "auto";
-    element.style.height = `${element.scrollHeight}px`;
-    if (caretAfter.current !== null) {
-      element.setSelectionRange(caretAfter.current, caretAfter.current);
-      caretAfter.current = null;
-    }
-  }, [text]);
-
-  useEffect(() => {
-    if (!autoFocus || !area.current) return;
-    area.current.focus();
-    area.current.setSelectionRange(area.current.value.length, area.current.value.length);
-  }, [autoFocus]);
-
-  const typing = focused ? mentionQueryAt(text, caret, mentions) : null;
-  const suggested = typing && typing.at !== dismissedAt ? matchingPeople(people, typing.query) : [];
-
-  const pick = (member: Member) => {
-    if (!typing) return;
-    const name = `@${member.name}`;
-    const next = `${text.slice(0, typing.at)}${name} ${text.slice(caret)}`;
-    const named = { userId: member.userId, start: typing.at, length: name.length };
-    caretAfter.current = typing.at + name.length + 1;
-    setCaret(caretAfter.current);
-    setDraft({ text: next, mentions: [...shiftMentions(mentions, text, next), named].sort((a, b) => a.start - b.start) });
-  };
-
-  const submit = async () => {
-    const sent = trimmed(text, mentions);
-    if (!sent.body || sending) return;
-    setSending(true);
-    try {
-      await onSubmit(sent.body, sent.mentions);
-      setDraft({ text: "", mentions: [] });
-    } catch (error) {
-      failed(error);
-    } finally {
-      setSending(false);
-    }
-  };
-
-  const expanded = !compact || focused || text !== "";
-  return (
-    <div className={cx("rounded-md border border-line-strong bg-bg focus-within:border-accent", !compact && "p-1")}>
-      <div className="relative">
-        <MentionBackdrop text={text} mentions={mentions} scrollTop={scrollTop} />
-        <textarea
-          ref={area}
-          rows={1}
-          value={text}
-          placeholder={placeholder}
-          aria-label={placeholder}
-          className="relative block max-h-40 w-full resize-none bg-transparent px-2 py-1.5 text-sm placeholder:text-faint"
-          onChange={(event) => {
-            const next = event.target.value;
-            setDraft({ text: next, mentions: shiftMentions(mentions, text, next) });
-            setCaret(event.target.selectionStart);
-            setActive(0);
-            setDismissedAt(null);
-          }}
-          onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
-          onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
-          onFocus={() => setFocused(true)}
-          onBlur={() => setFocused(false)}
-          onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
-            if (suggested.length > 0 && typing) {
-              // While the list is open the keys that would send or leave choose or close instead.
-              const move = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-              if (move !== 0) setActive((active + move + suggested.length) % suggested.length);
-              else if (event.key === "Enter" || event.key === "Tab") pick(suggested[Math.min(active, suggested.length - 1)]!);
-              else if (event.key === "Escape") setDismissedAt(typing.at);
-              else return;
-              event.preventDefault();
-              event.stopPropagation();
-            } else if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              void submit();
-            } else if (event.key === "Escape" && onCancel) {
-              event.stopPropagation();
-              onCancel();
-            }
-          }}
-        />
-      </div>
-      {suggested.length > 0 && (
-        <MentionSuggestions people={suggested} active={Math.min(active, suggested.length - 1)} onPick={pick} onHover={setActive} />
-      )}
-      {expanded && (
-        <div className="flex justify-end gap-1 px-1 pb-1">
-          {onCancel && (
-            <Button className="h-7 px-2" onMouseDown={(event) => event.preventDefault()} onClick={onCancel}>
-              {t("Annuler")}
-            </Button>
-          )}
-          <Button
-            variant="primary"
-            className="h-7 px-2.5"
-            disabled={text.trim() === "" || sending}
-            // Keeps the text box focused, so the button does not vanish under the click.
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => void submit()}
-          >
-            {submitLabel}
-          </Button>
-        </div>
-      )}
-    </div>
   );
 }

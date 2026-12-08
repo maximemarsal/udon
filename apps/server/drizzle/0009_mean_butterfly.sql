@@ -1,0 +1,1 @@
+ALTER TABLE "invites" ADD COLUMN "claimed_by" text;

@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import type { CommentMention, Page, PageAccess, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
 import {
+  type AnyPgColumn,
   bigint,
   bigserial,
   boolean,
@@ -82,6 +83,12 @@ export const workspaces = pgTable("workspaces", {
   createdAt: timestamptz("created_at").notNull().defaultNow(),
   /** The last journal entry removed by the purge: what came before it can no longer be caught up on. */
   journalFloor: bigint("journal_floor", { mode: "number" }).notNull().default(0),
+  /**
+   * A number of the journal's sequence taken when who sees what last changed (sharing, roles,
+   * someone removed): a tab that comes back from before it loads its data again, since the journal
+   * alone does not say what such a change opened or closed.
+   */
+  accessSeq: bigint("access_seq", { mode: "number" }).notNull().default(0),
 });
 
 export const members = pgTable(
@@ -113,6 +120,8 @@ export const invites = pgTable("invites", {
   /** When set, the link works once. */
   singleUse: boolean("single_use").notNull().default(false),
   usedAt: timestamptz("used_at"),
+  /** For a single-use invitation, the account created with it: nobody else may use it then. */
+  claimedBy: text("claimed_by"),
   revokedAt: timestamptz("revoked_at"),
 });
 
@@ -253,8 +262,10 @@ export const comments = pgTable(
     pageId: uuid("page_id")
       .notNull()
       .references(() => pages.id, { onDelete: "cascade" }),
-    /** Id of the first comment of the discussion (its own id for that first comment). */
-    threadId: uuid("thread_id").notNull(),
+    /** Id of the first comment of the discussion (its own id for that first comment): deleting it deletes the replies. */
+    threadId: uuid("thread_id")
+      .notNull()
+      .references((): AnyPgColumn => comments.id, { onDelete: "cascade" }),
     authorId: text("author_id").notNull(),
     body: text("body").notNull(),
     /** People named in the body: which part of it stands for whom. */
@@ -281,12 +292,17 @@ export const notifications = pgTable(
     pageId: uuid("page_id")
       .notNull()
       .references(() => pages.id, { onDelete: "cascade" }),
-    commentId: uuid("comment_id"),
+    /** The comment it is about, if any: what was said about a comment goes with it. */
+    commentId: uuid("comment_id").references(() => comments.id, { onDelete: "cascade" }),
     excerpt: text("excerpt").notNull().default(""),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
     readAt: timestamptz("read_at"),
   },
-  (table) => [index("notifications_user_idx").on(table.userId, table.createdAt)],
+  (table) => [
+    index("notifications_user_idx").on(table.userId, table.createdAt),
+    index("notifications_comment_idx").on(table.commentId),
+    index("notifications_page_idx").on(table.pageId),
+  ],
 );
 
 /**

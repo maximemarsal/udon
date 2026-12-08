@@ -1,4 +1,4 @@
-import { foldText, type ID, type Page } from "@app/shared";
+import { canWrite, foldText, isInTrash, resolveAccess, type ID, type Page } from "@app/shared";
 import { CornerDownRight, Search } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { useMemo, useState } from "react";
@@ -8,22 +8,28 @@ import { cx, panel } from "../ui";
 import { PageIcon } from "./PageIcon";
 import { isInside } from "./treeMove";
 
+/** Enough to pick from; a name typed finds the others. */
+const MAX_LISTED = 50;
+
 /** Picks where a page goes: the top of the workspace, or inside another page. */
 export function MoveDialog({ page, onMove, onClose }: { page: Page; onMove(parentId: ID | null): void; onClose(): void }) {
   const pages = useStore((state) => state.records.pages);
+  const user = useStore((state) => state.user);
+  const role = useStore((state) => state.workspace?.role);
   const [query, setQuery] = useState("");
   const needle = foldText(query.trim());
 
-  // Pages hold pages; databases hold rows. A page cannot go inside itself or anything it contains.
-  const destinations = useMemo(
-    () =>
-      Object.values(pages)
-        .filter((item) => item.kind === "page" && !item.databaseId && !item.deletedAt && !isInside(pages, item.id, page.id))
-        .filter((item) => foldText(item.title).includes(needle))
-        .sort((a, b) => a.title.localeCompare(b.title))
-        .slice(0, 50),
-    [pages, page.id, needle],
-  );
+  // Pages hold pages; databases hold rows. A page goes where the person may add one, never inside
+  // itself or anything it contains, nor in the trash.
+  const matches = useMemo(() => {
+    if (!user || !role) return [];
+    const writable = (id: ID) => canWrite(resolveAccess((other) => pages[other], id, user.id, role));
+    return Object.values(pages)
+      .filter((item) => item.kind === "page" && !item.databaseId && !isInTrash(pages, item.id) && !isInside(pages, item.id, page.id))
+      .filter((item) => foldText(item.title).includes(needle) && writable(item.id))
+      .sort((a, b) => a.title.localeCompare(b.title));
+  }, [pages, page.id, needle, user, role]);
+  const destinations = matches.slice(0, MAX_LISTED);
   // Two pages may bear the same name, a page and its copy to begin with: where each one sits tells them apart.
   const whereIs = (item: Page): string => {
     const names: string[] = [];
@@ -59,7 +65,7 @@ export function MoveDialog({ page, onMove, onClose }: { page: Page; onMove(paren
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
             {needle === "" && (
-              <button type="button" className={choice} disabled={page.parentId === null} onClick={() => onMove(null)}>
+              <button type="button" className={choice} disabled={page.parentId === null || role === "guest"} onClick={() => onMove(null)}>
                 <CornerDownRight className="size-4 flex-none text-muted" /> {t("Racine de l'espace")}
               </button>
             )}
@@ -73,6 +79,11 @@ export function MoveDialog({ page, onMove, onClose }: { page: Page; onMove(paren
               </button>
             ))}
             {destinations.length === 0 && needle !== "" && <p className="px-3 py-5 text-center text-muted">{t("Aucune page ne correspond.")}</p>}
+            {matches.length > MAX_LISTED && (
+              <p className="px-3 py-2 text-center text-xs text-faint">{matches.length - MAX_LISTED === 1
+                  ? t("Et 1 autre : tapez un nom pour la trouver.")
+                  : t("Et {count} autres : tapez un nom pour les trouver.", { count: matches.length - MAX_LISTED })}</p>
+            )}
           </div>
         </Dialog.Content>
       </Dialog.Portal>

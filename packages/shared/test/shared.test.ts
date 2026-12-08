@@ -5,11 +5,14 @@ import {
   applyOps,
   createDatabaseOps,
   emptyRecords,
+  isInTrash,
   newId,
   OpError,
   positionBetween,
   propertiesOf,
   queryView,
+  referencedIds,
+  trashedAbove,
   viewColumns,
   type Change,
   type Op,
@@ -98,10 +101,41 @@ describe("reducer", () => {
     expect(() => applyOps(records, [{ type: "page.move", id: a, parentId: b, position: "a0" }], ctx)).toThrow(/inside itself/);
   });
 
+  it("puts nothing under a page in the trash, and brings back nothing that would show nowhere", () => {
+    const [top, middle, child, other] = [newId(), newId(), newId(), newId()];
+    let records = applyOps(
+      emptyRecords(),
+      [
+        { type: "page.create", id: top, parentId: null, kind: "page", position: "a0" },
+        { type: "page.create", id: middle, parentId: top, kind: "page", position: "a0" },
+        { type: "page.create", id: child, parentId: middle, kind: "page", position: "a0" },
+        { type: "page.create", id: other, parentId: null, kind: "page", position: "a1" },
+        { type: "page.trash", id: child },
+        { type: "page.trash", id: top },
+      ],
+      ctx,
+    );
+    expect(trashedAbove(records.pages, child)?.id).toBe(top);
+    expect(isInTrash(records.pages, middle)).toBe(true);
+    expect(isInTrash(records.pages, other)).toBe(false);
+    // The middle page is not in the trash itself, but under a page that is.
+    expect(() => applyOps(records, [{ type: "page.create", id: newId(), parentId: middle, kind: "page", position: "a1" }], ctx)).toThrow(/trash/);
+    expect(() => applyOps(records, [{ type: "page.move", id: other, parentId: middle, position: "a1" }], ctx)).toThrow(/trash/);
+    expect(() => applyOps(records, [{ type: "page.restore", id: child }], ctx)).toThrow(/trash/);
+
+    // Moved out first, it comes back where it can be seen; or it comes back once what holds it does.
+    const moved = applyOps(records, [{ type: "page.move", id: child, parentId: null, position: "a2" }, { type: "page.restore", id: child }], ctx);
+    expect(moved.pages[child]).toMatchObject({ parentId: null, deletedAt: null });
+    records = applyOps(records, [{ type: "page.restore", id: top }, { type: "page.restore", id: child }], ctx);
+    expect(records.pages[child]).toMatchObject({ parentId: middle, deletedAt: null });
+    expect(referencedIds({ type: "page.restore", id: child }).ancestorsOf).toEqual([child]);
+    expect(referencedIds({ type: "page.create", id: other, parentId: middle, kind: "page", position: "a0" }).ancestorsOf).toEqual([middle]);
+  });
+
   it("drops the sharing settings of a page that becomes a row: a row is shared through its database", () => {
     const { db, records } = setup();
     const id = newId();
-    const access = { restricted: true, grants: { "user-1": "write" as const }, publicToken: "t".repeat(40) };
+    const access = { restricted: true, members: null, grants: { "user-1": "write" as const }, publicToken: "t".repeat(43) };
     const shared = applyOps(
       records,
       [

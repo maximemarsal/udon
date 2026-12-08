@@ -1,5 +1,8 @@
 import {
   byPosition,
+  canComment,
+  canShare,
+  canWrite,
   resolveAccess,
   type EffectiveAccess,
   type ID,
@@ -31,8 +34,17 @@ export function useAccess(page: Page | undefined): EffectiveAccess {
 
 /** Whether the person may change this page. */
 export function useCanEdit(page: Page | undefined): boolean {
-  const access = useAccess(page);
-  return access === "write" || access === "admin";
+  return canWrite(useAccess(page));
+}
+
+/** Whether the person may take part in the discussions of this page. */
+export function useCanComment(page: Page | undefined): boolean {
+  return canComment(useAccess(page));
+}
+
+/** Whether the person decides who else reaches this page. */
+export function useCanShare(page: Page | undefined): boolean {
+  return canShare(useAccess(page));
 }
 
 export const ROOT = "root";
@@ -60,6 +72,20 @@ const sameList = <T,>(known: T[] | undefined, list: T[]): known is T[] =>
  * is in it did not change: editing a database row, or a page elsewhere in the tree, then draws
  * nothing again in the sidebar.
  */
+/**
+ * Where the sidebar lists a page: under its parent, at the top level, or nowhere (`null`).
+ * A parent that is not loaded here is one the person cannot read, and the page was shared on its
+ * own: it goes at the top. A page without settings of its own is read through its parent, so its
+ * missing parent is a database row, loaded with its database only: like the row, it stays out of
+ * the tree, rather than show at the top until the database is opened.
+ */
+export function listedUnder(pages: Record<ID, Page>, page: Page): string | null {
+  if (page.deletedAt || page.databaseId) return null;
+  if (page.parentId === null) return ROOT;
+  if (pages[page.parentId]) return page.parentId;
+  return page.access ? ROOT : null;
+}
+
 function outlineOf(pages: Record<ID, Page>): Outline {
   if (outlined?.pages === pages) return outlined.outline;
   const previous = outlined?.outline;
@@ -67,8 +93,8 @@ function outlineOf(pages: Record<ID, Page>): Outline {
   let trashed: Page[] = [];
   for (const page of Object.values(pages)) {
     if (page.deletedAt) trashed.push(page);
-    if (page.deletedAt || page.databaseId) continue;
-    const key = page.parentId && pages[page.parentId] ? page.parentId : ROOT;
+    const key = listedUnder(pages, page);
+    if (key === null) continue;
     const list = tree.get(key);
     if (list) list.push(page);
     else tree.set(key, [page]);

@@ -98,14 +98,16 @@ export function SearchDialog() {
     setFailed(false);
     const text = query.trim();
     if (!open || !workspaceId || text === "") return;
-    let cancelled = false;
+    // Stopping the request, not only ignoring its answer, keeps a fast typist from queuing searches on the server.
+    const request = new AbortController();
     const timer = setTimeout(() => {
-      api<{ hits: SearchHit[] }>("GET", `/api/workspaces/${workspaceId}/search?q=${encodeURIComponent(text)}`)
-        .then(({ hits }) => !cancelled && setResult({ query: text, hits }))
-        .catch(() => !cancelled && setFailed(true));
+      const url = `/api/workspaces/${workspaceId}/search?q=${encodeURIComponent(text)}`;
+      api<{ hits: SearchHit[] }>("GET", url, undefined, {}, request.signal)
+        .then(({ hits }) => !request.signal.aborted && setResult({ query: text, hits }))
+        .catch(() => !request.signal.aborted && setFailed(true));
     }, 180);
     return () => {
-      cancelled = true;
+      request.abort();
       clearTimeout(timer);
     };
   }, [query, open, workspaceId]);

@@ -221,18 +221,55 @@ describe("accepting an invitation", () => {
     expect((await alice.page(plan)).access).toBeNull();
   });
 
-  it("joins and opens the page in one go, even after whoever invited has left", async () => {
+  it("joins and opens the page in one go", async () => {
     const shared = newId();
     expect(await alice.status([page(shared, null, "Dossier")])).toBe(200);
+    const frank = new Client("frank");
+    expect((await frank.join(await invite({ role: "guest", pageId: shared, singleUse: true }))).status).toBe(200);
+    expect([...(await frank.sees())]).toEqual([shared]);
+  });
+
+  it("stop working when whoever made them is no longer an administrator: nobody comes back through a link of their own", async () => {
     const eve = new Client("eve");
     expect((await eve.join(await invite({ role: "member" }))).status).toBe(200);
     expect((await alice.request("POST", member(eve.userId), { role: "admin" })).status).toBe(200);
-    const token = await invite({ role: "guest", pageId: shared, singleUse: true }, eve);
-    expect((await eve.request("DELETE", member(eve.userId))).status).toBe(200);
+    const [own, demoted] = [await invite({ role: "member" }, eve), await invite({ role: "member" }, eve)];
+    const kept = await invite({ role: "member" });
 
-    const frank = new Client("frank");
-    expect((await frank.join(token)).status).toBe(200);
-    expect([...(await frank.sees())]).toEqual([shared]);
+    expect((await alice.request("POST", member(eve.userId), { role: "member" })).status).toBe(200);
+    expect((await eve.request("GET", `/api/invites/${demoted}`)).status).toBe(404);
+    expect((await alice.request("DELETE", member(eve.userId))).status).toBe(200);
+    expect((await eve.request("POST", `/api/invites/${own}/accept`)).status).toBe(404);
+    expect(await eve.request("GET", "/api/me").then((result) => (result.data as { workspaces: unknown[] }).workspaces)).toEqual([]);
+    // Those made by administrators still in place keep working.
+    expect((await new Client("gus").join(kept)).status).toBe(200);
+  });
+
+  it("let a single-use link create one account only", async () => {
+    const token = await invite({ role: "member", singleUse: true });
+    const [first, second] = [new Client("hana"), new Client("ivan")];
+    expect((await first.signUp(token)).status).toBe(200);
+    // The link is claimed by the account it created, even before it is accepted.
+    expect((await second.signUp(token)).status).toBe(403);
+    expect((await first.request("POST", `/api/invites/${token}/accept`)).status).toBe(200);
+  });
+
+  it("promote a guest invited as a member, without holding them below their colleagues", async () => {
+    const [handbook, restricted] = [newId(), newId()];
+    expect(await alice.status([page(handbook, null, "Guide"), page(restricted, null, "Direction")])).toBe(200);
+    const jade = new Client("jade");
+    expect((await jade.join(await invite({ role: "guest", pageId: handbook }))).status).toBe(200);
+    expect(await alice.status([access(restricted, { restricted: true, grants: { [jade.userId]: "read" } })])).toBe(200);
+    expect(await jade.status([{ type: "page.update", id: handbook, patch: { title: "Guide de Jade" } }])).toBe(403);
+
+    expect((await jade.request("POST", `/api/invites/${await invite({ role: "member" })}/accept`)).status).toBe(200);
+    const listed = await alice.request<{ members: { userId: string; role: string }[] }>("GET", `/api/workspaces/${workspaceId}/members`);
+    expect(listed.data.members.find((person) => person.userId === jade.userId)?.role).toBe("member");
+    // The read access the guest invitation gave her only narrowed what members get: it is gone.
+    expect((await alice.page(handbook)).access).toBeNull();
+    expect(await jade.status([{ type: "page.update", id: handbook, patch: { title: "Guide de Jade" } }])).toBe(200);
+    // What opened a restricted page to her stays.
+    expect((await alice.page(restricted)).access?.grants[jade.userId]).toBe("read");
   });
 });
 
@@ -251,7 +288,7 @@ describe("removing someone", () => {
     const settings = (id: string) => live.changes.filter((change) => change.id === id && change.op === "upsert").at(-1)?.record as Page | undefined;
     await until(() => settings(named) !== undefined && settings(alsoNamed) !== undefined);
     expect(settings(named)!.access).toBeNull();
-    expect(settings(alsoNamed)!.access).toEqual({ restricted: true, grants: { [bob.userId]: "write" }, publicToken: null });
+    expect(settings(alsoNamed)!.access).toEqual({ restricted: true, members: null, grants: { [bob.userId]: "write" }, publicToken: null });
     expect(settings(named)!.seq).toBeGreaterThan(0);
     expect((await alice.page(named)).access).toBeNull();
     live.close();

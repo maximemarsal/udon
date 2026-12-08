@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { createDatabaseOps, newId, positionsAfter, type Op, type Page } from "@app/shared";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
@@ -19,7 +20,8 @@ import { databaseRows, databaseSnapshot, executeTx, ROWS_PER_PAGE } from "../src
  * The store runs here without HTTP, on a database that counts every query it is sent.
  */
 const here = path.dirname(fileURLToPath(import.meta.url));
-const client = new PGlite();
+// The extensions the server loads: the migrations need them.
+const client = new PGlite({ extensions: { pg_trgm } });
 let queries = 0;
 const db = drizzle(client, { schema, logger: { logQuery: () => void queries++ } }) as unknown as Db;
 const hub = new Hub();
