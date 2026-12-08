@@ -681,9 +681,8 @@ async function rowsPage(db: Db, databaseId: ID, after: RowCursor | null): Promis
       and(
         eq(pages.databaseId, databaseId),
         isNull(pages.deletedAt),
-        after
-          ? sql`(${pages.position} collate "C" > ${after.position} collate "C" or (${pages.position} = ${after.position} and ${pages.id} > ${after.id}))`
-          : undefined,
+        // Compared as a pair, in the order of the index: each page starts where the last one ended, without reading the rows before.
+        after ? sql`(${pages.position} collate "C", ${pages.id}) > (${after.position} collate "C", ${after.id}::uuid)` : undefined,
       ),
     )
     .orderBy(sql`${pages.position} collate "C"`, asc(pages.id))
@@ -700,7 +699,7 @@ async function rowsPage(db: Db, databaseId: ID, after: RowCursor | null): Promis
 export async function databaseSnapshot(db: Db, database: Page): Promise<DatabaseSnapshot> {
   // Read first: the rows read after it are at least as recent, and what changes later comes on the live channel.
   const seq = await currentSeq(db, database.workspaceId);
-  const [propertyRows, viewRows, first, [counted]] = await Promise.all([
+  const [propertyRows, viewRows, first, [counted], [end]] = await Promise.all([
     db.select().from(properties).where(eq(properties.databaseId, database.id)),
     db.select().from(views).where(eq(views.databaseId, database.id)),
     rowsPage(db, database.id, null),
@@ -708,6 +707,11 @@ export async function databaseSnapshot(db: Db, database: Page): Promise<Database
       .select({ total: sql<number>`count(*)::int` })
       .from(pages)
       .where(and(eq(pages.databaseId, database.id), isNull(pages.deletedAt))),
+    // Templates and the trash included: a row restored or made from a template never lands on a new row's place.
+    db
+      .select({ last: sql<string | null>`max(${pages.position} collate "C")` })
+      .from(pages)
+      .where(eq(pages.databaseId, database.id)),
   ]);
   return {
     seq,
@@ -717,6 +721,7 @@ export async function databaseSnapshot(db: Db, database: Page): Promise<Database
     rows: first.rows,
     total: Math.min(counted?.total ?? first.rows.length, MAX_ROWS_PER_DATABASE),
     next: first.next,
+    last: end?.last ?? null,
   };
 }
 

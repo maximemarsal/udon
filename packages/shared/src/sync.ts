@@ -85,6 +85,11 @@ export interface DatabaseSnapshot {
   total: number;
   /** Where the next rows start, for `GET /api/databases/:id/rows?after=`; `null` when all are here. */
   next: string | null;
+  /**
+   * The last position of the database, rows still to come, templates and the trash included: a row
+   * added before every row has arrived goes after it.
+   */
+  last: string | null;
 }
 
 export interface DatabaseRowsPage {

@@ -188,9 +188,25 @@ async function loadWorkspace(workspaceId: ID, replace: boolean): Promise<void> {
 /** The latest load of each database: an earlier one still fetching rows gives way to it. */
 const databaseLoads = new Map<ID, number>();
 let loadCount = 0;
+/**
+ * Databases loaded again to drop what the server no longer sends. The drop waits for a load that gets
+ * every row: one cut short by the network, or overtaken by another load, hands it over to the next.
+ */
+const replacing = new Set<ID>();
+/** The last position each database had when it was loaded, the rows of it not here included. */
+const databaseEnds = new Map<ID, string>();
+
+/**
+ * Where a database ends as far as this tab knows: after its rows here and after those still to come
+ * or in the trash, which the server counted when the database was loaded. A row added goes after it.
+ */
+export function databaseEnd(databaseId: ID, rows: Page[]): string | null {
+  return rows.reduce<string | null>((max, row) => (max === null || row.position > max ? row.position : max), databaseEnds.get(databaseId) ?? null);
+}
 
 function setProgress(databaseId: ID, progress: { loaded: number; total: number } | null): void {
   set((state) => {
+    if (!progress && !state.databaseProgress[databaseId]) return state;
     const { [databaseId]: _done, ...others } = state.databaseProgress;
     return { databaseProgress: progress ? { ...state.databaseProgress, [databaseId]: progress } : others };
   });
@@ -200,37 +216,39 @@ function setProgress(databaseId: ID, progress: { loaded: number; total: number }
  * Loads a database: its schema, its views and its first rows, shown at once, then the rest of its
  * rows page after page. The live channel is followed from the first page on, so that nothing
  * written meanwhile is missed. With `replace`, what the server no longer sends is dropped once
- * every row has arrived.
+ * every row has arrived. Until then the database says it is still loading, even while a load cut
+ * short waits to be tried again: what is shown is not all of it.
  */
 async function loadDatabase(databaseId: ID, replace: boolean): Promise<void> {
   const load = ++loadCount;
   databaseLoads.set(databaseId, load);
+  if (replace) replacing.add(databaseId);
   // `user` is a new object at every sign-in: comparing it tells a new session, even of the same person.
   const { user, workspace } = get();
   // Signed out, moved to another workspace, forgotten, or loaded again meanwhile: what arrives is no longer wanted.
   const wanted = () =>
     Boolean(workspace) && get().user === user && get().workspace?.id === workspace?.id && databaseLoads.get(databaseId) === load && get().databases[databaseId] !== "missing";
 
-  const snapshot = await api<DatabaseSnapshot>("GET", `/api/databases/${databaseId}/snapshot`);
-  if (!wanted()) return;
-  const stale = <T extends { seq: number }>(record: T) => record.seq <= snapshot.seq;
-  const drop = replace
-    ? (records: Records): Records => ({
-        pages: { ...records.pages },
-        properties: withoutKeys(records.properties, (p) => !(p.databaseId === databaseId && stale(p))),
-        views: withoutKeys(records.views, (view) => !(view.databaseId === databaseId && stale(view))),
-      })
-    : undefined;
-  commitBase(
-    mergeSnapshot(get().base, { pages: [snapshot.database, ...snapshot.rows], properties: snapshot.properties, views: snapshot.views }, drop),
-    { databases: { ...get().databases, [databaseId]: "ready" } },
-  );
-  sync.subscribe(databaseChannel(databaseId), snapshot.seq);
-
-  const sent = new Set(snapshot.rows.map((row) => row.id));
-  let next = snapshot.next;
   try {
-    while (next) {
+    const snapshot = await api<DatabaseSnapshot>("GET", `/api/databases/${databaseId}/snapshot`);
+    if (!wanted()) return;
+    if (snapshot.last) databaseEnds.set(databaseId, snapshot.last);
+    const stale = <T extends { seq: number }>(record: T) => record.seq <= snapshot.seq;
+    const drop = replacing.has(databaseId)
+      ? (records: Records): Records => ({
+          pages: { ...records.pages },
+          properties: withoutKeys(records.properties, (p) => !(p.databaseId === databaseId && stale(p))),
+          views: withoutKeys(records.views, (view) => !(view.databaseId === databaseId && stale(view))),
+        })
+      : undefined;
+    commitBase(
+      mergeSnapshot(get().base, { pages: [snapshot.database, ...snapshot.rows], properties: snapshot.properties, views: snapshot.views }, drop),
+      { databases: { ...get().databases, [databaseId]: "ready" } },
+    );
+    sync.subscribe(databaseChannel(databaseId), snapshot.seq);
+
+    const sent = new Set(snapshot.rows.map((row) => row.id));
+    for (let next = snapshot.next; next; ) {
       setProgress(databaseId, { loaded: sent.size, total: Math.max(snapshot.total, sent.size) });
       const page = await api<DatabaseRowsPage>("GET", `/api/databases/${databaseId}/rows?after=${encodeURIComponent(next)}`);
       if (!wanted()) return;
@@ -238,13 +256,15 @@ async function loadDatabase(databaseId: ID, replace: boolean): Promise<void> {
       commitBase(mergeSnapshot(get().base, { pages: page.rows }));
       next = page.next;
     }
-  } finally {
-    if (databaseLoads.get(databaseId) === load) setProgress(databaseId, null);
-  }
-  // A row the server did not send, and that has not changed since, is gone or hidden from this person.
-  if (replace) {
-    const base = get().base;
-    commitBase({ ...base, pages: withoutKeys(base.pages, (page) => !(page.databaseId === databaseId && stale(page) && !sent.has(page.id))) });
+    // A row the server did not send, and that has not changed since, is gone or hidden from this person.
+    if (replacing.delete(databaseId)) {
+      const base = get().base;
+      commitBase({ ...base, pages: withoutKeys(base.pages, (page) => !(page.databaseId === databaseId && stale(page) && !sent.has(page.id))) });
+    }
+    setProgress(databaseId, null);
+  } catch (error) {
+    // A load another one took over has nothing more to say: its failure is not the database's.
+    if (wanted()) throw error;
   }
 }
 
@@ -256,12 +276,11 @@ export function ensureDatabase(databaseId: ID): void {
   const attempt = (delay: number): void => {
     loadDatabase(databaseId, false).catch((error) => {
       if (get().workspace?.id !== workspaceId) return;
-      if (error instanceof ApiError && error.status < 500) {
-        set((state) => ({ databases: { ...state.databases, [databaseId]: "missing" } }));
-      } else {
-        // The network or the server is having a moment: the database is not gone.
-        setTimeout(() => attempt(Math.min(delay * 2, 15_000)), delay);
-      }
+      if (error instanceof ApiError && error.status === 401) return resetSession("anonymous");
+      // Refused, even after some of its rows arrived: what did arrive goes too.
+      if (error instanceof ApiError && error.status < 500) return forgetDatabase(databaseId);
+      // The network or the server is having a moment: the database is not gone.
+      setTimeout(() => attempt(Math.min(delay * 2, 15_000)), delay);
     });
   };
   attempt(1_000);
@@ -311,6 +330,8 @@ async function refreshMembers(): Promise<void> {
 /** Forgets a database this person may no longer read, with its rows, schema and views. */
 function forgetDatabase(databaseId: ID): void {
   unfollowDatabase(databaseId);
+  replacing.delete(databaseId);
+  setProgress(databaseId, null);
   const base = get().base;
   commitBase(
     {
@@ -516,6 +537,8 @@ window.addEventListener("beforeunload", (event) => {
 function resetSession(boot: BootStatus): void {
   sync.stop();
   announced.clear();
+  replacing.clear();
+  databaseEnds.clear();
   clearEditors();
   closeCollab();
   tombstones.clear();

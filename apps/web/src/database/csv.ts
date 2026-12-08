@@ -16,7 +16,7 @@ import {
   type ValueContext,
 } from "@app/shared";
 import { locale, plural, t } from "../i18n";
-import { mutate, notify } from "../lib/store";
+import { databaseEnd, mutate, notify } from "../lib/store";
 import { csvRow, parseCsv, protectCell, separatorOf, unprotectCell } from "./csv-text";
 import { plain } from "./editors";
 import { parseNumber, parseTypedDay, uniqueName } from "./meta";
@@ -141,8 +141,7 @@ export async function importCsv(input: string, databaseId: ID, properties: Prope
     }
   };
 
-  const last = rows.reduce<string | null>((max, row) => (max === null || row.position > max ? row.position : max), null);
-  const positions = positionsAfter(last, lines.length);
+  const positions = positionsAfter(databaseEnd(databaseId, rows), lines.length);
   const creations = lines.map((cells, index): Op => {
     const props: Record<ID, PropValue> = {};
     columns.forEach((column, position) => {

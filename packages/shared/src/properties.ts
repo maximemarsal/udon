@@ -67,6 +67,11 @@ interface ValueMemo {
   /** Rollups and formulas being computed, to notice one that reads itself. */
   running: Set<string>;
   /**
+   * How many times a computation was cut short: a value reading itself, or too long a chain. What was
+   * being computed then depends on where the reading started, and is not remembered.
+   */
+  cuts: number;
+  /**
    * What each rollup and formula read while it was computed, beyond its own row: other pages
    * (`p:id`), other rollups and formulas (`k:row:property`), the rows pointing at a row through a
    * relation (`r:relation:row`), and the clock (`now`). Its own row needs no note: its key names it.
@@ -95,6 +100,7 @@ const newMemo = (): ValueMemo => ({
   reverse: new Map(),
   names: new Map(),
   running: new Set(),
+  cuts: 0,
   deps: new Map(),
   dependents: new Map(),
   frames: [],
@@ -141,7 +147,11 @@ function tracked<T>(memo: ValueMemo, key: string, page: Page, compute: () => T):
 }
 
 function forgetDeps(memo: ValueMemo, key: string): void {
-  for (const node of memo.deps.get(key) ?? []) memo.dependents.get(node)?.delete(key);
+  for (const node of memo.deps.get(key) ?? []) {
+    const readers = memo.dependents.get(node);
+    // Nothing kept for what nobody reads any more: rows come and go for as long as the tab stays open.
+    if (readers?.delete(key) && readers.size === 0) memo.dependents.delete(node);
+  }
   memo.deps.delete(key);
 }
 
@@ -166,8 +176,12 @@ function invalidate(memo: ValueMemo, keys: string[], nodes: string[]): void {
   }
 }
 
-/** The ids a row contributes to the rows on the other side of a relation, in the order they come. */
-const linksOf = (page: Page | undefined, forwardId: ID): ID[] => (isLiveRow(page) && isIdList(page.props[forwardId]) ? page.props[forwardId] : []);
+/**
+ * The ids a row of `databaseId` contributes to the rows on the other side of its relation `forwardId`.
+ * A page that left the database keeps its values, but no longer counts.
+ */
+const linksOf = (page: Page | undefined, databaseId: ID | undefined, forwardId: ID): ID[] =>
+  isLiveRow(page) && page.databaseId === databaseId && isIdList(page.props[forwardId]) ? page.props[forwardId] : [];
 
 const sameIds = (a: ID[], b: ID[]) => a.length === b.length && a.every((id, index) => id === b[index]);
 
@@ -220,8 +234,8 @@ export function nextValueContext(previous: ValueContext | undefined, records: Re
     let moved = false;
     for (const [old, next] of changed) {
       if (old?.databaseId !== databaseId && next?.databaseId !== databaseId) continue;
-      const was = linksOf(old, forwardId);
-      const is = linksOf(next, forwardId);
+      const was = linksOf(old, databaseId, forwardId);
+      const is = linksOf(next, databaseId, forwardId);
       if (sameIds(was, is) && (is.length === 0 || old?.position === next?.position)) continue;
       moved = true;
       for (const target of [...was, ...is]) stale.push(`r:${forwardId}:${target}`);
@@ -548,7 +562,10 @@ const MAX_NESTING = 60;
  * without end. A chain that never comes back to itself goes through untouched.
  */
 function guarded<T>(memo: ValueMemo, key: string, compute: () => T, looped: () => T): T {
-  if (memo.running.has(key) || memo.running.size > MAX_NESTING) return looped();
+  if (memo.running.has(key) || memo.running.size > MAX_NESTING) {
+    memo.cuts++;
+    return looped();
+  }
   memo.running.add(key);
   try {
     return compute();
@@ -735,6 +752,7 @@ function formula(page: Page, property: Property, ctx: ValueContext, budget?: For
   }
   const spending = budget ?? newFormulaBudget();
   const start = spending.left;
+  const cuts = memo.cuts;
   const scope: FormulaScope = {
     pageId: page.id,
     // Read only by the formulas that ask for the time: only those follow the clock.
@@ -762,8 +780,8 @@ function formula(page: Page, property: Property, ctx: ValueContext, budget?: For
       },
     ),
   );
-  // Only a result is remembered: a failure may be the reader's, whose budget ran out, and not this formula's.
-  memo.formulas.set(key, { value, cost: start - spending.left });
+  // Only a whole result is remembered: a failure may be the reader's, whose budget ran out, and not this formula's.
+  if (memo.cuts === cuts) memo.formulas.set(key, { value, cost: start - spending.left });
   (spending.paid ??= new Set()).add(key);
   return value;
 }
@@ -849,11 +867,12 @@ export function readValue(page: Page, property: Property, ctx: ValueContext = NO
       const cached = memo.values.get(key);
       if (cached !== undefined) return cached;
       // Asked for while being computed, a value is empty for whoever asks; the computation under way then replaces it.
+      const cuts = memo.cuts;
       const value =
         property.type === "formula"
           ? formulaResult(page, property, ctx)
           : tracked(memo, key, page, () => guarded(memo, key, () => rollup(page, property, ctx), () => null));
-      memo.values.set(key, value);
+      if (memo.cuts === cuts) memo.values.set(key, value);
       return value;
     }
     default:

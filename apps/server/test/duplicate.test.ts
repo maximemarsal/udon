@@ -10,6 +10,7 @@ import {
   type DatabaseSnapshot,
   type Op,
   type Page,
+  type SearchHit,
   type Property,
   type ServerMessage,
   type WorkspaceSnapshot,
@@ -536,6 +537,8 @@ describe("templates of a database", () => {
     const snapshot = await alice.database(quotes.databaseId);
     const numbered = snapshot.rows.filter((row) => typeof row.props[status] === "number");
     expect(numbered.map((row) => row.template ?? false)).toEqual([false, false]);
+    // What the templates held under it meant something else: it goes.
+    expect(snapshot.rows.filter((row) => row.template).map((row) => row.props[status])).toEqual([undefined, undefined]);
   });
 
   it("are the only pages a row can be made from", async () => {
@@ -544,5 +547,26 @@ describe("templates of a database", () => {
     // A template outside a database cannot exist.
     const loose = await alice.request("POST", "/api/tx", { workspaceId, txId: newId(), ops: [{ ...(page(newId(), "Seul", null, "a7") as object), template: true }] });
     expect(loose.status).toBe(400);
+  });
+
+  it("are left out of search, where pages and rows are looked for", async () => {
+    const found = await alice.request<{ hits: SearchHit[] }>("GET", `/api/workspaces/${workspaceId}/search?q=${encodeURIComponent("devis type")}`);
+    expect(found.data.hits.map((hit) => hit.page.title)).toEqual(["Devis type"]);
+    expect(found.data.hits[0]!.page.id).not.toBe(template);
+  });
+
+  it("make rows whose own databases keep their templates", async () => {
+    // A template holding a database of its own, which has a template of its own.
+    const steps = createDatabaseOps({ parentId: template, position: "a0", title: "Étapes", titlePropertyName: "Nom", viewName: "Table" });
+    const step = newId();
+    await alice.tx(workspaceId, [...steps.ops, { ...(page(step, "Étape type", steps.databaseId, "a0") as Extract<Op, { type: "page.create" }>), template: true }]);
+
+    const made = await fromTemplate(template);
+    expect(made.status).toBe(200);
+    const copies = made.data.changes.flatMap((change) => (change.entity === "page" && change.op === "upsert" ? [change.record] : []));
+    expect(copies.find((copy) => copy.id === made.data.pageId)!.template).toBeUndefined();
+    const database = copies.find((copy) => copy.kind === "database" && copy.parentId === made.data.pageId)!;
+    const inside = await alice.database(database.id);
+    expect(inside.rows.map((row) => [row.title, row.template])).toEqual([["Étape type", true]]);
   });
 });

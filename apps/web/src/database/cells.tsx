@@ -7,6 +7,7 @@ import {
   isDerived,
   isFileList,
   isIdList,
+  isLiveRow,
   isMirror,
   optionsOf,
   readValue,
@@ -170,7 +171,7 @@ export function ValueDisplay({ page, property, values, wrap, readOnly }: { page:
       return people.length ? people.map((id) => <Person key={id} id={id} values={values} />) : null;
     }
     case "relation": {
-      const rows = isIdList(value) ? value.filter((id) => values.records?.pages[id] && !values.records.pages[id]!.deletedAt) : [];
+      const rows = isIdList(value) ? value.filter((id) => isLiveRow(values.records?.pages[id])) : [];
       return rows.length ? rows.map((id) => <PageChip key={id} id={id} values={values} />) : null;
     }
     case "files": {

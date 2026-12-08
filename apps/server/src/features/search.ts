@@ -58,7 +58,8 @@ export function registerSearchRoutes(app: Hono, deps: Deps): void {
     const needle = foldText((c.req.query("q") ?? "").trim().slice(0, 200));
     if (needle === "") return c.json({ hits: [] satisfies SearchHit[] });
     const escaped = needle.replace(/[\\%_]/g, "\\$&");
-    const live = and(eq(pages.workspaceId, workspaceId), isNull(pages.deletedAt));
+    // Templates are looked for in the menu that makes rows from them, not among pages and rows.
+    const live = and(eq(pages.workspaceId, workspaceId), isNull(pages.deletedAt), eq(pages.template, false));
     const inTitle = sql`${folded(pages.title)} like ${`%${escaped}%`}`;
     const reader = { userId: user.id, workspaceId };
 

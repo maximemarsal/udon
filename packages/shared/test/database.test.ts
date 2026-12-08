@@ -259,6 +259,31 @@ describe("relations, rollups and formulas across databases", () => {
     expect(formulaProblem(loop.pages[first]!, property, values)).toMatch(/elle-même/);
   });
 
+  it("does not keep a value cut short by too long a chain, once the chain can be read", () => {
+    const { records, quote, first } = quotes();
+    // Each formula reads the previous one: read from the far end, the chain is too long to follow.
+    const chain = applyOps(
+      records,
+      Array.from({ length: 70 }, (_, index): Op => ({
+        type: "property.create",
+        id: newId(),
+        databaseId: quote.id,
+        name: `F${index}`,
+        propertyType: "formula",
+        position: `c${String(index).padStart(2, "0")}`,
+        config: { expression: index === 0 ? "1" : `prop("F${index - 1}") + 1` },
+      })),
+      ctx,
+    );
+    const values = createValueContext(chain, {}, NOW);
+    const last = named(chain, quote.id, "F69");
+    expect(readValue(chain.pages[first]!, last, values)).toBeNull();
+    expect(formulaProblem(chain.pages[first]!, last, values)).toMatch(/trop d'autres formules/);
+    // Read from the start, as the columns of a table are, each step is one more: the end is reached.
+    for (let index = 0; index < 70; index++) readValue(chain.pages[first]!, named(chain, quote.id, `F${index}`), values);
+    expect(readValue(chain.pages[first]!, last, values)).toBe(70);
+  });
+
   it("gives nothing to a rollup that feeds on itself, instead of recursing without end", () => {
     const { records: base, quote, line, forwardId, mirrorId, first } = quotes();
     const [x, y] = [newId(), newId()];
@@ -333,6 +358,7 @@ describe("values computed again after a change", () => {
     const amount = named(start, quote.id, "Montant").id;
     const lines = Object.values(start.pages).filter((page) => page.databaseId === line.id);
     const pose = lines.find((page) => page.title === "Pose")!.id;
+    const elsewhere = newId();
     const steps: [string, Op[]][] = [
       ["a quantity", [{ type: "page.setProps", id: pose, props: { [quantity]: 9 } }]],
       ["a link moved to the other quote", [{ type: "page.setProps", id: pose, props: { [forwardId]: [second] } }]],
@@ -341,6 +367,12 @@ describe("values computed again after a change", () => {
       ["a line in the trash", [{ type: "page.trash", id: pose }]],
       ["a line back", [{ type: "page.restore", id: pose }]],
       ["a new line", [{ type: "page.create", id: newId(), parentId: line.id, kind: "page", title: "Vernis", position: "z", props: { [quantity]: 1, [forwardId]: [first] } }]],
+      // Keeping its position and its values: only the database it is in says it no longer counts.
+      ["a line moved out of its database", [
+        { type: "page.create", id: elsewhere, parentId: null, kind: "page", title: "Ailleurs", position: "zz" },
+        { type: "page.move", id: pose, parentId: elsewhere, position: "0" },
+      ]],
+      ["a line moved back", [{ type: "page.move", id: pose, parentId: line.id, position: "0" }]],
     ];
     let records = start;
     let values = createValueContext(records, people, NOW);

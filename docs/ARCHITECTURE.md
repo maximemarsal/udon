@@ -35,6 +35,7 @@ Une ligne de base de données est une page. Tout vit dans la table `pages` :
 - `template` marque un modèle de ligne : une page de la base, montrée seulement dans le menu « Nouveau ».
   Les vues, relations, agrégations et numéros l'ignorent (`isLiveRow`) ; créer une ligne depuis un modèle
   le duplique côté serveur (`POST /api/pages/:id/duplicate` avec `{ as: "row" }`), corps de page compris.
+  La recherche ne les trouve pas. Une propriété convertie en identifiant efface la valeur qu'ils portaient.
 
 Les identifiants sont générés par le client (UUID), ce qui permet l'affichage optimiste.
 L'ordre entre frères utilise des index fractionnaires (`position`).
@@ -135,7 +136,11 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
 - Une base arrive par pages de 2 000 lignes (`/api/databases/:id/snapshot` puis `/rows?after=`), dans
   l'ordre de leur position, avec un curseur sur (position, identifiant) qui ne saute ni ne répète aucune ligne
   même si la base change pendant le chargement : le client s'abonne aux changements dès la première page.
-  Les premières lignes s'affichent en environ 150 ms ; l'export CSV attend la fin du chargement. Les réponses
+  Le curseur est une comparaison de lignes servie par l'index `pages_database_position_idx` (positions
+  comparées octet par octet, `collate "C"`, comme les index fractionnaires). La première page dit aussi où
+  finit la base (`last`, corbeille et modèles compris) : une ligne créée ou importée avant la fin du chargement
+  va bien après toutes les autres. Les premières lignes s'affichent en environ 150 ms ; l'export CSV attend la
+  fin du chargement de la base et des bases liées, dont il écrit les titres. Les réponses
   sont compressées (1,7 Mo au lieu de 25 Mo pour 20 000 lignes), sauf les fichiers téléversés.
 - La table ne dessine que les lignes et les colonnes à l'écran (`apps/web/src/database/window.ts`) : hauteur
   de ligne fixe, fenêtre calculée par rapport à la fenêtre du navigateur, déplacée par paliers pour ne pas

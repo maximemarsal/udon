@@ -331,12 +331,16 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         // Options survive a switch between the option types; other settings start afresh.
         const kept = property.config.options?.length ? { options: property.config.options } : {};
         const config = { ...defaultConfigFor(op.patch.propertyType), ...kept, ...op.patch.config };
-        // Templates keep their values through a conversion, but are not numbered.
-        const rows = rowsOf(records, property.databaseId, { templates: op.patch.propertyType !== "unique_id" });
+        // Templates keep their values through a conversion, but are not numbered: a row made from one is.
+        const numbered = op.patch.propertyType === "unique_id";
+        const rows = rowsOf(records, property.databaseId, { templates: !numbered });
         const result = convertColumn(rows, property, op.patch.propertyType, config);
         next.type = op.patch.propertyType;
         next.config = result.config;
         converted = result.values;
+        if (numbered) {
+          for (const row of rowsOf(records, property.databaseId)) if (row.template && row.props[property.id] !== undefined) converted.set(row.id, null);
+        }
       } else if (op.patch.config !== undefined) {
         next.config = { ...next.config, ...op.patch.config };
       }

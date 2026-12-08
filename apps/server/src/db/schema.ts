@@ -145,7 +145,8 @@ export const pages = pgTable(
   },
   (table) => [
     index("pages_workspace_tree_idx").on(table.workspaceId, table.parentId),
-    index("pages_database_idx").on(table.databaseId),
+    // The rows of a database in their order, as pages of rows are read: each page reads only its own rows.
+    index("pages_database_position_idx").on(table.databaseId, sql`${table.position} collate "C"`, table.id),
     // Every anonymous visit of a public link looks its page up by token. A token names one page:
     // sharing settings refuse one already in use, and this makes it a guarantee.
     uniqueIndex("pages_public_token_idx")

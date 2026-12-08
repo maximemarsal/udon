@@ -56,7 +56,7 @@ export function pageLinkProps(pageId: ID) {
 export function searchPages(pages: Record<ID, Page>, query: string, options: { kind?: Page["kind"]; except?: ID; limit: number }): Page[] {
   const needle = plain(query.trim());
   return Object.values(pages)
-    .filter((page) => !page.deletedAt && page.id !== options.except && (!options.kind || page.kind === options.kind) && plain(titleOf(page)).includes(needle))
+    .filter((page) => !page.deletedAt && !page.template && page.id !== options.except && (!options.kind || page.kind === options.kind) && plain(titleOf(page)).includes(needle))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, options.limit);
 }

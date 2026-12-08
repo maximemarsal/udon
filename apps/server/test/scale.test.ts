@@ -149,7 +149,22 @@ describe("a large database", () => {
     expect(order).toEqual([...order].sort());
   }, 60_000);
 
-  it("refuses a position it did not give", async () => {
+  it("says where it ends from the first page, rows to come, templates and the trash included", async () => {
+    const database = createDatabaseOps({ parentId: null, position: "a4", title: "Fin", titlePropertyName: "Nom", viewName: "Table" });
+    await tx(database.ops);
+    await insertRows(database.databaseId, ROWS_PER_PAGE + 1);
+    const [found] = await db.select().from(pages).where(eq(pages.id, database.databaseId));
+    const last = async () => (await databaseSnapshot(db, toPage(found!))).last;
+    expect(await last()).toBe(`a${String(ROWS_PER_PAGE + 1).padStart(6, "0")}`);
+
+    const template = newId();
+    await tx([{ type: "page.create", id: template, parentId: database.databaseId, kind: "page", title: "Modèle", position: "b0", template: true }]);
+    expect(await last()).toBe("b0");
+    await tx([{ type: "page.trash", id: template }]);
+    expect(await last()).toBe("b0");
+  }, 60_000);
+
+  it("refuses a position that is not one", async () => {
     const database = createDatabaseOps({ parentId: null, position: "a3", title: "Vide", titlePropertyName: "Nom", viewName: "Table" });
     await tx(database.ops);
     for (const after of ["", "nope", Buffer.from(JSON.stringify(["a0", "pas-un-id", 0])).toString("base64url"), Buffer.from("[1,2]").toString("base64url")]) {

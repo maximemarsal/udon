@@ -106,7 +106,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
   const db = useDatabase(database.id);
   // Rows of a large database still arriving: the view shows those that are here, and says so.
   const progress = useStore((state) => state.databaseProgress[database.id]);
-  useRelatedDatabases(database.id);
+  const complete = useRelatedDatabases(database.id);
   const values = useValues(database.id);
   const canEdit = useCanEdit(database);
   const navigate = useNavigate();
@@ -311,8 +311,8 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               <DropdownMenu.Content align="end" sideOffset={4} className={cx(panel, "w-60 p-1")}>
                 <DropdownMenu.Item
                   className={menuItem}
-                  // A file holding part of the rows would pass for the whole database.
-                  disabled={Boolean(progress)}
+                  // A file holding part of the rows, or values computed from part of a related database, would pass for the whole.
+                  disabled={!complete}
                   onSelect={() =>
                     downloadCsv(
                       database.title || t("Base"),
@@ -340,7 +340,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               event.target.value = "";
               if (!file) return;
               if (file.size > 20 * 1024 * 1024) return notify(t("Ce fichier est trop volumineux pour être importé d'un coup."));
-              void file.text().then((text) => importCsv(text, database.id, db.properties, db.rows));
+              void file.text().then((text) => importCsv(text, database.id, db.properties, [...db.rows, ...db.templates]));
             }}
           />
           {canEdit && (

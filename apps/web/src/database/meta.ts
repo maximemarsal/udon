@@ -4,6 +4,7 @@ import {
   isDateValue,
   isDerived,
   isIdList,
+  isLiveRow,
   isMirror,
   newId,
   nextValueContext,
@@ -56,7 +57,7 @@ import { useEffect } from "react";
 import { create } from "zustand";
 import { locale, t, tContext } from "../i18n";
 import { propertiesByDatabase, rowsByDatabase, templatesByDatabase } from "../lib/hooks";
-import { ensureDatabase, mutate, useStore } from "../lib/store";
+import { databaseEnd, ensureDatabase, mutate, useStore } from "../lib/store";
 
 /**
  * The display half of the property registry (the logic half is in the shared package).
@@ -273,13 +274,19 @@ export function useValues(databaseId: ID | null | undefined): ValueContext {
   });
 }
 
-/** Loads the databases this one reads through relations, and theirs: rollups and formulas go two steps away. */
-export function useRelatedDatabases(databaseId: ID | null | undefined): void {
+/**
+ * Loads the databases this one reads through relations, and theirs: rollups and formulas go two steps
+ * away. Says whether this one and those are here in full, every row arrived.
+ */
+export function useRelatedDatabases(databaseId: ID | null | undefined): boolean {
   // A text: whoever asks is drawn again when the list changes, not whenever a property does.
   const key = useStore((state) => (databaseId ? reachedFrom(state.records.properties, databaseId, 2).slice(1).sort().join(",") : ""));
   useEffect(() => {
     for (const id of key ? key.split(",") : []) ensureDatabase(id);
   }, [key]);
+  return useStore((state) =>
+    [databaseId, ...(key ? key.split(",") : [])].every((id) => !id || (state.databases[id] !== "loading" && !state.databaseProgress[id])),
+  );
 }
 
 /**
@@ -299,7 +306,8 @@ export function writeValue(page: Page, property: Property, value: PropValue): vo
     const wanted = new Set(isIdList(value) ? value : []);
     const ops: Op[] = [];
     for (const row of Object.values(pages)) {
-      if (row.databaseId !== forward.databaseId || row.deletedAt) continue;
+      // Only the rows the mirror shows: a template keeps the links it was given.
+      if (row.databaseId !== forward.databaseId || !isLiveRow(row)) continue;
       const stored = row.props[forward.id];
       const current = isIdList(stored) ? stored : [];
       const linked = current.includes(page.id);
@@ -374,10 +382,9 @@ export function linkDatabase(databaseId: ID): ID | null {
   return created ? linkId : null;
 }
 
-/** A new row, placed after the last one. `props` are the values it is born with (the column of a board, the day of a calendar). */
+/** A new row, placed after the last one, even one not loaded yet. `props` are the values it is born with (the column of a board, the day of a calendar). */
 export function newRowOp(databaseId: ID, rows: Page[], props: Record<ID, PropValue> = {}): Extract<Op, { type: "page.create" }> {
-  const last = rows.reduce<string | null>((max, row) => (max === null || row.position > max ? row.position : max), null);
-  return { type: "page.create", id: newId(), parentId: databaseId, kind: "page", position: positionBetween(last, null), ...(Object.keys(props).length ? { props } : {}) };
+  return { type: "page.create", id: newId(), parentId: databaseId, kind: "page", position: positionBetween(databaseEnd(databaseId, rows), null), ...(Object.keys(props).length ? { props } : {}) };
 }
 
 // ------------------------------------------------------------------ dates and numbers

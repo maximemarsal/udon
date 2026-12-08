@@ -43,6 +43,13 @@
       "when": 1796662047350,
       "tag": "0005_same_solo",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796689406353,
+      "tag": "0006_dashing_quentin_quire",
+      "breakpoints": true
     }
   ]
 }

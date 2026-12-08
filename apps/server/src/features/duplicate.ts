@@ -268,8 +268,9 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
       const id = ids.get(page.id)!;
       after.pages[id] = {
         ...page,
-        // A copy of a template is another template; a row made from one is not.
-        ...(template && !asRow ? { template } : {}),
+        // A copy of a template is another template; a row made from one is not, but the templates of the
+        // databases inside it stay templates.
+        ...(template && !(asRow && isRoot) ? { template } : {}),
         id,
         parentId: isRoot ? page.parentId : ids.get(page.parentId!)!,
         databaseId: page.databaseId ? (ids.get(page.databaseId) ?? page.databaseId) : null,
