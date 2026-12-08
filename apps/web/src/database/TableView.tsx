@@ -16,9 +16,10 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { plural, t } from "../i18n";
 import { useLocalStorage } from "../lib/hooks";
 import { duplicatePage } from "../collab/duplicate";
+import { useRowEditors } from "../lib/presence";
 import { mutate, notify } from "../lib/store";
 import { cx, IconButton, menuItem, panel } from "../ui";
-import { opensEditor, PropertyValue, startsOnTyping } from "./cells";
+import { EditorsMark, opensEditor, PropertyValue, startsOnTyping } from "./cells";
 import { useHandleSensors } from "./drag";
 import { dropOps, groupDefaults, GroupLabel, namedGroups, shownGroups } from "./grouping";
 import { calculationLabels, formatDay, newPropertyOp, propertyMeta, writeValue } from "./meta";
@@ -526,6 +527,8 @@ const TableRow = memo(function TableRow({
   actions: RowActions;
 }) {
   const { row } = item;
+  // Who else is editing a value of this row: drawn over the line, so a name can stand above its cell.
+  const editors = useRowEditors(row.id);
   // The selected cell is drawn wherever the table is scrolled to: it holds the keyboard focus.
   const selected = activeProp ? columns.findIndex((column) => column.id === activeProp) : -1;
   const from = selected === -1 ? first : Math.min(first, selected);
@@ -654,6 +657,14 @@ const TableRow = memo(function TableRow({
           </div>
         );
       })}
+      {editors.length > 0 &&
+        columns.slice(from, to + 1).map((column, offset) => {
+          const index = from + offset;
+          const here = editors.filter((editor) => editor.propId === column.id);
+          return here.length > 0 ? (
+            <EditorsMark key={column.id} userIds={here.map((editor) => editor.userId)} tag="above" className="inset-y-0" style={{ left: offsets[index], width: widths[index] }} />
+          ) : null;
+        })}
     </div>
   );
 });

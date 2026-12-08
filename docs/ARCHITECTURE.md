@@ -63,6 +63,15 @@ Client et serveur ne peuvent donc pas diverger sur le sens d'une opération.
 5. À la reconnexion, le client redemande les changements depuis sa dernière séquence.
 
 Le verrou par espace de travail garantit que l'ordre des séquences est l'ordre de validation.
+Le serveur traite les messages d'une connexion dans l'ordre où ils arrivent : un abonnement vérifie l'accès
+avant de prendre effet, et ce qui le suit (s'en aller, dire ce qu'on modifie) ne peut pas le doubler.
+
+Le même canal dit qui modifie quelle valeur d'une base. Une cellule ou un champ ouvert pour l'édition
+l'annonce (`{ t: "focus", channel, cell }`) ; le serveur y appose l'identité de la connexion, ne l'accepte que
+de qui peut écrire dans la base, et envoie à ceux qui la suivent la liste complète de ce qui est modifié,
+regroupée par tranches de 50 ms. Rien n'est écrit en base : se désabonner, fermer l'onglet, perdre le droit
+d'écrire retire l'annonce, et un nouvel abonné reçoit la liste du moment. Le client la garde à part des
+données (`apps/web/src/lib/presence.ts`) et dessine un cadre à la couleur de la personne, avec son nom.
 Le journal `changes` servira aussi à l'historique, aux webhooks et au futur mode hors-ligne.
 
 ## Registres

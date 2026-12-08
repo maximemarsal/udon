@@ -1,4 +1,4 @@
-import type { Change, ID, Role, ServerMessage } from "@app/shared";
+import type { CellEditor, Change, EditedCell, ID, Role, ServerMessage } from "@app/shared";
 
 export interface Subscriber {
   userId: ID;
@@ -17,6 +17,9 @@ export interface AccessScope {
 }
 
 export const EVERYONE: AccessScope = { users: "all", publicLinks: true };
+
+/** Edits announced within this delay go out together: a burst of announcements costs one message per receiver. */
+export const FOCUS_DELAY_MS = 50;
 
 function widened(scope: AccessScope, more: AccessScope): AccessScope {
   const users = scope.users === "all" || more.users === "all" ? "all" : new Set([...scope.users, ...more.users]);
@@ -39,6 +42,10 @@ export class Hub {
   /** Per workspace, the re-check that waits for the running one, and the end of the queue. */
   private waiting = new Map<ID, { scope: AccessScope; done: Promise<void> }>();
   private queued = new Map<ID, Promise<void>>();
+  /** Per channel, the value each connection is editing. Lives as long as the connection follows the channel. */
+  private editing = new Map<string, Map<Subscriber, EditedCell>>();
+  /** Channels whose list of edits is waiting to go out. */
+  private focusDue = new Set<string>();
 
   subscribe(channel: string, subscriber: Subscriber, workspaceId: ID): void {
     let set = this.channels.get(channel);
@@ -51,6 +58,8 @@ export class Hub {
   }
 
   unsubscribe(channel: string, subscriber: Subscriber): void {
+    // Whoever stops following a database stops editing it, whatever the reason: closed, refused, gone.
+    this.focus(channel, subscriber, null);
     const set = this.channels.get(channel);
     if (set) {
       set.delete(subscriber);
@@ -79,6 +88,36 @@ export class Hub {
       }
     }
     return found;
+  }
+
+  /**
+   * Records the value a connection is editing in a channel it follows, or that it stopped (`null`).
+   * The others following the channel hear of it shortly after, in one list.
+   */
+  focus(channel: string, subscriber: Subscriber, cell: EditedCell | null): void {
+    let cells = this.editing.get(channel);
+    const known = cells?.get(subscriber);
+    if (known?.rowId === cell?.rowId && known?.propId === cell?.propId) return;
+    if (cell) {
+      if (!this.channels.get(channel)?.has(subscriber)) return;
+      if (!cells) this.editing.set(channel, (cells = new Map()));
+      cells.set(subscriber, cell);
+    } else {
+      cells!.delete(subscriber);
+      if (cells!.size === 0) this.editing.delete(channel);
+    }
+    if (this.focusDue.has(channel)) return;
+    this.focusDue.add(channel);
+    setTimeout(() => {
+      this.focusDue.delete(channel);
+      const message: ServerMessage = { t: "focus", channel, editors: this.editorsOn(channel) };
+      for (const receiver of this.channels.get(channel) ?? []) receiver.send(message);
+    }, FOCUS_DELAY_MS);
+  }
+
+  /** Everyone editing a value in a channel, as receivers are told. */
+  editorsOn(channel: string): CellEditor[] {
+    return [...(this.editing.get(channel) ?? [])].map(([subscriber, cell]) => ({ userId: subscriber.userId, rowId: cell.rowId, propId: cell.propId }));
   }
 
   /** The people with a live connection on a channel. */

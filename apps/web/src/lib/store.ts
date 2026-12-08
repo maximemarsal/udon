@@ -12,6 +12,7 @@ import {
   type Change,
   type DatabaseRowsPage,
   type DatabaseSnapshot,
+  type EditedCell,
   type ID,
   type Member,
   type Op,
@@ -27,6 +28,7 @@ import { create } from "zustand";
 import { t } from "../i18n";
 import { api, ApiError } from "./api";
 import { closeCollab } from "./collab-state";
+import { clearEditors, setEditors } from "./presence";
 import { createSyncClient } from "./sync";
 
 export interface User {
@@ -176,7 +178,7 @@ async function loadWorkspace(workspaceId: ID, replace: boolean): Promise<void> {
     for (const [databaseId, status] of Object.entries(get().databases)) {
       const visible = Boolean(base.pages[databaseId]);
       if (visible === (status !== "missing")) databases[databaseId] = status;
-      else sync.unsubscribe(databaseChannel(databaseId));
+      else unfollowDatabase(databaseId);
     }
     commitBase(base, { members, databases });
   }
@@ -308,7 +310,7 @@ async function refreshMembers(): Promise<void> {
 
 /** Forgets a database this person may no longer read, with its rows, schema and views. */
 function forgetDatabase(databaseId: ID): void {
-  sync.unsubscribe(databaseChannel(databaseId));
+  unfollowDatabase(databaseId);
   const base = get().base;
   commitBase(
     {
@@ -360,13 +362,44 @@ const sync = createSyncClient({
   onResync(channels) {
     for (const channel of channels) void reload(channel);
   },
-  onStatus: (online) => set({ online }),
+  onFocus: (channel, editors) => setEditors(channel, editors, get().user?.id),
+  onStatus(online) {
+    set({ online });
+    // Who was editing what is no longer known; the server tells again once the channels are followed anew.
+    if (!online) clearEditors();
+  },
   onStruggling() {
     api("GET", "/api/me").catch((error) => {
       if (error instanceof ApiError && error.status === 401) resetSession("anonymous");
     });
   },
 });
+
+function unfollowDatabase(databaseId: ID): void {
+  sync.unsubscribe(databaseChannel(databaseId));
+  clearEditors(databaseChannel(databaseId));
+}
+
+/** Per database, the value this tab says it is editing, and which part of the interface said so. */
+const announced = new Map<ID, { owner: object; cell: EditedCell }>();
+const announcing = new Set<ID>();
+
+/**
+ * Tells the others following a database which of its values this tab is editing (`null`: none any
+ * more). Only the part of the interface that said it can take it back. Moving from one value to the
+ * next takes back, then says again: both are sent as one, once the moment's work is done.
+ */
+export function announceEditing(databaseId: ID, owner: object, cell: EditedCell | null): void {
+  if (cell) announced.set(databaseId, { owner, cell });
+  else if (announced.get(databaseId)?.owner === owner) announced.delete(databaseId);
+  else return;
+  if (announcing.has(databaseId)) return;
+  announcing.add(databaseId);
+  queueMicrotask(() => {
+    announcing.delete(databaseId);
+    sync.focus(databaseChannel(databaseId), announced.get(databaseId)?.cell ?? null);
+  });
+}
 
 // ---------------------------------------------------------------- writes
 
@@ -482,6 +515,8 @@ window.addEventListener("beforeunload", (event) => {
 
 function resetSession(boot: BootStatus): void {
   sync.stop();
+  announced.clear();
+  clearEditors();
   closeCollab();
   tombstones.clear();
   // What was waiting to be sent is dropped with the session: it will never be accepted.

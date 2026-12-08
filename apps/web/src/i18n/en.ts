@@ -523,6 +523,8 @@ export const en: Record<string, string> = {
   "Base": "Database",
   "base": "database",
   "Exporter la vue en CSV": "Export view as CSV",
+  "{names} modifie cette valeur": "{names} is editing this value",
+  "{names} modifient cette valeur": "{names} are editing this value",
   "{loaded} lignes sur {total}": "{loaded} of {total} rows",
   "Position invalide dans la base.": "Invalid position in the database.",
   "Ce modèle est encore en cours d'enregistrement. Réessayez dans un instant.": "This template is still being saved. Try again in a moment.",

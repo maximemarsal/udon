@@ -6,7 +6,7 @@ import { t } from "../i18n";
 import { useCanEdit, useDatabase, usePage } from "../lib/hooks";
 import { mutate } from "../lib/store";
 import { cx, panel } from "../ui";
-import { opensEditor, PropertyValue } from "./cells";
+import { opensEditor, OthersEditing, PropertyValue } from "./cells";
 import { newPropertyOp, propertyMeta, useRelatedDatabases, useValues } from "./meta";
 import { PropertyMenu } from "./PropertyMenu";
 import { AddProperty } from "./TableView";
@@ -43,7 +43,7 @@ export function RowProperties({ page }: { page: Page }) {
               </Popover.Portal>
             </Popover.Root>
             <div
-              className={cx("min-w-0 flex-1", canEdit && opensEditor(property) && "cursor-pointer")}
+              className={cx("relative min-w-0 flex-1", canEdit && opensEditor(property) && "cursor-pointer")}
               onClick={() => {
                 if (canEdit && opensEditor(property) && editingId !== property.id) setEditingId(property.id);
               }}
@@ -57,6 +57,7 @@ export function RowProperties({ page }: { page: Page }) {
                 editing={editingId === property.id}
                 onEditing={(editing) => setEditingId(editing ? property.id : null)}
               />
+              <OthersEditing rowId={page.id} propertyId={property.id} />
             </div>
           </div>
         );

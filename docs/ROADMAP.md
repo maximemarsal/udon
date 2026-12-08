@@ -82,11 +82,11 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Mentions dans les commentaires, avec notification
 - [x] Auteurs de chaque version de l'historique, y compris quand plusieurs personnes écrivent en même temps
 - [x] Dupliquer une page, avec ses sous-pages, ses bases et leurs lignes
-- [ ] Cellule en cours d'édition visible par les autres
+- [x] Cellule en cours d'édition visible par les autres (table et page de la ligne)
 
 Vérifié par : 57 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
-filtres, tris, accès, CSV), 119 tests d'intégration du serveur (synchronisation, permissions, commentaires,
-historique, recherche, fichiers, duplication, modèles, blocs synchronisés, montée en charge, pagination) et 6 tests de traduction, joués sur la base
+filtres, tris, accès, CSV), 123 tests d'intégration du serveur (synchronisation, permissions, commentaires,
+historique, recherche, fichiers, duplication, modèles, blocs synchronisés, montée en charge, pagination, présence dans les cellules), 6 tests de traduction et 6 du client, joués sur la base
 embarquée et sur Postgres 14 ; essais dans le navigateur à deux comptes plus un invité et un visiteur sans
 compte, en français et en anglais.
 
@@ -97,7 +97,8 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 
 - [x] Interface traduisible : français et anglais, dates et nombres compris
 - [ ] Avertir avant de publier une page qui garde le contenu de blocs synchronisés retirés de la page
-- [ ] Tests du client (file d'envoi, annulation, reconnexion) : aujourd'hui seuls le modèle et le serveur sont testés
+- [~] Tests du client : le canal temps réel (reconnexion, annonces d'édition) et la présence le sont ;
+      la file d'envoi et l'annulation pas encore
 - [ ] Purge du journal `changes`
 - [ ] Annuler / rétablir sur les données structurées (l'éditeur de texte l'a déjà)
 - [~] Bundle du front découpé : l'éditeur, les bases, KaTeX et la coloration du code sont chargés à la

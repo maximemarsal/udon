@@ -7,7 +7,9 @@ import {
   newId,
   positionBetween,
   treeChannel,
+  type CellEditor,
   type Change,
+  type ClientMessage,
   type DatabaseSnapshot,
   type Op,
   type Page,
@@ -80,6 +82,8 @@ class Client {
   async live(channels: string[], since: number | null = null) {
     const ws = new WebSocket(`ws://localhost:${server.port}/api/sync`, { headers: { cookie: this.cookie } });
     const received: Change[] = [];
+    /** The last list of editors received, per channel. */
+    const editors = new Map<string, CellEditor[]>();
     const waiters: (() => void)[] = [];
     await new Promise<void>((resolve, reject) => {
       ws.once("open", () => resolve());
@@ -89,26 +93,34 @@ class Client {
       ws.on("message", (raw) => {
         const message = JSON.parse(raw.toString()) as ServerMessage;
         if (message.t === "subscribed") resolve(message.channels);
-        if (message.t === "changes") {
-          received.push(...message.changes);
-          waiters.splice(0).forEach((wake) => wake());
-        }
+        if (message.t === "changes") received.push(...message.changes);
+        if (message.t === "focus") editors.set(message.channel, message.editors);
+        waiters.splice(0).forEach((wake) => wake());
       });
     });
     ws.send(JSON.stringify({ t: "sub", channels, since }));
     const allowed = await subscribed;
+    const until = async (done: () => boolean, what: string, timeoutMs = 3_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!done()) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error(`timeout waiting for ${what}`);
+        await Promise.race([new Promise<void>((wake) => waiters.push(wake)), new Promise((r) => setTimeout(r, remaining))]);
+      }
+    };
     return {
       allowed,
       received,
+      send: (message: ClientMessage) => ws.send(JSON.stringify(message)),
       close: () => ws.close(),
-      async waitFor(predicate: (changes: Change[]) => boolean, timeoutMs = 3_000) {
-        const deadline = Date.now() + timeoutMs;
-        while (!predicate(received)) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) throw new Error(`timeout waiting for changes (${received.length} received)`);
-          await Promise.race([new Promise<void>((wake) => waiters.push(wake)), new Promise((r) => setTimeout(r, remaining))]);
-        }
+      waitFor: (predicate: (changes: Change[]) => boolean, timeoutMs?: number) => until(() => predicate(received), `changes (${received.length} received)`, timeoutMs),
+      /** Waits until the editors last listed for a channel are, in any order, these ones. */
+      waitForEditors: (channel: string, expected: CellEditor[]) => {
+        const key = (editor: CellEditor) => `${editor.userId}/${editor.rowId}/${editor.propId}`;
+        const wanted = expected.map(key).sort().join();
+        return until(() => (editors.get(channel) ?? []).map(key).sort().join() === wanted, `editors ${wanted} on ${channel}, got ${JSON.stringify(editors.get(channel))}`);
       },
+      editorsOn: (channel: string) => editors.get(channel) ?? [],
     };
   }
 
@@ -355,6 +367,75 @@ describe("real-time data", () => {
     const write = await stranger.tx(workspaceId, [{ type: "page.trash", id: rowId }]);
     expect(write.status).toBe(403);
     expect((await stranger.request("GET", `/api/workspaces/${workspaceId}/trash`)).status).toBe(404);
+  });
+
+  describe("who is editing which value", () => {
+    const channel = () => databaseChannel(database.databaseId);
+    const editing = (client: Client, propId = amountId): CellEditor => ({ userId: client.userId, rowId, propId });
+
+    it("tells the others which value someone is editing, and when they stop", async () => {
+      const aliceLive = await alice.live([channel()]);
+      const bobLive = await bob.live([channel()]);
+      // Who is editing is the connection's own account, whatever the message would claim.
+      aliceLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId, userId: bob.userId } as never });
+      await bobLive.waitForEditors(channel(), [editing(alice)]);
+      // Moving on to the next value replaces the previous one.
+      aliceLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: notesId } });
+      await bobLive.waitForEditors(channel(), [editing(alice, notesId)]);
+      bobLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId } });
+      await aliceLive.waitForEditors(channel(), [editing(alice, notesId), editing(bob)]);
+      aliceLive.send({ t: "focus", channel: channel(), cell: null });
+      await bobLive.waitForEditors(channel(), [editing(bob)]);
+      aliceLive.close();
+      bobLive.close();
+    });
+
+    it("lists who is already editing to whoever arrives, and forgets whoever leaves", async () => {
+      const aliceLive = await alice.live([channel()]);
+      aliceLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId } });
+      await aliceLive.waitForEditors(channel(), [editing(alice)]);
+      const bobLive = await bob.live([channel()]);
+      await bobLive.waitForEditors(channel(), [editing(alice)]);
+      aliceLive.close();
+      await bobLive.waitForEditors(channel(), []);
+      bobLive.close();
+    });
+
+    it("handles what follows a subscription only once the subscription is done", async () => {
+      const bobLive = await bob.live([channel()]);
+      const aliceLive = await alice.live([]);
+      // Sent together, as a reconnecting tab does: the subscription checks access before it takes effect.
+      aliceLive.send({ t: "sub", channels: [channel()], since: null });
+      aliceLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId } });
+      await bobLive.waitForEditors(channel(), [editing(alice)]);
+      // And the other way round: leaving right after asking to follow leaves for good.
+      aliceLive.send({ t: "unsub", channels: [channel()] });
+      await bobLive.waitForEditors(channel(), []);
+      aliceLive.close();
+      bobLive.close();
+    });
+
+    it("takes no edit from someone who may only read, and drops theirs when write access goes", async () => {
+      const aliceLive = await alice.live([channel()]);
+      const bobLive = await bob.live([channel()]);
+      bobLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId } });
+      await aliceLive.waitForEditors(channel(), [editing(bob)]);
+
+      const readOnly = { restricted: false, grants: { [bob.userId]: "read" as const } };
+      expect((await alice.tx(workspaceId, [{ type: "page.setAccess", id: database.databaseId, access: readOnly }])).status).toBe(200);
+      await aliceLive.waitForEditors(channel(), []);
+      expect(bobLive.allowed).toEqual([channel()]); // still following: reading is allowed
+
+      bobLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: notesId } });
+      aliceLive.send({ t: "focus", channel: channel(), cell: { rowId, propId: amountId } });
+      await aliceLive.waitForEditors(channel(), [editing(alice)]);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(aliceLive.editorsOn(channel())).toEqual([editing(alice)]);
+
+      expect((await alice.tx(workspaceId, [{ type: "page.setAccess", id: database.databaseId, access: null }])).status).toBe(200);
+      aliceLive.close();
+      bobLive.close();
+    });
   });
 });
 

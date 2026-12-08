@@ -1,4 +1,4 @@
-import type { Change, ClientMessage, ServerMessage } from "@app/shared";
+import type { CellEditor, Change, ClientMessage, EditedCell, ServerMessage } from "@app/shared";
 import { wsUrl } from "./api";
 import { dispatchServerEvent } from "./events";
 
@@ -6,6 +6,8 @@ interface Handlers {
   onChanges(changes: Change[]): void;
   /** The server no longer keeps enough history: these channels must be reloaded from a snapshot. */
   onResync(channels: string[]): void;
+  /** Who is editing which value of a followed database, everyone listed again. */
+  onFocus(channel: string, editors: CellEditor[]): void;
   onStatus(online: boolean): void;
   /** Called after several failed attempts, to check whether the session is still valid. */
   onStruggling(): void;
@@ -27,6 +29,8 @@ export function createSyncClient(handlers: Handlers) {
   let pingTimer: ReturnType<typeof setInterval> | undefined;
   let pongTimer: ReturnType<typeof setTimeout> | undefined;
   const cursors = new Map<string, number>();
+  /** The value this tab is editing in each followed database, told again after a reconnection. */
+  const focused = new Map<string, EditedCell>();
 
   const send = (message: ClientMessage) => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -46,6 +50,8 @@ export function createSyncClient(handlers: Handlers) {
       attempts = 0;
       handlers.onStatus(true);
       for (const [channel, since] of cursors) send({ t: "sub", channels: [channel], since });
+      // The server handles messages in order: each of these comes after the subscription it needs.
+      for (const [channel, cell] of focused) if (cursors.has(channel)) send({ t: "focus", channel, cell });
       pingTimer = setInterval(() => {
         send({ t: "ping" });
         clearTimeout(pongTimer);
@@ -67,6 +73,7 @@ export function createSyncClient(handlers: Handlers) {
         }
         handlers.onChanges(message.changes);
       } else if (message.t === "resync") handlers.onResync(message.channels);
+      else if (message.t === "focus") handlers.onFocus(message.channel, message.editors);
       else if (message.t === "event") dispatchServerEvent(message.name, message.payload);
     };
 
@@ -93,6 +100,7 @@ export function createSyncClient(handlers: Handlers) {
       clearTimeout(retryTimer);
       cleanup();
       cursors.clear();
+      focused.clear();
       socket?.close();
       socket = null;
     },
@@ -100,10 +108,23 @@ export function createSyncClient(handlers: Handlers) {
     subscribe(channel: string, since: number) {
       cursors.set(channel, since);
       send({ t: "sub", channels: [channel], since });
+      // A value opened before the channel was followed is told now, behind the subscription it needs.
+      const cell = focused.get(channel);
+      if (cell) send({ t: "focus", channel, cell });
     },
     /** Stops following a channel, for good: it is not asked for again after a reconnection. */
     unsubscribe(channel: string) {
+      focused.delete(channel);
       if (cursors.delete(channel)) send({ t: "unsub", channels: [channel] });
+    },
+    /** Says which value of a followed database this tab is editing, or that it stopped (`null`). */
+    focus(channel: string, cell: EditedCell | null) {
+      const known = focused.get(channel);
+      if (known?.rowId === cell?.rowId && known?.propId === cell?.propId) return;
+      if (cell) focused.set(channel, cell);
+      else focused.delete(channel);
+      // Not followed yet: the subscription will say it.
+      if (cursors.has(channel)) send({ t: "focus", channel, cell });
     },
   };
 }

@@ -18,10 +18,12 @@ import {
 } from "@app/shared";
 import { Link } from "@tanstack/react-router";
 import { ArrowUpRight, FileText, Paperclip, TriangleAlert } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { locale, t, translateRemote } from "../i18n";
 import { isImage } from "../lib/files";
-import { mutate, notify, useStore } from "../lib/store";
+import { colorOf } from "../lib/collab-state";
+import { useCellEditors } from "../lib/presence";
+import { announceEditing, mutate, notify, useStore } from "../lib/store";
 import { Avatar, cx } from "../ui";
 import { DateEditor, FilesEditor, PersonEditor, RelationEditor, SelectEditor, Tag } from "./editors";
 import { editableNumber, formatDate, formatMoment, parseNumber, writeValue } from "./meta";
@@ -230,6 +232,47 @@ export function ValueDisplay({ page, property, values, wrap, readOnly }: { page:
   }
 }
 
+/** Tells the others following the database, for as long as the value is open, that this person is editing it. */
+function useAnnounceEditing(page: Page, propertyId: ID, open: boolean): void {
+  const [owner] = useState(() => ({}));
+  const { databaseId, id: rowId } = page;
+  useEffect(() => {
+    if (!open || !databaseId) return;
+    announceEditing(databaseId, owner, { rowId, propId: propertyId });
+    return () => announceEditing(databaseId, owner, null);
+  }, [open, databaseId, rowId, propertyId, owner]);
+}
+
+/** Marks a field someone else is editing, from inside the positioned box that holds it. */
+export function OthersEditing({ rowId, propertyId }: { rowId: ID; propertyId: ID }) {
+  const editors = useCellEditors(rowId, propertyId);
+  return editors.length > 0 ? <EditorsMark userIds={editors.map((editor) => editor.userId)} className="inset-0 rounded-md" tag="inside" /> : null;
+}
+
+/**
+ * Marks a value someone else is editing: a frame of their colour, and their name. In a table the
+ * name sits on the frame, above the cell, where it hides no value; in a field, in its corner.
+ */
+export function EditorsMark({ userIds, className, style, tag }: { userIds: ID[]; className?: string; style?: React.CSSProperties; tag: "above" | "inside" }) {
+  const members = useStore((state) => state.members);
+  // Shown under the name the workspace knows them by; someone it does not know is not shown.
+  const known = userIds.flatMap((userId) => (members[userId] ? [members[userId]] : []));
+  if (known.length === 0) return null;
+  const color = colorOf(known[0]!.userId);
+  const names = known.map((member) => member.name).join(", ");
+  return (
+    <span className={cx("pointer-events-none absolute z-20 border-2", className)} style={{ ...style, borderColor: color }}>
+      <span
+        className={cx("absolute right-[-2px] max-w-[calc(100%+4px)] truncate px-1 text-[10px] font-medium leading-[15px] text-white", tag === "above" ? "bottom-full rounded-t" : "top-[-2px] rounded-bl rounded-tr-md")}
+        style={{ backgroundColor: color }}
+      >
+        <span aria-hidden>{names}</span>
+        <span className="sr-only">{known.length === 1 ? t("{names} modifie cette valeur", { names }) : t("{names} modifient cette valeur", { names })}</span>
+      </span>
+    </span>
+  );
+}
+
 /** Shows one value of a row and, when `editing`, the editor for its type. */
 export function PropertyValue(props: ValueProps) {
   const { page, property, values, editing, onEditing, variant, readOnly } = props;
@@ -250,6 +293,8 @@ export function PropertyValue(props: ValueProps) {
   const display = <div className={box}>{content}</div>;
   const open = editing && !readOnly;
   const close = () => onEditing(false);
+  // A value without an editor of its own (a formula, a date of creation) is never being edited.
+  useAnnounceEditing(page, property.id, open && opensEditor(property));
 
   switch (property.type) {
     case "title":

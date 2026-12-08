@@ -32,9 +32,22 @@ export function parseChannel(channel: string): { kind: "tree" | "db"; id: ID } |
   return null;
 }
 
+/** A value of a row that someone has open for editing. */
+export interface EditedCell {
+  rowId: ID;
+  propId: ID;
+}
+
+/** Who is editing which value of a database, as the server stamps it: one entry per connection. */
+export interface CellEditor extends EditedCell {
+  userId: ID;
+}
+
 export type ClientMessage =
   | { t: "sub"; channels: string[]; since: number | null }
   | { t: "unsub"; channels: string[] }
+  /** The value this connection is editing in a followed database, or `null` when it stops. */
+  | { t: "focus"; channel: string; cell: EditedCell | null }
   | { t: "ping" };
 
 export type ServerMessage =
@@ -47,6 +60,8 @@ export type ServerMessage =
    * the client asks the server for it, which checks access again.
    */
   | { t: "event"; name: string; payload: Record<string, unknown> }
+  /** Everyone editing a value of a database right now, the receiver included. Replaces the previous list. */
+  | { t: "focus"; channel: string; editors: CellEditor[] }
   | { t: "pong" }
   | { t: "error"; message: string };
 
