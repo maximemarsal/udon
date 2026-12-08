@@ -105,14 +105,14 @@ export function Shell({ children }: { children: ReactNode }) {
   }, [pageId, confirmed]);
   useUndoKeys();
   return (
-    <div className="flex h-full">
+    <div className="flex h-full print:block print:h-auto">
       {open && (
         <>
           <div className="fixed inset-0 z-30 bg-black/30 md:hidden" aria-hidden onClick={() => setSidebarOpen(false)} />
           <Sidebar />
         </>
       )}
-      <main className="flex min-w-0 flex-1 flex-col">{children}</main>
+      <main className="flex min-w-0 flex-1 flex-col print:block">{children}</main>
       <SearchDialog />
     </div>
   );
@@ -247,7 +247,7 @@ function Sidebar() {
   const state = useMemo<TreeState>(() => ({ activeId, onToggle: toggle, onMoveRequest: setMovingId }), [activeId, toggle]);
 
   return (
-    <aside className="group/side flex w-[264px] flex-none flex-col border-r border-line bg-side max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(300px,85vw)] max-md:shadow-xl">
+    <aside className="group/side flex print:hidden w-[264px] flex-none flex-col border-r border-line bg-side max-md:fixed max-md:inset-y-0 max-md:left-0 max-md:z-40 max-md:w-[min(300px,85vw)] max-md:shadow-xl">
       <div className="flex h-11 flex-none items-center gap-1 px-2">
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>

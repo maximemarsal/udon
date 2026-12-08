@@ -130,7 +130,7 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 - [x] Connexion avec Google (sur invitation), double authentification (application, codes de
       secours, appareil de confiance) ; `udon disable-2fa`
 - [x] Favoris, pages récentes (suivies sur tous les appareils), rétroliens
-- [ ] Export d'une page (Markdown, HTML, PDF) et impression
+- [x] Export d'une page (Markdown, HTML ; PDF par la fenêtre d'impression) et impression
 - [ ] Modèles de pages et galerie de modèles
 - [ ] Réglages de page : pleine largeur, petit texte, police, verrouillage
 - [ ] Rappels sur les dates

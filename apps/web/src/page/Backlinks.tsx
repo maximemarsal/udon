@@ -27,7 +27,7 @@ export function Backlinks({ page }: { page: Page }) {
       <Popover.Trigger asChild>
         <button
           type="button"
-          className="-ml-1.5 mt-1 flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm text-muted hover:bg-hover data-[state=open]:bg-hover"
+          className="-ml-1.5 mt-1 flex h-7 print:hidden items-center gap-1.5 rounded-md px-1.5 text-sm text-muted hover:bg-hover data-[state=open]:bg-hover"
         >
           <ArrowUpRight className="size-4" strokeWidth={1.75} />
           {plural(pages.length, "{count} rétrolien", "{count} rétroliens")}

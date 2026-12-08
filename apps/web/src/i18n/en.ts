@@ -1143,4 +1143,10 @@ export const en: Record<string, string> = {
   "Ajouter aux favoris": "Add to favorites",
   Favoris: "Favorites",
   "Vous avez déjà 100 favoris : retirez-en un d'abord.": "You already have 100 favorites: remove one first.",
+  Exporter: "Export",
+  "Markdown (.md)": "Markdown (.md)",
+  "HTML (.html)": "HTML (.html)",
+  Imprimer: "Print",
+  "La page n'a pas pu être lue. Réessayez dans un instant.": "The page could not be read. Try again in a moment.",
+  "Choisissez « Enregistrer au format PDF » comme imprimante.": "Choose “Save as PDF” as the printer.",
 };

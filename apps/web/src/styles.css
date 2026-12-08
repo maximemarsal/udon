@@ -49,7 +49,8 @@
   --comment-mark: #f2c200;
 }
 
-@media (prefers-color-scheme: dark) {
+/* On screen only: a page prints dark on white whatever the theme. */
+@media screen and (prefers-color-scheme: dark) {
   :root {
     --bg: #191918;
     --side: #1f1f1e;
@@ -124,6 +125,18 @@ html,
 body,
 #root {
   height: 100%;
+}
+
+/* Printing, or saving as PDF: the page alone, at its full length. */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto;
+  }
+  [data-page-scroller] {
+    overflow: visible;
+  }
 }
 
 body {

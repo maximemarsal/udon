@@ -338,6 +338,14 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   `/p/<id>` dans le texte, contenu des blocs synchronisés gardés dans la page. Ils sont relus à chaque
   enregistrement d'un corps, avec son texte (`bodyIndex`). Les corps enregistrés avant cette colonne
   (`links` à `NULL`) sont lus en arrière-plan au démarrage, par paquets de 20 ; l'arrêt du serveur l'interrompt.
+- Export (`packages/shared/src/export.ts`, `apps/web/src/page/export.ts`) : le navigateur lit le corps vivant
+  de la page (le même document que l'éditeur, emprunté le temps de l'export) et l'écrit en Markdown (CommonMark,
+  avec tableaux, cases à cocher et barré de GitHub) ou en page HTML autonome, au style proche de l'éditeur. Les
+  pages liées ou mentionnées ne sont nommées que si le lecteur les voit ; les adresses de l'instance deviennent
+  absolues ; seules les adresses sûres (`safeHref`) sont gardées. Une ligne de base commence par ses valeurs.
+  Le PDF passe par la fenêtre d'impression du navigateur (« Enregistrer au format PDF ») : une feuille
+  d'impression ne garde que la page, en clair quel que soit le thème. Pas de PDF côté serveur : il faudrait
+  un navigateur sans tête dans l'image. Une base s'exporte en CSV depuis ses vues.
 - `comments.ts`, `notifications.ts` : fils de discussion par page ou par passage de texte, réponses,
   résolution ; boîte de réception. Les événements temps réel ne transportent aucun contenu : le client recharge.
   Commenter demande le niveau commentaire ; résoudre, de pouvoir modifier la page ou d'avoir écrit dans le fil.

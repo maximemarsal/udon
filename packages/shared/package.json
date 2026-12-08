@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts", "./schema": "./src/ops.ts", "./markdown": "./src/markdown.ts", "./ydoc": "./src/ydoc.ts" },
+  "exports": { ".": "./src/index.ts", "./schema": "./src/ops.ts", "./markdown": "./src/markdown.ts", "./ydoc": "./src/ydoc.ts", "./export": "./src/export.ts" },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run"

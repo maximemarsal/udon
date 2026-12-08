@@ -1,7 +1,7 @@
 import type { Page } from "@app/shared";
 import { copyText } from "../lib/clipboard";
 import { useNavigate } from "@tanstack/react-router";
-import { Copy, History, Link2, MessageSquare, MoreHorizontal, Star, Trash2 } from "lucide-react";
+import { ChevronRight, Copy, Download, FileCode2, FileText, History, Link2, MessageSquare, MoreHorizontal, Printer, Star, Trash2 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useState } from "react";
 import { CommentsPanel } from "../collab/CommentsPanel";
@@ -14,6 +14,7 @@ import { setFavorite, useIsFavorite } from "../lib/navigation";
 import { mutate, notify } from "../lib/store";
 import { closeComments, openComments, useUi } from "../lib/ui-state";
 import { cx, IconButton, menuItem, panel } from "../ui";
+import { exportPage, printPage } from "./export";
 
 /** Buttons at the right of the top bar: discussions, history, and the page menu. */
 export function PageTools({ page }: { page: Page }) {
@@ -79,6 +80,33 @@ export function PageTools({ page }: { page: Page }) {
                 <History className="size-4 text-muted" /> {t("Historique")}
               </DropdownMenu.Item>
             )}
+            <DropdownMenu.Sub>
+              <DropdownMenu.SubTrigger className={cx(menuItem, "data-[state=open]:bg-hover")}>
+                <Download className="size-4 text-muted" /> <span className="flex-1">{t("Exporter")}</span>
+                <ChevronRight className="size-4 text-faint" />
+              </DropdownMenu.SubTrigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.SubContent sideOffset={4} collisionPadding={8} className={cx(panel, "w-56 p-1")}>
+                  {/* A database is its rows: its views export them as CSV. */}
+                  {hasBody && (
+                    <>
+                      <DropdownMenu.Item className={menuItem} onSelect={() => void exportPage(page, "markdown")}>
+                        <FileText className="size-4 text-muted" /> {t("Markdown (.md)")}
+                      </DropdownMenu.Item>
+                      <DropdownMenu.Item className={menuItem} onSelect={() => void exportPage(page, "html")}>
+                        <FileCode2 className="size-4 text-muted" /> {t("HTML (.html)")}
+                      </DropdownMenu.Item>
+                    </>
+                  )}
+                  <DropdownMenu.Item className={menuItem} onSelect={() => printPage(true)}>
+                    <Download className="size-4 text-muted" /> {t("PDF")}
+                  </DropdownMenu.Item>
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Sub>
+            <DropdownMenu.Item className={menuItem} onSelect={() => printPage(false)}>
+              <Printer className="size-4 text-muted" /> {t("Imprimer")}
+            </DropdownMenu.Item>
             {canEdit && !page.deletedAt && (
               <>
                 <DropdownMenu.Separator className="my-1 h-px bg-line" />
@@ -107,9 +135,9 @@ export function PageSidePanel({ page }: { page: Page }) {
   const open = useUi((state) => state.comments.open);
   if (!open) return null;
   return (
-    <>
+    <div className="contents print:hidden">
       <div className="fixed inset-0 z-30 bg-black/30 md:hidden" aria-hidden onClick={closeComments} />
       <CommentsPanel page={page} />
-    </>
+    </div>
   );
 }

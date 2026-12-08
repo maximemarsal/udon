@@ -73,7 +73,7 @@ function Topbar({ page }: { page?: Page }) {
   const trail = page ? [...ancestors, page] : [];
 
   return (
-    <header className="flex h-11 flex-none items-center gap-1 px-3">
+    <header className="flex h-11 flex-none items-center gap-1 px-3 print:hidden">
       {!sidebarOpen && (
         <IconButton label={t("Afficher la barre latérale")} onClick={() => setSidebarOpen(true)}>
           <ChevronsRight className="size-4" />
@@ -142,14 +142,14 @@ function PageView({ page }: { page: Page }) {
       <Topbar page={page} />
       <TemplateBanner page={page} />
       {trashed && (
-        <div className="flex flex-none items-center justify-center gap-3 bg-danger/10 px-4 py-2 text-sm text-danger">
+        <div className="flex flex-none items-center justify-center gap-3 bg-danger/10 px-4 py-2 text-sm text-danger print:hidden">
           {trashed.id === page.id ? t("Cette page est dans la corbeille.") : t("Cette page se trouve dans une page mise à la corbeille.")}
           <Button variant="outline" className="h-7 border-danger/40 text-danger" onClick={() => mutate([{ type: "page.restore", id: trashed.id }])}>
             {t("Restaurer")}
           </Button>
         </div>
       )}
-      <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 flex-1 print:block">
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto" data-page-scroller>
           <Cover page={page} editable={canEdit} />
           <div className={cx("mx-auto w-full", page.cover ? "pt-2" : "pt-14", isDatabase ? "px-6 md:px-16" : "max-w-[788px] px-6 md:px-10")}>
