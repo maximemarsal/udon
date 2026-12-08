@@ -1,7 +1,7 @@
 import type { Page } from "@app/shared";
 import { copyText } from "../lib/clipboard";
 import { useNavigate } from "@tanstack/react-router";
-import { Copy, History, Link2, MessageSquare, MoreHorizontal, Trash2 } from "lucide-react";
+import { Copy, History, Link2, MessageSquare, MoreHorizontal, Star, Trash2 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { useState } from "react";
 import { CommentsPanel } from "../collab/CommentsPanel";
@@ -10,6 +10,7 @@ import { HistoryDialog } from "../collab/HistoryDialog";
 import { plural, t } from "../i18n";
 import { useComments } from "../lib/comments";
 import { useCanEdit } from "../lib/hooks";
+import { setFavorite, useIsFavorite } from "../lib/navigation";
 import { mutate, notify } from "../lib/store";
 import { closeComments, openComments, useUi } from "../lib/ui-state";
 import { cx, IconButton, menuItem, panel } from "../ui";
@@ -24,9 +25,20 @@ export function PageTools({ page }: { page: Page }) {
   const [historyOpen, setHistoryOpen] = useState(false);
   // Only a page has a body to go back in time on; a database is made of its rows.
   const hasBody = page.kind === "page";
+  const favorite = useIsFavorite(page.id);
 
   return (
     <>
+      {!page.deletedAt && (
+        <IconButton
+          label={favorite ? t("Retirer des favoris") : t("Ajouter aux favoris")}
+          aria-pressed={favorite}
+          className="size-7"
+          onClick={() => setFavorite(page.id, !favorite)}
+        >
+          <Star className={cx("size-4", favorite && "fill-amber-400 text-amber-500")} strokeWidth={1.75} />
+        </IconButton>
+      )}
       <button
         type="button"
         aria-label={openCount > 0 ? plural(openCount, "Discussions ({count} ouverte)", "Discussions ({count} ouvertes)") : t("Discussions")}

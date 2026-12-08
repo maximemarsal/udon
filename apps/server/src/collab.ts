@@ -152,7 +152,14 @@ export function createCollab(deps: { db: Db; auth: Auth; hub: Hub }) {
             .insert(pageDocs)
             .select(
               db
-                .select({ pageId: pages.id, state: sql<Uint8Array>`${values.state}::bytea`.as("state"), text: sql<string>`''`.as("text"), updatedAt: sql<Date>`now()`.as("updated_at") })
+                .select({
+                  pageId: pages.id,
+                  state: sql<Uint8Array>`${values.state}::bytea`.as("state"),
+                  // Both read from the body right after, once stored.
+                  text: sql<string>`''`.as("text"),
+                  links: sql<string[] | null>`null::uuid[]`.as("links"),
+                  updatedAt: sql<Date>`now()`.as("updated_at"),
+                })
                 .from(pages)
                 .where(eq(pages.id, pageId)),
             )

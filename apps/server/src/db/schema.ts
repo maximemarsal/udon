@@ -243,15 +243,24 @@ export const views = pgTable(
 );
 
 /** Collaborative body of a page: the encoded Yjs document. */
-export const pageDocs = pgTable("page_docs", {
-  pageId: uuid("page_id")
-    .primaryKey()
-    .references(() => pages.id, { onDelete: "cascade" }),
-  state: bytea("state").notNull(),
-  /** Plain text of the body, kept for search. */
-  text: text("text").notNull().default(""),
-  updatedAt: timestamptz("updated_at").notNull().defaultNow(),
-});
+export const pageDocs = pgTable(
+  "page_docs",
+  {
+    pageId: uuid("page_id")
+      .primaryKey()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    state: bytea("state").notNull(),
+    /** Plain text of the body, kept for search. */
+    text: text("text").notNull().default(""),
+    /**
+     * The pages the body links to, for backlinks. Null until read: bodies stored before it existed are
+     * read in the background when the server starts.
+     */
+    links: uuid("links").array(),
+    updatedAt: timestamptz("updated_at").notNull().defaultNow(),
+  },
+  (table) => [index("page_docs_links_idx").using("gin", table.links)],
+);
 
 /** Saved states of a page body, for history and restoration. */
 export const pageVersions = pgTable(
@@ -318,6 +327,45 @@ export const comments = pgTable(
   },
   (table) => [index("comments_page_idx").on(table.pageId, table.createdAt), index("comments_thread_idx").on(table.threadId)],
 );
+
+// --- Navigation -----------------------------------------------------------------
+
+/** The pages someone keeps at hand at the top of the sidebar, in the order they were added. */
+export const favorites = pgTable(
+  "favorites",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.pageId] }), index("favorites_user_idx").on(table.userId, table.workspaceId, table.createdAt)],
+);
+
+/** When someone last opened each page: their recent pages, on every device. Only the latest are kept. */
+export const pageVisits = pgTable(
+  "page_visits",
+  {
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    visitedAt: timestamptz("visited_at").notNull().defaultNow(),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.pageId] }), index("page_visits_user_idx").on(table.userId, table.workspaceId, table.visitedAt)],
+);
+
 
 export const notifications = pgTable(
   "notifications",

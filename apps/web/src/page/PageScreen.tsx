@@ -11,6 +11,7 @@ import { setSidebarOpen, useUi } from "../lib/ui-state";
 import { pageRoute } from "../router";
 import { PageIcon } from "../shell/Shell";
 import { Avatar, Button, cx, IconButton, Spinner } from "../ui";
+import { Backlinks } from "./Backlinks";
 import { Cover } from "./Cover";
 import { Editor } from "./LazyEditor";
 import { PageHeader } from "./PageHeader";
@@ -153,6 +154,7 @@ function PageView({ page }: { page: Page }) {
           <Cover page={page} editable={canEdit} />
           <div className={cx("mx-auto w-full", page.cover ? "pt-2" : "pt-14", isDatabase ? "px-6 md:px-16" : "max-w-[788px] px-6 md:px-10")}>
             <PageHeader page={page} editable={canEdit} onEnter={() => bodyRef.current?.querySelector<HTMLElement>(".ProseMirror")?.focus()} />
+            <Backlinks page={page} />
             {page.databaseId && <RowProperties page={page} />}
             <div ref={bodyRef} className="mt-3">
               {isDatabase ? (

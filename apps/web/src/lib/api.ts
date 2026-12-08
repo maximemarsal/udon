@@ -40,7 +40,7 @@ const authMessages: Record<string, string> = {
 };
 
 export async function api<T>(
-  method: "GET" | "POST" | "DELETE",
+  method: "GET" | "POST" | "PUT" | "DELETE",
   url: string,
   body?: unknown,
   headers: Record<string, string> = {},

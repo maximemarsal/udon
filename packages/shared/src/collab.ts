@@ -61,8 +61,17 @@ export interface Notification {
   readAt: string | null;
 }
 
+/** What a list of pages shows of each one: enough to name it and open it. */
+export type PageSummary = Pick<Page, "id" | "title" | "icon" | "kind" | "parentId" | "databaseId">;
+
+/** Someone's ways back to pages in a workspace: their favourites, in the order added, and the pages they opened last. */
+export interface Navigation {
+  favorites: PageSummary[];
+  recent: (PageSummary & { visitedAt: string })[];
+}
+
 export interface SearchHit {
-  page: Pick<Page, "id" | "title" | "icon" | "kind" | "parentId" | "databaseId">;
+  page: PageSummary;
   /** Passage of the body that matched, when the match is not in the title. */
   excerpt: string | null;
 }

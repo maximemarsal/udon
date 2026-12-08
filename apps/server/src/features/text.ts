@@ -53,6 +53,53 @@ export function bodyText(document: Y.Doc): string {
   return reading.lines.join("\n");
 }
 
+/** A link to a page of this instance: `/p/<id>`, alone or as the path of a full address. */
+const PAGE_PATH = /^(?:https?:\/\/[^/?#]+)?\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function collectLinks(node: Y.XmlFragment | Y.XmlElement | Y.XmlText | Y.XmlHook, found: Set<string>, seen: Set<string>): void {
+  if (node instanceof Y.XmlText) {
+    for (const part of node.toDelta() as { attributes?: { link?: { href?: unknown } } }[]) {
+      const href = part.attributes?.link?.href;
+      const match = typeof href === "string" ? PAGE_PATH.exec(href.trim()) : null;
+      if (match) found.add(match[1]!.toLowerCase());
+    }
+    return;
+  }
+  if (node instanceof Y.XmlHook) return;
+  if (node instanceof Y.XmlElement) {
+    const target =
+      node.nodeName === "pageLink" ? node.getAttribute("pageId") : node.nodeName === "mention" && node.getAttribute("kind") === "page" ? node.getAttribute("ref") : null;
+    if (typeof target === "string" && UUID.test(target)) found.add(target.toLowerCase());
+    if (node.nodeName === SYNCED_BLOCK) {
+      // The content of a synced block counts where it is kept, as for the text.
+      const blockId = node.getAttribute("blockId");
+      const name = typeof blockId === "string" ? syncedFragment(blockId) : null;
+      if (name && node.doc?.share.has(name) && !seen.has(name)) {
+        seen.add(name);
+        collectLinks(node.doc.getXmlFragment(name), found, seen);
+      }
+      return;
+    }
+  }
+  for (const child of node.toArray()) collectLinks(child as Y.XmlElement | Y.XmlText, found, seen);
+}
+
+/**
+ * The pages a body links to: blocks that open a page, page mentions, and links to `/p/<id>`. They
+ * are kept with the body, for the backlinks of each page.
+ */
+export function linkedPages(document: Y.Doc): string[] {
+  const found = new Set<string>();
+  collectLinks(document.getXmlFragment(BODY), found, new Set());
+  return [...found].sort();
+}
+
+/** What is kept beside a body, read from it: its text for search, and the pages it links to. */
+export function bodyIndex(document: Y.Doc): { text: string; links: string[] } {
+  return { text: bodyText(document), links: linkedPages(document) };
+}
+
 export function documentFromState(state: Uint8Array): Y.Doc {
   const document = new Y.Doc();
   Y.applyUpdate(document, state);

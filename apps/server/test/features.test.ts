@@ -5,11 +5,14 @@ import {
   foldText,
   newId,
   positionBetween,
+  syncedFragment,
   treeChannel,
   type Comment,
   type Notification,
   type Op,
   type PageVersion,
+  type Navigation,
+  type PageSummary,
   type SearchHit,
   type ServerMessage,
   type WorkspaceSnapshot,
@@ -19,7 +22,9 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
-import { comments as commentsTable, members, notifications as notificationsTable, pageVersions } from "../src/db/schema";
+import { comments as commentsTable, favorites as favoritesTable, members, notifications as notificationsTable, pageDocs, pageVersions, pageVisits } from "../src/db/schema";
+import { indexLinks, MAX_FAVORITES } from "../src/features/navigation";
+import { linkedPages } from "../src/features/text";
 import { purgeNotifications } from "../src/features/notifications";
 import { versionsToKeep } from "../src/features/history";
 import { startServer } from "../src/server";
@@ -710,5 +715,193 @@ describe("history", () => {
     expect((await versions(mallory)).status).toBe(404);
     expect((await mallory.request("GET", `/api/pages/${pageId}/versions/${version!.id}`)).status).toBe(404);
     expect((await mallory.request("POST", `/api/pages/${pageId}/versions/${version!.id}/restore`)).status).toBe(404);
+  });
+});
+
+describe("links between pages", () => {
+  const a = "0b4f4e0a-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const b = "1b4f4e0a-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const c = "2b4f4e0a-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const d = "3b4f4e0a-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+  const e = "4b4f4e0a-1c2d-4e5f-8a9b-0c1d2e3f4a5b";
+
+  it("finds link blocks, page mentions, links to /p/<id> and the content of synced blocks", () => {
+    const document = new Y.Doc();
+    const fragment = document.getXmlFragment("default");
+    document.transact(() => {
+      const block = new Y.XmlElement("pageLink");
+      block.setAttribute("pageId", a.toUpperCase());
+      const sentence = new Y.XmlElement("paragraph");
+      const mention = new Y.XmlElement("mention");
+      mention.setAttribute("kind", "page");
+      mention.setAttribute("ref", b);
+      const person = new Y.XmlElement("mention");
+      person.setAttribute("kind", "user");
+      person.setAttribute("ref", d);
+      const text = new Y.XmlText();
+      text.insert(0, "voir ici", { link: { href: `https://udon.example/p/${c}?x=1` } });
+      text.insert(0, "ailleurs", { link: { href: `https://ailleurs.example/doc/${d}` } });
+      text.insert(0, "relatif", { link: { href: `/p/${c}#bloc` } });
+      sentence.insert(0, [text, mention, person]);
+      const synced = new Y.XmlElement("syncedBlock");
+      synced.setAttribute("blockId", "bloc-1");
+      const broken = new Y.XmlElement("pageLink");
+      broken.setAttribute("pageId", "pas-une-page");
+      fragment.insert(0, [block, sentence, synced, broken]);
+      const inner = new Y.XmlElement("pageLink");
+      inner.setAttribute("pageId", e);
+      document.getXmlFragment(syncedFragment("bloc-1")).insert(0, [inner]);
+    });
+    expect(linkedPages(document)).toEqual([a, b, c, e].sort());
+    expect(linkedPages(new Y.Doc())).toEqual([]);
+  });
+});
+
+describe("favourites, recent pages and backlinks", () => {
+  const navigation = (client: Client) => client.request<Navigation>("GET", `/api/workspaces/${workspaceId}/navigation`);
+  const favorite = (client: Client, pageId: string, method = "PUT") => client.request(method, `/api/workspaces/${workspaceId}/favorites/${pageId}`);
+  const visit = (client: Client, pageId: string) => client.request("POST", `/api/workspaces/${workspaceId}/visits/${pageId}`);
+  const backlinks = (client: Client, pageId: string) => client.request<{ pages: PageSummary[] }>("GET", `/api/pages/${pageId}/backlinks`);
+  const ids = (items: { id: string }[]) => items.map((item) => item.id);
+
+  it("keeps the favourites of each person, in the order they were added", async () => {
+    const [first, second, gone] = [newId(), newId(), newId()];
+    await alice.tx(workspaceId, [page(first, "Clients"), page(second, "Devis"), page(gone, "Brouillon")]);
+    expect((await favorite(alice, second)).status).toBe(200);
+    expect((await favorite(alice, first)).status).toBe(200);
+    expect((await favorite(alice, first)).status).toBe(200);
+    expect((await favorite(alice, gone)).status).toBe(200);
+    expect(ids((await navigation(alice)).data.favorites)).toEqual([second, first, gone]);
+    expect((await navigation(alice)).data.favorites[0]).toEqual({ id: second, title: "Devis", icon: null, kind: "page", parentId: null, databaseId: null });
+    // Nobody else sees them.
+    expect((await navigation(bob)).data.favorites).toEqual([]);
+
+    // A page in the trash, or that the person may no longer read, leaves the list without being forgotten.
+    await alice.tx(workspaceId, [{ type: "page.trash", id: gone }]);
+    hidden.add(first);
+    expect(ids((await navigation(alice)).data.favorites)).toEqual([second]);
+    hidden.delete(first);
+    await alice.tx(workspaceId, [{ type: "page.restore", id: gone }]);
+    expect(ids((await navigation(alice)).data.favorites)).toEqual([second, first, gone]);
+
+    expect((await favorite(alice, first, "DELETE")).status).toBe(200);
+    expect(ids((await navigation(alice)).data.favorites)).toEqual([second, gone]);
+  });
+
+  it("refuses pages one cannot read, of another workspace or in the trash, and strangers", async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "Secret")]);
+    hidden.add(id);
+    expect((await favorite(bob, id)).status).toBe(404);
+    expect((await visit(bob, id)).status).toBe(404);
+    hidden.delete(id);
+    expect((await favorite(bob, newId())).status).toBe(404);
+    expect((await favorite(mallory, id)).status).toBe(404);
+    expect((await visit(mallory, id)).status).toBe(404);
+    expect((await navigation(mallory)).status).toBe(404);
+    expect((await new Client("anonymous").request("GET", `/api/workspaces/${workspaceId}/navigation`)).status).toBe(401);
+    await alice.tx(workspaceId, [{ type: "page.trash", id }]);
+    expect((await favorite(bob, id)).status).toBe(404);
+  });
+
+  it("stops at a hundred favourites", async () => {
+    const id = newId();
+    await alice.tx(workspaceId, [page(id, "Un de trop")]);
+    const filler = Array.from({ length: MAX_FAVORITES }, () => newId());
+    await alice.tx(workspaceId, filler.map((pageId, index) => page(pageId, `Favori ${index}`)));
+    await server.db.insert(favoritesTable).values(filler.map((pageId) => ({ userId: bob.userId, pageId, workspaceId })));
+    const refused = await favorite(bob, id);
+    expect(refused.status).toBe(409);
+    // One already there may still be added again.
+    expect((await favorite(bob, filler[0]!)).status).toBe(200);
+    await server.db.delete(favoritesTable).where(eq(favoritesTable.userId, bob.userId));
+  });
+
+  it("lists the pages visited last, and keeps only the latest visits", async () => {
+    const [first, second] = [newId(), newId()];
+    await alice.tx(workspaceId, [page(first, "Planning"), page(second, "Stock")]);
+    await visit(bob, first);
+    await visit(bob, second);
+    await visit(bob, first);
+    const recent = (await navigation(bob)).data.recent;
+    expect(ids(recent).slice(0, 2)).toEqual([first, second]);
+    expect(Date.parse(recent[0]!.visitedAt)).toBeGreaterThanOrEqual(Date.parse(recent[1]!.visitedAt));
+    expect((await navigation(alice)).data.recent.map((item) => item.id)).not.toContain(first);
+
+    const many = Array.from({ length: 60 }, () => newId());
+    await alice.tx(workspaceId, many.map((pageId, index) => page(pageId, `Visite ${index}`)));
+    for (const pageId of many) await visit(bob, pageId);
+    const kept = await server.db.select().from(pageVisits).where(eq(pageVisits.userId, bob.userId));
+    expect(kept).toHaveLength(50);
+    expect(kept.map((row) => row.pageId)).not.toContain(first);
+    const shown = (await navigation(bob)).data.recent;
+    expect(ids(shown)).toEqual(many.slice(-20).reverse());
+  });
+
+  it("lists the pages that link to a page, once their body is stored", { timeout: 15_000 }, async () => {
+    const [target, linking, mentioning, secret] = [newId(), newId(), newId(), newId()];
+    await alice.tx(workspaceId, [page(target, "Fournisseurs"), page(linking, "Achats"), page(mentioning, "Réunion"), page(secret, "RH")]);
+    const write = async (pageId: string, node: () => Y.XmlElement) => {
+      const editor = alice.collab(pageId);
+      await editor.synced;
+      editor.document.getXmlFragment("default").insert(0, [node()]);
+      return editor;
+    };
+    const editors = [
+      await write(linking, () => {
+        const block = new Y.XmlElement("pageLink");
+        block.setAttribute("pageId", target);
+        return block;
+      }),
+      await write(mentioning, () => {
+        const paragraph = new Y.XmlElement("paragraph");
+        const mention = new Y.XmlElement("mention");
+        mention.setAttribute("kind", "page");
+        mention.setAttribute("ref", target);
+        paragraph.insert(0, [new Y.XmlText("avec "), mention]);
+        return paragraph;
+      }),
+      await write(secret, () => {
+        const paragraph = new Y.XmlElement("paragraph");
+        const text = new Y.XmlText();
+        text.insert(0, "lien", { link: { href: `/p/${target}` } });
+        paragraph.insert(0, [text]);
+        return paragraph;
+      }),
+    ];
+    const found = await until(() => backlinks(bob, target), (result) => result.data.pages.length === 3);
+    expect(ids(found.data.pages).sort()).toEqual([linking, mentioning, secret].sort());
+
+    hidden.add(secret);
+    expect(ids((await backlinks(bob, target)).data.pages).sort()).toEqual([linking, mentioning].sort());
+    hidden.delete(secret);
+    await alice.tx(workspaceId, [{ type: "page.trash", id: mentioning }]);
+    expect(ids((await backlinks(bob, target)).data.pages).sort()).toEqual([linking, secret].sort());
+
+    // A link taken out of a body is forgotten at the next save.
+    editors[0]!.document.getXmlFragment("default").delete(0, 1);
+    await until(() => backlinks(bob, target), (result) => result.data.pages.length === 1);
+    for (const editor of editors) editor.close();
+
+    expect((await backlinks(mallory, target)).status).toBe(404);
+  });
+
+  it("reads the links of bodies stored before links were kept", async () => {
+    const [target, linking] = [newId(), newId()];
+    await alice.tx(workspaceId, [page(target, "Cible"), page(linking, "Source")]);
+    const document = new Y.Doc();
+    const block = new Y.XmlElement("pageLink");
+    block.setAttribute("pageId", target);
+    document.getXmlFragment("default").insert(0, [block]);
+    const state = Buffer.from(Y.encodeStateAsUpdate(document));
+    await server.db
+      .insert(pageDocs)
+      .values({ pageId: linking, state, text: "" })
+      .onConflictDoUpdate({ target: pageDocs.pageId, set: { state, text: "", links: null } });
+    expect((await backlinks(bob, target)).data.pages).toEqual([]);
+    expect(await indexLinks(server.db, new AbortController().signal)).toBeGreaterThanOrEqual(1);
+    expect(ids((await backlinks(bob, target)).data.pages)).toEqual([linking]);
+    const [row] = await server.db.select({ links: pageDocs.links }).from(pageDocs).where(eq(pageDocs.pageId, linking));
+    expect(row!.links).toEqual([target]);
   });
 });

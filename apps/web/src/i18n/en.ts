@@ -1135,4 +1135,12 @@ export const en: Record<string, string> = {
   "Elle protège la connexion par mot de passe. Avec Google, c'est la sécurité de votre compte Google qui s'applique.": "It protects signing in with a password. With Google, your Google account's security applies.",
   "La connexion avec Google n'est pas configurée sur ce serveur.": "Signing in with Google isn't set up on this server.",
   "Vérification en deux étapes": "Two-step verification",
+  "Les favoris n'ont pas pu être enregistrés.": "Your favorites could not be saved.",
+  "{count} rétrolien": "{count} backlink",
+  "{count} rétroliens": "{count} backlinks",
+  "Pages qui mènent ici": "Pages that link here",
+  "Retirer des favoris": "Remove from favorites",
+  "Ajouter aux favoris": "Add to favorites",
+  Favoris: "Favorites",
+  "Vous avez déjà 100 favoris : retirez-en un d'abord.": "You already have 100 favorites: remove one first.",
 };

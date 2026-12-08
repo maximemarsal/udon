@@ -4,7 +4,7 @@ import type * as Y from "yjs";
 import type { Db } from "../db";
 import { pageDocs } from "../db/schema";
 import { saveVersion } from "./history";
-import { bodyText } from "./text";
+import { bodyIndex } from "./text";
 
 /**
  * Who wrote in each page, in two parts: since the last save, and in what is stored but in no
@@ -62,7 +62,7 @@ export async function onDocumentStored(
   saved: { pageId: ID; document: Y.Doc; wrote: Set<ID>; previous: Uint8Array | null },
 ): Promise<void> {
   const { pageId } = saved;
-  await db.update(pageDocs).set({ text: bodyText(saved.document) }).where(eq(pageDocs.pageId, pageId));
+  await db.update(pageDocs).set(bodyIndex(saved.document)).where(eq(pageDocs.pageId, pageId));
   if (saved.previous) {
     const authors = take(unversioned, pageId);
     await saveVersion(db, {

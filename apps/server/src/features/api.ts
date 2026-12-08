@@ -32,7 +32,7 @@ import { databaseSnapshot, databaseRows, executeTx, workspaceSnapshot } from "..
 import { takeAuthors } from "./documents";
 import { saveVersion } from "./history";
 import { API_KEY_PREFIX, hashKey } from "./integrations";
-import { bodyText, documentFromState, replaceBody } from "./text";
+import { bodyIndex, bodyText, documentFromState, replaceBody } from "./text";
 
 /**
  * The REST API, for scripts and automations: `/api/v1`, with a key in `Authorization: Bearer`.
@@ -303,7 +303,7 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     };
     const state = input.markdown ? stateOf(input.markdown) : null;
     const { changes } = await executeTx(db, hub, key.userId, { workspaceId: key.workspaceId, txId: newId(), ops: [op] }, async (trx) => {
-      if (state) await trx.insert(pageDocs).values({ pageId: id, state, text: bodyText(documentFromState(state)) });
+      if (state) await trx.insert(pageDocs).values({ pageId: id, state, ...bodyIndex(documentFromState(state)) });
     });
     const created = changes.find((change) => change.entity === "page" && change.id === id)!.record as Page;
     return c.json({ page: { ...pageOut(c, created, false, props.length ? props : undefined), text: state ? await textOf(id) : "" } }, 201);

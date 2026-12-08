@@ -21,7 +21,7 @@ import { toPage, toProperty, toView } from "../mapping";
 import { accessOf, canRead, canShare, canWrite, isAdmin, isTrashed, loadChains, memberRole, pageAccess } from "../permissions";
 import { commitRecords, type DirectWrite } from "../store";
 import { idParam, requireUser } from "./http";
-import { bodyText, copyOfBody, documentFromState, eachBodyNode } from "./text";
+import { bodyIndex, copyOfBody, documentFromState, eachBodyNode } from "./text";
 
 /** A copy is one transaction: beyond this many pages and rows it would hold the workspace for too long. */
 const MAX_COPIED_PAGES = 2_000;
@@ -343,7 +343,7 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     // Last, once every id the bodies may name has its copy.
     const copiedBodies = [...bodies].map(([pageId, body]) => {
       const copied = copyBody(body, ids);
-      return { pageId: ids.get(pageId)!, state: Y.encodeStateAsUpdate(copied), text: bodyText(copied) };
+      return { pageId: ids.get(pageId)!, state: Y.encodeStateAsUpdate(copied), ...bodyIndex(copied) };
     });
 
     return {

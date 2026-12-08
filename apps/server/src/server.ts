@@ -14,6 +14,7 @@ import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
 import { FILE_PURGE_EVERY_MS, purgeFiles } from "./features/files";
 import { removeImportLeftovers } from "./features/imports";
+import { indexLinks } from "./features/navigation";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
 import { accountGate } from "./invites";
@@ -139,6 +140,14 @@ export async function startServer(options: ServerOptions) {
   const purges = setInterval(purge, 6 * 60 * 60 * 1000);
   firstPurge.unref();
   purges.unref();
+  // Bodies stored before links were kept are read once, in the background, for backlinks.
+  const indexing = indexLinks(db, stopping.signal)
+    .then((count) => {
+      if (count > 0) console.log(`Liens indexés pour ${count} page(s).`);
+    })
+    .catch((error: unknown) => {
+      if (!stopping.signal.aborted) console.error("link indexing failed", error);
+    });
 
   const http = await new Promise<ReturnType<typeof serve>>((resolve) => {
     const server = serve(
@@ -206,6 +215,7 @@ export async function startServer(options: ServerOptions) {
       await collab.flush();
       stopping.abort();
       await purging;
+      await indexing;
       for (const ws of syncWss.clients) ws.terminate();
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));

@@ -330,6 +330,14 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   un ordre fixe (titres d'abord) jusqu'à avoir assez de pages lisibles : un invité trouve ses pages même
   au milieu de centaines d'autres. Seul l'extrait autour du mot trouvé quitte la base, pas le texte des
   pages parcourues. La corbeille est lue de la même façon.
+- `navigation.ts` : favoris (100 au plus) et pages récentes de chaque personne, en base pour la suivre d'un
+  appareil à l'autre ; personne d'autre ne les voit. Le client signale l'ouverture d'une page ; seules les 50
+  dernières visites sont gardées par personne et par espace. Une page qu'on ne peut plus lire ou mise à la
+  corbeille sort des listes sans y être oubliée : restaurée, elle y revient. Les rétroliens viennent des liens
+  que garde chaque corps (`page_docs.links`, index GIN) : bloc de lien vers une page, mention d'une page, lien
+  `/p/<id>` dans le texte, contenu des blocs synchronisés gardés dans la page. Ils sont relus à chaque
+  enregistrement d'un corps, avec son texte (`bodyIndex`). Les corps enregistrés avant cette colonne
+  (`links` à `NULL`) sont lus en arrière-plan au démarrage, par paquets de 20 ; l'arrêt du serveur l'interrompt.
 - `comments.ts`, `notifications.ts` : fils de discussion par page ou par passage de texte, réponses,
   résolution ; boîte de réception. Les événements temps réel ne transportent aucun contenu : le client recharge.
   Commenter demande le niveau commentaire ; résoudre, de pouvoir modifier la page ou d'avoir écrit dans le fil.

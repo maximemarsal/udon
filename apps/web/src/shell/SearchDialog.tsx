@@ -1,4 +1,4 @@
-import { foldText, type ID, type Page, type SearchHit } from "@app/shared";
+import { foldText, type SearchHit } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
 import { Search } from "lucide-react";
 import { Dialog } from "radix-ui";
@@ -7,33 +7,14 @@ import { create } from "zustand";
 import { PageIcon } from "../collab/PageIcon";
 import { t } from "../i18n";
 import { api } from "../lib/api";
+import { useRecentPages } from "../lib/navigation";
 import { useStore } from "../lib/store";
 import { cx, panel, Spinner } from "../ui";
 
 const useSearch = create<{ open: boolean }>(() => ({ open: false }));
 export const openSearch = () => useSearch.setState({ open: true });
 
-const RECENT_KEY = "search.recent";
-const MAX_RECENT = 8;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
-
-function readRecent(): ID[] {
-  try {
-    const stored: unknown = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    return Array.isArray(stored) ? stored.filter((id): id is ID => typeof id === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Remembers that a page was opened, so an empty search can offer the way back to it. */
-export function trackVisit(pageId: ID): void {
-  try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify([pageId, ...readRecent().filter((id) => id !== pageId)].slice(0, MAX_RECENT)));
-  } catch {
-    // Private browsing: recent pages are simply not remembered.
-  }
-}
 
 /** The "Rechercher" entry of the sidebar. The dialog itself lives at the root, so the shortcut works with the sidebar closed. */
 export function SearchButton() {
@@ -112,14 +93,8 @@ export function SearchDialog() {
     };
   }, [query, open, workspaceId]);
 
-  const recent = useMemo<SearchHit[]>(() => {
-    if (!open) return [];
-    return readRecent()
-      .map((id) => pages?.[id])
-      .filter((page): page is Page => page !== undefined && !page.deletedAt)
-      .map((page) => ({ page, excerpt: null }));
-    // Read when the dialog opens; pages renamed meanwhile are a detail.
-  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const recentPages = useRecentPages(open);
+  const recent = useMemo<SearchHit[]>(() => recentPages.map((page) => ({ page, excerpt: null })), [recentPages]);
 
   const searching = query.trim() !== "";
   const hits = searching ? (result?.hits ?? []) : recent;

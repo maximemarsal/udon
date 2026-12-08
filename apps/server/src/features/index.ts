@@ -7,19 +7,21 @@ import { registerFileRoutes } from "./files";
 import { registerHistoryRoutes } from "./history";
 import { registerImportRoutes } from "./imports";
 import { registerIntegrationRoutes } from "./integrations";
+import { registerNavigationRoutes } from "./navigation";
 import { registerNotificationRoutes } from "./notifications";
 import { registerPreviewRoutes } from "./preview";
 import { registerSearchRoutes } from "./search";
 import { registerSyncedRoutes } from "./synced";
 
 /**
- * Routes of the features built on top of the core: files, search, comments, notifications, history,
+ * Routes of the features built on top of the core: files, search, favourites and backlinks, comments, notifications, history,
  * copies, link previews, synced blocks, imports from Notion, and for other programs the REST API, its
  * keys and webhooks.
  */
 export function registerFeatures(app: Hono, deps: Deps): void {
   registerFileRoutes(app, deps);
   registerSearchRoutes(app, deps);
+  registerNavigationRoutes(app, deps);
   registerCommentRoutes(app, deps);
   registerNotificationRoutes(app, deps);
   registerHistoryRoutes(app, deps);

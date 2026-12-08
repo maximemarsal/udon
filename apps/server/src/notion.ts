@@ -16,7 +16,7 @@ import {
 } from "@app/shared";
 import { MarkdownLimitError, markdownToBlocks, safeHref, type Block } from "@app/shared/markdown";
 import { blocksToDocState } from "@app/shared/ydoc";
-import { bodyText, documentFromState } from "./features/text";
+import { bodyIndex, documentFromState } from "./features/text";
 
 /**
  * Turns the export of a Notion workspace ("Markdown & CSV") into what Udon stores: the operations
@@ -50,6 +50,8 @@ export interface ImportOptions {
 export interface ImportedBody {
   state: Uint8Array;
   text: string;
+  /** The pages it links to, for backlinks. */
+  links: string[];
 }
 
 export interface ImportPlan {
@@ -510,7 +512,7 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
   /** Encoded at once, and the server let go on between two pages: an import may read thousands. */
   const setBody = async (id: ID, blocks: Block[]) => {
     const state = blocksToDocState(blocks);
-    bodies.set(id, { state, text: bodyText(documentFromState(state)) });
+    bodies.set(id, { state, ...bodyIndex(documentFromState(state)) });
     await new Promise((resolve) => setImmediate(resolve));
   };
   let rowCount = 0;

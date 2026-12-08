@@ -32,6 +32,8 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Star,
+  StarOff,
   Table2,
   Trash2,
   UserPlus,
@@ -49,6 +51,7 @@ import { dropOn, moveOp, placeIn, type Drop } from "../collab/treeMove";
 import { language, languageNames, setLanguage, t, type Language } from "../i18n";
 import { currentTree, ROOT, useCanEdit, useChildPages, usePage, useTrashed } from "../lib/hooks";
 import { api } from "../lib/api";
+import { setFavorite, trackVisit, useFavorites, useIsFavorite } from "../lib/navigation";
 import { loadTrash, mutate, notify, signOut, updateSettings, useStore } from "../lib/store";
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
@@ -58,7 +61,7 @@ import { InboxButton } from "./Inbox";
 import { IntegrationsDialog } from "./IntegrationsDialog";
 import { MembersDialog } from "./MembersDialog";
 import { NotionImportDialog } from "./NotionImportDialog";
-import { SearchButton, SearchDialog, trackVisit } from "./SearchDialog";
+import { SearchButton, SearchDialog } from "./SearchDialog";
 
 export { PageIcon };
 
@@ -95,9 +98,11 @@ export function Shell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (isNarrowScreen()) setSidebarOpen(false);
   }, [path]);
+  // Counted once the page is known to the server: one just created is not yet.
+  const confirmed = useStore((state) => (pageId ? (state.records.pages[pageId]?.seq ?? 0) > 0 : false));
   useEffect(() => {
-    if (pageId) trackVisit(pageId);
-  }, [pageId]);
+    if (pageId && confirmed) trackVisit(pageId);
+  }, [pageId, confirmed]);
   useUndoKeys();
   return (
     <div className="flex h-full">
@@ -329,6 +334,7 @@ function Sidebar() {
       </div>
 
       <nav aria-label={t("Pages")} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        <Favorites activeId={activeId} />
         <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
           <span className="text-xs font-medium text-faint">{t("Pages")}</span>
           {canCreate && (
@@ -503,6 +509,7 @@ const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; de
                 >
                   <Link2 className="size-4 text-muted" /> {t("Copier le lien")}
                 </DropdownMenu.Item>
+                <FavoriteItem pageId={page.id} />
                 {canDuplicate && (
                   <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(page)}>
                     <Copy className="size-4 text-muted" /> {t("Dupliquer")}
@@ -553,6 +560,65 @@ const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; de
     </div>
   );
 });
+
+/** Adds the page to the person's favourites, or takes it out. */
+export function FavoriteItem({ pageId }: { pageId: ID }) {
+  const favorite = useIsFavorite(pageId);
+  return (
+    <DropdownMenu.Item className={menuItem} onSelect={() => setFavorite(pageId, !favorite)}>
+      {favorite ? <StarOff className="size-4 text-muted" /> : <Star className="size-4 text-muted" />}
+      {favorite ? t("Retirer des favoris") : t("Ajouter aux favoris")}
+    </DropdownMenu.Item>
+  );
+}
+
+/** The person's favourite pages, above the tree; nothing while there are none. */
+function Favorites({ activeId }: { activeId: string | undefined }) {
+  const favorites = useFavorites();
+  const navigate = useNavigate();
+  if (favorites.length === 0) return null;
+  return (
+    <section aria-label={t("Favoris")} className="pb-2">
+      <div className="flex h-7 items-center pl-2 pt-1">
+        <span className="text-xs font-medium text-faint">{t("Favoris")}</span>
+      </div>
+      <ul>
+        {favorites.map((page) => (
+          <li
+            key={page.id}
+            className={cx(
+              "group/item flex h-[30px] cursor-pointer items-center gap-1.5 rounded-md pl-2 pr-1 text-muted hover:bg-hover",
+              page.id === activeId && "bg-active/70 font-medium text-ink",
+            )}
+            onClick={() => void navigate({ to: "/p/$pageId", params: { pageId: page.id } })}
+          >
+            <PageIcon page={page} className="w-5 text-[15px]" />
+            <a
+              href={`/p/${page.id}`}
+              className={cx("min-w-0 flex-1 truncate", !page.title && "text-faint")}
+              onClick={(event) => {
+                // The row opens the page; the link is there for the keyboard and for "open in a new tab".
+                if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey) event.preventDefault();
+              }}
+            >
+              {page.title || t("Sans titre")}
+            </a>
+            <IconButton
+              label={t("Retirer des favoris")}
+              className="opacity-0 focus-visible:opacity-100 group-hover/item:opacity-100"
+              onClick={(event) => {
+                event.stopPropagation();
+                setFavorite(page.id, false);
+              }}
+            >
+              <StarOff className="size-3.5" />
+            </IconButton>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 /** Where a deleted row came from: the title of its database, when it is still there. */
 function OriginLabel({ databaseId }: { databaseId: ID }) {
