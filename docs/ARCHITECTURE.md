@@ -408,6 +408,30 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   plus. Les e-mails sont écrits dans la langue de l'interface de leur destinataire, que le client
   enregistre à chaque démarrage (`user_settings`) ; une invitation, dans celle de qui invite.
 
+## Comptes : Google et double authentification
+
+- Qui peut créer un compte est décidé à un seul endroit, `accountGate` (`invites.ts`), branché sur le
+  hook `user.create.before` de Better Auth : n'importe qui tant que l'instance n'a pas d'espace (pour
+  la créer), ensuite seulement avec une invitation valide, quelle que soit la voie (formulaire ou retour
+  de Google). Le formulaire donne l'invitation dans `x-invite-token` ; pour Google, la page de
+  l'invitation la pose d'abord dans un cookie `udon_invite` (HttpOnly, SameSite=Lax, chemin
+  `/api/auth`, un quart d'heure), que le navigateur renvoie au retour de Google. Le hook `after`
+  réserve une invitation à usage unique au compte créé, et tient pour vérifiée l'adresse d'un compte
+  créé avec une invitation envoyée à cette même adresse.
+- Google (`socialProviders.google`) : l'adresse de retour est construite depuis `APP_URL`. Un compte
+  existant n'est lié à Google d'office que si son adresse est vérifiée (`requireLocalEmailVerified`) ;
+  sinon on le lie depuis « Mon compte » (`/api/auth/link-social`), connecté. Les erreurs reviennent
+  dans `?error=` et sont dites en clair (`lib/google.tsx`).
+- Double authentification : le plugin `twoFactor` de Better Auth (table `two_factor`, secret et codes
+  chiffrés avec le secret de l'instance). Après le mot de passe, la connexion répond
+  `twoFactorRedirect` sans ouvrir de session ; un cookie signé de dix minutes porte l'étape suivante,
+  cinq essais au plus, et dix codes faux d'affilée bloquent le compte un quart d'heure. « Faire
+  confiance à cet appareil » évite le code trente jours sur ce navigateur. Les vérifications des
+  origines restent actives sous les tests (`disableOriginCheck: false`), que Better Auth sinon saute.
+- Le QR code est dessiné dans la page (`lib/qr.ts`, encodeur écrit à la main, versions 1 à 40, niveau
+  M) : l'adresse `otpauth://` porte le secret, elle n'est envoyée à aucun service.
+- `udon disable-2fa` passe par le serveur en marche, comme `udon reset-password`.
+
 ## Import depuis Notion
 
 - L'export « Markdown & CSV » arrive comme corps de la requête, écrit sur disque au fil de l'eau (1 Go au

@@ -9,13 +9,14 @@ import { WebSocketServer } from "ws";
 import { createApp } from "./app";
 import { createAuth, getSessionUser, isTrustedOrigin } from "./auth";
 import { createCollab } from "./collab";
-import type { Config, MailSettings } from "./config";
+import type { Config, GoogleSettings, MailSettings } from "./config";
 import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
 import { FILE_PURGE_EVERY_MS, purgeFiles } from "./features/files";
 import { removeImportLeftovers } from "./features/imports";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
+import { accountGate } from "./invites";
 import { takeLock } from "./local";
 import { passwordResetSender } from "./mail/flows";
 import { createMailer } from "./mail/outbox";
@@ -35,6 +36,8 @@ export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "se
   webhookPrivateNetworks?: boolean;
   /** How mails are sent; none by default. Needs `appUrl`. */
   mail?: MailSettings | null;
+  /** Signing in with Google; off by default. Needs `appUrl`. */
+  google?: GoogleSettings | null;
 };
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -96,6 +99,7 @@ export async function startServer(options: ServerOptions) {
   const mailer = createMailer({ db, settings: options.mail ?? null, appUrl: options.appUrl });
   const auth = createAuth(db, {
     ...options,
+    accountGate: accountGate(db),
     sendPasswordReset: mailer.enabled && options.appUrl ? passwordResetSender(db, mailer, options.appUrl) : undefined,
   });
   const hub = new Hub();
@@ -183,6 +187,8 @@ export async function startServer(options: ServerOptions) {
   return {
     port,
     db,
+    /** The authentication library, as the routes use it. */
+    auth,
     databaseKind: database.kind,
     /** Where uploaded files are kept. */
     files,

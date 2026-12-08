@@ -23,8 +23,9 @@ pas de fonctions verrouillées.
 - **À plusieurs, en direct** : texte et cellules synchronisés, curseurs nommés, commentaires avec mentions,
   notifications
 - **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
-- **Comptes** : e-mail + mot de passe, mot de passe oublié, création de l'espace au premier lancement,
-  invitations par lien ou par e-mail
+- **Comptes** : e-mail + mot de passe ou compte Google, double authentification (application
+  d'authentification et codes de secours), mot de passe oublié, création de l'espace au premier
+  lancement, invitations par lien ou par e-mail
 - **E-mails** (optionnels, par le serveur SMTP de votre choix) : mot de passe oublié, invitations,
   notifications restées non lues regroupées en un message
 - **Import depuis Notion** : l'export « Markdown & CSV » d'un espace ou d'une page, en une fois ; pages,
@@ -100,6 +101,7 @@ Tous sont optionnels.
 | `WEBHOOK_PRIVATE_NETWORKS` | `true` pour autoriser les webhooks vers le réseau local (n8n sur la même machine…). | refusé |
 | `SMTP_URL`     | Serveur d'envoi des e-mails, par exemple `smtps://identifiant:motdepasse@smtp.exemple.fr:465`. | aucun e-mail |
 | `SMTP_FROM`    | Expéditeur des e-mails, par exemple `Udon <udon@monentreprise.fr>`. | — |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Client OAuth Google, pour « Continuer avec Google ». | désactivé |
 
 Avec `S3_BUCKET`, renseignez aussi `S3_ACCESS_KEY_ID` et `S3_SECRET_ACCESS_KEY`, et selon le service
 `S3_REGION` (`us-east-1` par défaut), `S3_ENDPOINT` (hors AWS, par exemple `https://s3.fr-par.scw.cloud`),
@@ -114,6 +116,10 @@ les notifications restées non lues ; `APP_URL` est alors nécessaire. Sans lui,
 invitations se font par lien, et `udon reset-password <e-mail>` donne un lien pour choisir un
 nouveau mot de passe. Les réglages des services courants sont dans
 [docs/DEPLOIEMENT.md](docs/DEPLOIEMENT.md#envoyer-des-e-mails).
+
+Avec `GOOGLE_CLIENT_ID` et `GOOGLE_CLIENT_SECRET`, la connexion propose « Continuer avec Google »
+([créer le client](docs/DEPLOIEMENT.md#connexion-avec-google)). Créer un compte demande toujours
+une invitation, quelle que soit la façon de se connecter.
 
 Derrière un proxy (Caddy, Nginx, Traefik), laissez passer les WebSockets sur `/api/sync`
 et `/api/collab`.

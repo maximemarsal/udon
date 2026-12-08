@@ -33,7 +33,30 @@ export const user = pgTable("user", {
   image: text("image"),
   createdAt: timestamptz("created_at").notNull().defaultNow(),
   updatedAt: timestamptz("updated_at").notNull().defaultNow(),
+  /** Whether signing in with a password also asks for a code from an authenticator app. */
+  twoFactorEnabled: boolean("two_factor_enabled").notNull().default(false),
 });
+
+/**
+ * The authenticator app of an account (shape expected by Better Auth's two-factor plugin): its
+ * secret and the backup codes, both encrypted with the secret of the instance.
+ */
+export const twoFactor = pgTable(
+  "two_factor",
+  {
+    id: text("id").primaryKey(),
+    secret: text("secret").notNull(),
+    backupCodes: text("backup_codes").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    /** False while the app is being set up: the account is protected once a first code is confirmed. */
+    verified: boolean("verified").notNull().default(true),
+    failedVerificationCount: integer("failed_verification_count").notNull().default(0),
+    lockedUntil: timestamptz("locked_until"),
+  },
+  (table) => [index("two_factor_user_idx").on(table.userId)],
+);
 
 export const session = pgTable("session", {
   id: text("id").primaryKey(),

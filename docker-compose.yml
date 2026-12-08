@@ -23,6 +23,8 @@ services:
       WEBHOOK_PRIVATE_NETWORKS: ${WEBHOOK_PRIVATE_NETWORKS:-}
       SMTP_URL: ${SMTP_URL:-}
       SMTP_FROM: ${SMTP_FROM:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     volumes:
       - app-data:/data
     depends_on:

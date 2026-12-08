@@ -4,10 +4,10 @@ import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { createGunzip } from "node:zlib";
-import { createAuth, passwordResetToken } from "./auth";
+import { createAuth, disableTwoFactor, passwordResetToken } from "./auth";
 import { BackupError, NotUpgradedError, restoreBackup, writeBackup, type BackupSummary } from "./backup";
 import type { Config } from "./config";
-import { holdsData, openDatabase } from "./db";
+import { holdsData, openDatabase, type Db } from "./db";
 import { DataDirInUseError, lockHolderAnswers, readLock, takeLock } from "./local";
 import { diskStore, s3Store, type FileStore } from "./storage";
 
@@ -197,43 +197,61 @@ export async function restoreCommand(config: Config, source: string | undefined,
  * one hour and once, for an instance that sends no mails, or a person who no longer receives them.
  * Whoever runs it can read the data folder: they could do anything already.
  */
-export async function resetPasswordCommand(config: Config, email: string | undefined): Promise<void> {
-  if (!email) throw new CommandError("Indiquez l'adresse e-mail du compte : udon reset-password personne@exemple.fr");
-  let token: string | null;
-  let base = config.appUrl;
+/**
+ * Runs an operation on the accounts: through the running server when one holds the data folder, which
+ * alone may open an embedded database; on the database directly otherwise. Gives the address of the
+ * instance too, for links.
+ */
+async function onAccounts<T>(config: Config, route: string, body: unknown, direct: (db: Db) => Promise<T>): Promise<{ result: T; base: string }> {
   const lock = config.databaseUrl ? null : readLock(config.dataDir);
   if (lock && (await lockHolderAnswers(lock))) {
-    const response = await fetch(`http://127.0.0.1:${lock.port}/api/local/reset-password`, {
+    const response = await fetch(`http://127.0.0.1:${lock.port}/api/local/${route}`, {
       method: "POST",
       headers: { authorization: `Bearer ${lock.token}`, "content-type": "application/json" },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify(body),
     });
-    if (!response.ok) throw new CommandError("Le serveur en marche n'a pas pu créer le lien.");
-    token = ((await response.json()) as { token: string | null }).token;
-    base ??= `http://localhost:${lock.port}`;
-  } else {
-    let held: Awaited<ReturnType<typeof takeLock>> | null = null;
-    if (!config.databaseUrl) {
-      try {
-        held = await takeLock(config.dataDir);
-      } catch (error) {
-        if (!(error instanceof DataDirInUseError)) throw error;
-        throw new CommandError("Un serveur utilise ce dossier de données mais ne répond pas d'ici : lancez la commande dans son conteneur (docker exec).");
-      }
-    }
-    try {
-      const database = await openDatabase({ ...config, migrate: false });
-      try {
-        token = await passwordResetToken(createAuth(database.db, config), email);
-      } finally {
-        await database.close();
-      }
-    } finally {
-      held?.release();
-    }
-    base ??= `http://localhost:${config.port}`;
+    if (!response.ok) throw new CommandError("Le serveur en marche n'a pas pu faire l'opération.");
+    return { result: (await response.json()) as T, base: config.appUrl ?? `http://localhost:${lock.port}` };
   }
-  if (!token) throw new CommandError(`Aucun compte n'a l'adresse ${email}.`);
+  let held: Awaited<ReturnType<typeof takeLock>> | null = null;
+  if (!config.databaseUrl) {
+    try {
+      held = await takeLock(config.dataDir);
+    } catch (error) {
+      if (!(error instanceof DataDirInUseError)) throw error;
+      throw new CommandError("Un serveur utilise ce dossier de données mais ne répond pas d'ici : lancez la commande dans son conteneur (docker exec).");
+    }
+  }
+  try {
+    const database = await openDatabase({ ...config, migrate: false });
+    try {
+      return { result: await direct(database.db), base: config.appUrl ?? `http://localhost:${config.port}` };
+    } finally {
+      await database.close();
+    }
+  } finally {
+    held?.release();
+  }
+}
+
+export async function resetPasswordCommand(config: Config, email: string | undefined): Promise<void> {
+  if (!email) throw new CommandError("Indiquez l'adresse e-mail du compte : udon reset-password personne@exemple.fr");
+  const { result, base } = await onAccounts(config, "reset-password", { email }, async (db) => ({
+    token: await passwordResetToken(createAuth(db, config), email),
+  }));
+  if (!result.token) throw new CommandError(`Aucun compte n'a l'adresse ${email}.`);
   say(`Lien pour choisir un nouveau mot de passe, valable une heure et une seule fois (les sessions ouvertes du compte seront fermées) :`);
-  process.stdout.write(`${base}/reset/${encodeURIComponent(token)}\n`);
+  process.stdout.write(`${base}/reset/${encodeURIComponent(result.token)}\n`);
+}
+
+/** For somebody who lost the phone with their authenticator app, and its backup codes. */
+export async function disableTwoFactorCommand(config: Config, email: string | undefined): Promise<void> {
+  if (!email) throw new CommandError("Indiquez l'adresse e-mail du compte : udon disable-2fa personne@exemple.fr");
+  const { result } = await onAccounts(config, "disable-2fa", { email }, async (db) => ({ outcome: await disableTwoFactor(db, email) }));
+  if (result.outcome === "unknown") throw new CommandError(`Aucun compte n'a l'adresse ${email}.`);
+  say(
+    result.outcome === "done"
+      ? `La double authentification du compte ${email} est désactivée : son mot de passe suffit pour se connecter. Il peut la réactiver dans « Mon compte ».`
+      : `Le compte ${email} n'avait pas de double authentification.`,
+  );
 }

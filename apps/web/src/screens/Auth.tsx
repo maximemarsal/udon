@@ -3,6 +3,7 @@ import { useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { t } from "../i18n";
 import { api } from "../lib/api";
+import { continueWithGoogle, GoogleMark, takeGoogleError } from "../lib/google";
 import { boot, signOut, useStore } from "../lib/store";
 import { Button, Spinner, TextInput } from "../ui";
 
@@ -82,8 +83,14 @@ export function FirstRun() {
     await api("POST", "/api/setup", { workspaceName: form.workspaceName });
     await boot();
   });
+  const googleError = useGoogleError();
   return (
     <Frame title={t("Bienvenue")} subtitle={t("Créez le premier compte : il sera propriétaire de cet espace de travail.")}>
+      {googleError && (
+        <div className="mb-3.5">
+          <FormError message={googleError} />
+        </div>
+      )}
       <form onSubmit={onSubmit} className="space-y-3.5">
         <Field label={t("Nom de l'espace de travail")} value={form.workspaceName} onChange={update("workspaceName")} placeholder={t("Mon entreprise")} required autoFocus />
         <Field label={t("Votre nom")} value={form.name} onChange={update("name")} autoComplete="name" required />
@@ -92,6 +99,7 @@ export function FirstRun() {
         <FormError message={error} />
         <Submit busy={busy}>{t("Créer l'espace de travail")}</Submit>
       </form>
+      <GoogleButton back="/" label={t("Créer le compte avec Google")} />
     </Frame>
   );
 }
@@ -114,13 +122,33 @@ export function Setup() {
   );
 }
 
-function SignInForm({ after, submitLabel = t("Se connecter") }: { after: () => Promise<void>; submitLabel?: string }) {
+/** `onSecondStep` hears when a code is asked after the password, and when the person starts over. */
+function SignInForm({
+  after,
+  submitLabel = t("Se connecter"),
+  onSecondStep,
+}: {
+  after: () => Promise<void>;
+  submitLabel?: string;
+  onSecondStep?(asked: boolean): void;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [secondStep, setSecondStep] = useState(false);
+  const ask = (asked: boolean) => {
+    setSecondStep(asked);
+    onSecondStep?.(asked);
+  };
   const { busy, error, onSubmit } = useSubmit(async () => {
-    await api("POST", "/api/auth/sign-in/email", { email, password });
+    const result = await api<{ twoFactorRedirect?: boolean }>("POST", "/api/auth/sign-in/email", { email, password });
+    if (result?.twoFactorRedirect) {
+      setPassword("");
+      ask(true);
+      return;
+    }
     await after();
   });
+  if (secondStep) return <SecondStep after={after} onRestart={() => ask(false)} />;
   return (
     <form onSubmit={onSubmit} className="space-y-3.5">
       <Field label={t("Adresse e-mail")} type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required autoFocus />
@@ -129,6 +157,108 @@ function SignInForm({ after, submitLabel = t("Se connecter") }: { after: () => P
       <Submit busy={busy}>{submitLabel}</Submit>
     </form>
   );
+}
+
+/**
+ * After the password of an account protected by an authenticator app: the code it shows, or one of
+ * the backup codes. The password step is gone by then: a code alone opens nothing elsewhere.
+ */
+function SecondStep({ after, onRestart }: { after: () => Promise<void>; onRestart(): void }) {
+  const [backup, setBackup] = useState(false);
+  const [code, setCode] = useState("");
+  const [trustDevice, setTrustDevice] = useState(false);
+  const { busy, error, onSubmit } = useSubmit(async () => {
+    const value = backup ? code.trim() : code.replace(/\s/g, "");
+    await api("POST", backup ? "/api/auth/two-factor/verify-backup-code" : "/api/auth/two-factor/verify-totp", { code: value, trustDevice });
+    await after();
+  });
+  return (
+    <form onSubmit={onSubmit} className="space-y-3.5">
+      <p className="text-sm text-muted">
+        {backup
+          ? t("Saisissez l'un des codes de secours reçus en activant la double authentification. Chacun ne sert qu'une fois.")
+          : t("Saisissez le code à 6 chiffres affiché par votre application d'authentification.")}
+      </p>
+      {backup ? (
+        <Field key="backup" label={t("Code de secours")} value={code} onChange={(event) => setCode(event.target.value)} autoComplete="one-time-code" spellCheck={false} required autoFocus />
+      ) : (
+        <Field
+          key="totp"
+          label={t("Code de vérification")}
+          value={code}
+          onChange={(event) => setCode(event.target.value)}
+          inputMode="numeric"
+          autoComplete="one-time-code"
+          pattern="[0-9 ]{6,7}"
+          maxLength={7}
+          required
+          autoFocus
+        />
+      )}
+      <label className="flex items-center gap-2 text-[13px] text-muted">
+        <input type="checkbox" checked={trustDevice} onChange={(event) => setTrustDevice(event.target.checked)} className="size-3.5 accent-accent" />
+        {t("Ne plus demander de code sur cet appareil pendant 30 jours")}
+      </label>
+      <FormError message={error} />
+      <Submit busy={busy}>{t("Vérifier")}</Submit>
+      <div className="flex justify-between gap-3 text-[13px]">
+        <button
+          type="button"
+          className="text-muted hover:text-ink"
+          onClick={() => {
+            setBackup(!backup);
+            setCode("");
+          }}
+        >
+          {backup ? t("Utiliser l'application") : t("Utiliser un code de secours")}
+        </button>
+        <button type="button" className="text-muted hover:text-ink" onClick={onRestart}>
+          {t("Recommencer")}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/** Signing in with Google, when the instance offers it: under the form, apart from it. */
+function GoogleButton({ back, invite, label = t("Continuer avec Google") }: { back: string; invite?: string; label?: string }) {
+  const google = useStore((state) => state.instance.google);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!google) return null;
+  return (
+    <div className="mt-4 space-y-3">
+      <div className="flex items-center gap-3 text-xs text-faint">
+        <span className="h-px flex-1 bg-line" />
+        {t("ou")}
+        <span className="h-px flex-1 bg-line" />
+      </div>
+      <Button
+        variant="outline"
+        className="h-9 w-full"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setError(null);
+          // On success the page goes to Google: nothing to reset.
+          continueWithGoogle(back, invite).catch((cause: unknown) => {
+            setBusy(false);
+            setError(cause instanceof Error ? cause.message : t("Une erreur est survenue."));
+          });
+        }}
+      >
+        {busy ? <Spinner /> : <GoogleMark className="size-4" />}
+        {label}
+      </Button>
+      <FormError message={error} />
+    </div>
+  );
+}
+
+/** What went wrong on the way back from Google, read once from the address. */
+function useGoogleError(): string | null {
+  const [error] = useState(takeGoogleError);
+  return error;
 }
 
 function TextLink({ onClick, children }: { onClick(): void; children: ReactNode }) {
@@ -141,11 +271,26 @@ function TextLink({ onClick, children }: { onClick(): void; children: ReactNode 
 
 export function Login() {
   const [forgot, setForgot] = useState(false);
+  const [secondStep, setSecondStep] = useState(false);
+  const googleError = useGoogleError();
   if (forgot) return <ForgotPassword onBack={() => setForgot(false)} />;
   return (
-    <Frame title={t("Connexion")} subtitle={t("Pour créer un compte, demandez un lien d'invitation à un administrateur.")}>
-      <SignInForm after={boot} />
-      <TextLink onClick={() => setForgot(true)}>{t("Mot de passe oublié ?")}</TextLink>
+    <Frame
+      title={secondStep ? t("Vérification en deux étapes") : t("Connexion")}
+      subtitle={secondStep ? undefined : t("Pour créer un compte, demandez un lien d'invitation à un administrateur.")}
+    >
+      {googleError && !secondStep && (
+        <div className="mb-3.5">
+          <FormError message={googleError} />
+        </div>
+      )}
+      <SignInForm after={boot} onSecondStep={setSecondStep} />
+      {!secondStep && (
+        <>
+          <GoogleButton back={`${window.location.pathname}${window.location.search}`} />
+          <TextLink onClick={() => setForgot(true)}>{t("Mot de passe oublié ?")}</TextLink>
+        </>
+      )}
     </Frame>
   );
 }
@@ -262,6 +407,7 @@ export function InviteScreen() {
   const bootStatus = useStore((state) => state.boot);
   const [invite, setInvite] = useState<InviteInfo | "invalid" | null>(null);
   const [mode, setMode] = useState<"signup" | "signin">("signup");
+  const [secondStep, setSecondStep] = useState(false);
   const [form, setForm] = useState({ name: "", email: "", password: "" });
 
   useEffect(() => {
@@ -287,6 +433,7 @@ export function InviteScreen() {
     await join();
   });
   const accept = useSubmit(join);
+  const googleError = useGoogleError();
 
   if (invite === null || bootStatus === "loading") return <FullPageSpinner />;
   if (invite === "invalid") {
@@ -322,6 +469,11 @@ export function InviteScreen() {
     setForm({ ...form, [key]: event.target.value });
   return (
     <Frame title={title} subtitle={purpose}>
+      {googleError && (
+        <div className="mb-3.5">
+          <FormError message={googleError} />
+        </div>
+      )}
       {mode === "signup" ? (
         <form onSubmit={signUp.onSubmit} className="space-y-3.5">
           <Field label={t("Votre nom")} value={form.name} onChange={update("name")} autoComplete="name" required autoFocus />
@@ -331,15 +483,20 @@ export function InviteScreen() {
           <Submit busy={signUp.busy}>{t("Créer mon compte et rejoindre")}</Submit>
         </form>
       ) : (
-        <SignInForm after={join} submitLabel={t("Se connecter et rejoindre")} />
+        <SignInForm after={join} submitLabel={t("Se connecter et rejoindre")} onSecondStep={setSecondStep} />
       )}
-      <button
-        type="button"
-        className="mt-4 w-full text-center text-[13px] text-muted hover:text-ink"
-        onClick={() => setMode(mode === "signup" ? "signin" : "signup")}
-      >
-        {mode === "signup" ? t("J'ai déjà un compte") : t("Créer un nouveau compte")}
-      </button>
+      {!secondStep && (
+        <>
+          <GoogleButton back={`/invite/${encodeURIComponent(token)}`} invite={token} />
+          <button
+            type="button"
+            className="mt-4 w-full text-center text-[13px] text-muted hover:text-ink"
+            onClick={() => setMode(mode === "signup" ? "signin" : "signup")}
+          >
+            {mode === "signup" ? t("J'ai déjà un compte") : t("Créer un nouveau compte")}
+          </button>
+        </>
+      )}
     </Frame>
   );
 }

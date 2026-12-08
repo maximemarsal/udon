@@ -40,6 +40,8 @@ export interface User {
   name: string;
   email: string;
   image: string | null;
+  /** Whether signing in with the password also asks for a code from an authenticator app. */
+  twoFactorEnabled?: boolean;
 }
 
 export interface WorkspaceInfo {
@@ -64,8 +66,11 @@ export type LoadStatus = "loading" | "ready" | "missing";
 
 interface State {
   boot: BootStatus;
-  /** `mail`: whether the instance sends mails (forgotten passwords, invitations, notifications). */
-  instance: { name: string; setupRequired: boolean; mail: boolean };
+  /**
+   * `mail`: whether the instance sends mails (forgotten passwords, invitations, notifications).
+   * `google`: whether people may sign in with their Google account.
+   */
+  instance: { name: string; setupRequired: boolean; mail: boolean; google: boolean };
   user: User | null;
   /** What the person chose for themselves. */
   settings: UserSettings;
@@ -88,7 +93,7 @@ interface State {
 
 const initial: State = {
   boot: "loading",
-  instance: { name: APP_NAME, setupRequired: false, mail: false },
+  instance: { name: APP_NAME, setupRequired: false, mail: false, google: false },
   user: null,
   settings: { language: null, emailNotifications: true },
   workspace: null,

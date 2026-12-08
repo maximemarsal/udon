@@ -33,6 +33,26 @@ export interface Config {
   webhookPrivateNetworks: boolean;
   /** How mails leave, or null when none is sent: links are then copied by hand. */
   mail: MailSettings | null;
+  /** The OAuth client that lets people sign in with their Google account, or null. */
+  google: GoogleSettings | null;
+}
+
+export interface GoogleSettings {
+  clientId: string;
+  clientSecret: string;
+}
+
+/**
+ * The OAuth client described by `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Google sends people
+ * back to an address registered in advance: it is built from `APP_URL`, never from a request.
+ */
+function googleSettings(env: NodeJS.ProcessEnv, appUrl: string | null): GoogleSettings | null {
+  const clientId = env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = env.GOOGLE_CLIENT_SECRET?.trim();
+  if (!clientId && !clientSecret) return null;
+  if (!clientId || !clientSecret) throw new Error("GOOGLE_CLIENT_ID et GOOGLE_CLIENT_SECRET vont ensemble : définissez les deux.");
+  if (!appUrl) throw new Error("GOOGLE_CLIENT_ID est défini : APP_URL est nécessaire aussi, pour l'adresse de retour de Google.");
+  return { clientId, clientSecret };
 }
 
 export interface MailSettings {
@@ -115,5 +135,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     s3: s3Settings(env),
     webhookPrivateNetworks: /^(1|true|yes)$/i.test(env.WEBHOOK_PRIVATE_NETWORKS ?? ""),
     mail: mailSettings(env, appUrl),
+    google: googleSettings(env, appUrl),
   };
 }

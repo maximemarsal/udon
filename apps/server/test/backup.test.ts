@@ -193,7 +193,7 @@ describe("a backup", () => {
   it("of an older version is brought up to date as it is restored", async () => {
     const old = await fresh();
     await migrateTo(old.db, migrationsDir, await previous());
-    await old.db.insert(schema.user).values({ id: "ancien", name: "Ancien", email: "ancien@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    await accountOfAnOlderVersion(old.db, "ancien", "Ancien", "ancien@example.test");
     const oldBackup = await backupOf(old.db, null);
     await old.close();
     expect(JSON.parse(linesOf(oldBackup)[0]!)).toMatchObject({ migration: await previous() });
@@ -486,13 +486,18 @@ describe("the udon command", () => {
   });
 });
 
+/** An account written with the columns every version has: a database left at an older migration lacks the newer ones. */
+function accountOfAnOlderVersion(db: Db, id: string, name: string, email: string) {
+  return db.execute(sql`insert into "user" (id, name, email, email_verified, created_at, updated_at) values (${id}, ${name}, ${email}, false, now(), now())`);
+}
+
 describe("an upgrade", () => {
   it("saves the database first, keeping the last few backups", async () => {
     const dataDir = path.join(scratch, "upgrade");
     mkdirSync(path.join(dataDir, "backups"), { recursive: true });
     const old = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
     await migrateTo(old.db, migrationsDir, await previous());
-    await old.db.insert(schema.user).values({ id: "avant", name: "Avant", email: "avant@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    await accountOfAnOlderVersion(old.db, "avant", "Avant", "avant@example.test");
     await old.close();
     const older = ["2001", "2002", "2003", "2004", "2005"].map((year) => `avant-mise-a-jour-${year}-01-01T00-00-00-000Z.udon`);
     for (const name of older) writeFileSync(path.join(dataDir, "backups", name), "");

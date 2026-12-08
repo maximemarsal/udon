@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { APP_NAME, newId, positionBetween, type ID, type Op, type Role } from "@app/shared";
+import { APP_NAME, newId, positionBetween, type Op, type Role } from "@app/shared";
 import { txSchema } from "@app/shared/schema";
 import type { HttpBindings } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { isAPIError } from "better-auth/api";
 import { Hono, type Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
 import { setCookie } from "hono/cookie";
@@ -21,6 +23,7 @@ import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
+import { findValidInvite, hasWorkspace, usableInvites, INVITE_COOKIE, INVITE_COOKIE_MAX_AGE_S, INVITE_HEADER } from "./invites";
 import { registerLocalRoutes } from "./local";
 import { MAIL_ADDRESS } from "./mail/smtp";
 import { languageOf, type Mailer } from "./mail/outbox";
@@ -46,7 +49,7 @@ export interface Deps {
   hub: Hub;
   /** The live page bodies, for features that read or rewrite a document (history). */
   collab: Pick<Collab, "hocuspocus">;
-  config: Pick<Config, "webDist" | "appUrl"> & { dataDir: string | null; trustProxy?: boolean };
+  config: Pick<Config, "webDist" | "appUrl"> & Partial<Pick<Config, "google">> & { dataDir: string | null; trustProxy?: boolean };
   /** Where the content of uploaded files is kept. */
   files: FileStore;
   /** The token of the running server's lock, for the `udon` command; `null` when it takes none. */
@@ -72,41 +75,6 @@ const PUBLIC_COOKIE_MAX_AGE = 24 * 60 * 60;
 const ROLE_RANK: Record<Role, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
 
 /**
- * An invitation still works while it is not expired, not revoked, and not used up. A single-use
- * one is claimed by the account created with it: from then on it works for that account only.
- */
-const usableInvites = (userId: ID | null) =>
-  and(
-    gt(invites.expiresAt, new Date()),
-    isNull(invites.revokedAt),
-    sql`not (${invites.singleUse} and ${invites.usedAt} is not null)`,
-    userId === null ? isNull(invites.claimedBy) : sql`(${invites.claimedBy} is null or ${invites.claimedBy} = ${userId})`,
-  );
-
-export async function findValidInvite(db: Db | DbTx, token: string, userId: ID | null = null) {
-  const [row] = await db
-    .select({
-      token: invites.token,
-      workspaceId: invites.workspaceId,
-      role: invites.role,
-      pageId: invites.pageId,
-      singleUse: invites.singleUse,
-      createdBy: invites.createdBy,
-      workspaceName: workspaces.name,
-    })
-    .from(invites)
-    .innerJoin(workspaces, eq(workspaces.id, invites.workspaceId))
-    .where(and(eq(invites.token, token), usableInvites(userId)))
-    .limit(1);
-  return row ?? null;
-}
-
-async function hasWorkspace(db: Db): Promise<boolean> {
-  const [row] = await db.select({ id: workspaces.id }).from(workspaces).limit(1);
-  return Boolean(row);
-}
-
-/**
  * The address a request comes from, for rate limiting. Headers are written by whoever sends the
  * request, so they count only when the operator says a reverse proxy stands in front, and then
  * only the last entry of `X-Forwarded-For`: the one that proxy added itself.
@@ -125,6 +93,8 @@ export function createApp(deps: Deps): Hono {
 
   app.onError((error, c) => {
     if (error instanceof ApiError) return c.json({ error: error.message, ...("field" in error ? { field: error.field } : {}) }, error.status);
+    // The authentication library's refusals, from the routes that call it: its code and message, as its own routes answer.
+    if (isAPIError(error)) return c.json(error.body ?? {}, error.statusCode as ContentfulStatusCode);
     console.error(error);
     return c.json({ error: "Erreur interne." }, 500);
   });
@@ -152,20 +122,23 @@ export function createApp(deps: Deps): Hono {
 
   app.get("/api/health", (c) => c.json({ ok: true }));
 
-  app.get("/api/instance", async (c) => c.json({ name: APP_NAME, setupRequired: !(await hasWorkspace(db)), mail: deps.mailer.enabled }));
+  app.get("/api/instance", async (c) =>
+    c.json({
+      name: APP_NAME,
+      setupRequired: !(await hasWorkspace(db)),
+      mail: deps.mailer.enabled,
+      google: Boolean(deps.config.google),
+    }),
+  );
 
-  // Once the instance has a workspace, creating an account requires an invitation. A single-use
-  // one is claimed by the account it creates: the same link cannot create a second account.
+  // Once the instance has a workspace, creating an account requires an invitation. The
+  // authentication library checks it for every way of creating one (`accountGate`); this answers
+  // the form sooner, before the password is hashed.
   app.post("/api/auth/sign-up/email", async (c, next) => {
     if (!(await hasWorkspace(db))) return next();
-    const token = c.req.header("x-invite-token");
-    const invite = token ? await findValidInvite(db, token) : null;
-    if (!token || !invite) throw new ApiError(403, "Une invitation valide est nécessaire pour créer un compte.");
+    const token = c.req.header(INVITE_HEADER);
+    if (!token || !(await findValidInvite(db, token))) throw new ApiError(403, "Une invitation valide est nécessaire pour créer un compte.");
     await next();
-    if (!invite.singleUse || !c.res.ok) return;
-    const created = (await c.res.clone().json().catch(() => null)) as { user?: { id?: unknown } } | null;
-    const userId = typeof created?.user?.id === "string" ? created.user.id : null;
-    if (userId) await db.update(invites).set({ claimedBy: userId }).where(and(eq(invites.token, token), isNull(invites.claimedBy)));
   });
 
   app.on(["GET", "POST"], "/api/auth/*", (c) => {
@@ -186,10 +159,19 @@ export function createApp(deps: Deps): Hono {
       .where(eq(members.userId, user.id));
     const [settings] = await db.select().from(userSettings).where(eq(userSettings.userId, user.id)).limit(1);
     return c.json({
-      user: { id: user.id, name: user.name, email: user.email, image: user.image ?? null },
+      user: { id: user.id, name: user.name, email: user.email, image: user.image ?? null, twoFactorEnabled: user.twoFactorEnabled === true },
       workspaces: rows.map((row) => ({ ...row, role: row.role as Role })),
       settings: { language: settings?.language ?? null, emailNotifications: settings?.emailNotifications ?? true },
     });
+  });
+
+  // A first password, for an account created with Google. One that has a password changes it by
+  // giving the current one (`/api/auth/change-password`).
+  app.post("/api/me/password", async (c) => {
+    await requireUser(deps, c);
+    const { newPassword } = await jsonBody(c, z.object({ newPassword: z.string() }));
+    await auth.api.setPassword({ body: { newPassword }, headers: c.req.raw.headers });
+    return c.json({ ok: true });
   });
 
   // What someone chooses for themselves. The interface sends its language when it starts: mails follow it.
@@ -355,6 +337,23 @@ export function createApp(deps: Deps): Hono {
     if (!invite) throw new ApiError(404, "Invitation invalide ou expirée.");
     const [page] = invite.pageId ? await db.select({ title: pages.title }).from(pages).where(eq(pages.id, invite.pageId)).limit(1) : [];
     return c.json({ workspaceName: invite.workspaceName, role: invite.role as Role, pageId: invite.pageId, pageTitle: page?.title ?? null });
+  });
+
+  // Before leaving for Google: the invitation goes in a cookie that only the authentication routes
+  // receive, for the account created on the way back. The browser sends it back from Google's
+  // redirect (a top-level navigation), never from another site's request.
+  app.post("/api/invites/:token/google", async (c) => {
+    const token = c.req.param("token");
+    if (!deps.config.google) throw new ApiError(409, "La connexion avec Google n'est pas configurée sur ce serveur.");
+    if (!(await findValidInvite(db, token))) throw new ApiError(404, "Invitation invalide ou expirée.");
+    setCookie(c, INVITE_COOKIE, token, {
+      path: "/api/auth",
+      httpOnly: true,
+      sameSite: "Lax",
+      secure: new URL(c.req.url).protocol === "https:" || c.req.header("x-forwarded-proto") === "https",
+      maxAge: INVITE_COOKIE_MAX_AGE_S,
+    });
+    return c.json({ ok: true });
   });
 
   app.post("/api/invites/:token/accept", async (c) => {

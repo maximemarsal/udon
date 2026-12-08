@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import type { Hono } from "hono";
+import { disableTwoFactor } from "./auth";
 import { writeBackup } from "./backup";
 import type { Db } from "./db";
 import { ApiError } from "./errors";
@@ -184,6 +185,13 @@ export function registerLocalRoutes(
     const body = (await c.req.json().catch(() => null)) as { email?: unknown } | null;
     if (typeof body?.email !== "string" || !deps.resetToken) throw new ApiError(400, "Requête invalide.");
     return c.json({ token: await deps.resetToken(body.email) });
+  });
+
+  // For `udon disable-2fa`: somebody lost the phone with their authenticator app, and its backup codes.
+  app.post("/api/local/disable-2fa", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { email?: unknown } | null;
+    if (typeof body?.email !== "string") throw new ApiError(400, "Requête invalide.");
+    return c.json({ outcome: await disableTwoFactor(deps.db, body.email) });
   });
 
   app.get("/api/local/backup", (c) => {

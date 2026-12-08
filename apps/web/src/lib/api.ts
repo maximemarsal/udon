@@ -27,6 +27,16 @@ const authMessages: Record<string, string> = {
   INVALID_EMAIL: t("Cette adresse e-mail n'est pas valide."),
   INVALID_TOKEN: t("Ce lien a expiré ou a déjà servi. Demandez-en un nouveau."),
   PASSWORD_TOO_LONG: t("Ce mot de passe est trop long."),
+  INVALID_PASSWORD: t("Mot de passe incorrect."),
+  INVITE_REQUIRED: t("Une invitation valide est nécessaire pour créer un compte."),
+  INVALID_CODE: t("Code incorrect. Vérifiez l'heure de votre téléphone si cela se répète."),
+  INVALID_BACKUP_CODE: t("Code de secours incorrect ou déjà utilisé."),
+  TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE: t("Trop d'essais. Reconnectez-vous avec votre mot de passe."),
+  ACCOUNT_TEMPORARILY_LOCKED: t("Trop de codes incorrects : réessayez dans un quart d'heure."),
+  INVALID_TWO_FACTOR_COOKIE: t("Le délai pour saisir le code est dépassé. Reconnectez-vous."),
+  SESSION_EXPIRED: t("Pour cette opération, reconnectez-vous d'abord : votre session a plus d'un jour."),
+  FAILED_TO_UNLINK_LAST_ACCOUNT: t("C'est votre seul moyen de connexion : choisissez d'abord un mot de passe."),
+  PASSWORD_ALREADY_SET: t("Ce compte a déjà un mot de passe."),
 };
 
 export async function api<T>(

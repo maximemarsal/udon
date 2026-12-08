@@ -127,7 +127,8 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 
 - [x] E-mails par le serveur SMTP de l'opérateur : mot de passe oublié, invitations à une adresse,
       notifications non lues regroupées, e-mail d'essai ; `udon reset-password` sans e-mails
-- [ ] Connexion avec Google, double authentification
+- [x] Connexion avec Google (sur invitation), double authentification (application, codes de
+      secours, appareil de confiance) ; `udon disable-2fa`
 - [ ] Favoris, pages récentes, rétroliens
 - [ ] Export d'une page (Markdown, HTML, PDF) et impression
 - [ ] Modèles de pages et galerie de modèles

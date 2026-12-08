@@ -35,6 +35,7 @@ import {
   Table2,
   Trash2,
   UserPlus,
+  UserRound,
   Webhook,
   X,
 } from "lucide-react";
@@ -52,6 +53,7 @@ import { loadTrash, mutate, notify, signOut, updateSettings, useStore } from "..
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
 import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
+import { AccountDialog, takeAccountReturn } from "./AccountDialog";
 import { InboxButton } from "./Inbox";
 import { IntegrationsDialog } from "./IntegrationsDialog";
 import { MembersDialog } from "./MembersDialog";
@@ -157,6 +159,9 @@ function Sidebar() {
   // The sidebar follows the tree, not every page: a row edited in a database must not draw it again.
   const roots = useChildPages(ROOT);
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
+  // Opened by itself on the way back from linking Google.
+  const [accountReturn] = useState(takeAccountReturn);
+  const [accountOpen, setAccountOpen] = useState(accountReturn.open);
   const [membersOpen, setMembersOpen] = useState(false);
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -258,6 +263,9 @@ function Sidebar() {
                 </div>
               </div>
               <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <DropdownMenu.Item className={menuItem} onSelect={() => setAccountOpen(true)}>
+                <UserRound className="size-4 text-muted" /> {t("Mon compte")}
+              </DropdownMenu.Item>
               <DropdownMenu.Item className={menuItem} onSelect={() => setMembersOpen(true)}>
                 <UserPlus className="size-4 text-muted" /> {t("Membres et invitations")}
               </DropdownMenu.Item>
@@ -374,6 +382,7 @@ function Sidebar() {
           <Trash activeId={activeId} />
         </div>
       </nav>
+      <AccountDialog open={accountOpen} onOpenChange={setAccountOpen} returnError={accountReturn.error} />
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
       {(workspace.role === "owner" || workspace.role === "admin") && <IntegrationsDialog open={integrationsOpen} onOpenChange={setIntegrationsOpen} />}
       {canCreate && <NotionImportDialog open={importOpen} onOpenChange={setImportOpen} />}

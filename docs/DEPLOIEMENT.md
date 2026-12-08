@@ -176,6 +176,50 @@ docker compose exec app udon reset-password lea@monentreprise.fr
 affiche un lien, valable une heure et une seule fois, à transmettre à la personne (sans Docker :
 `pnpm udon reset-password …`). Les sessions ouvertes avec l'ancien mot de passe sont fermées.
 
+## Connexion avec Google
+
+Pour proposer « Continuer avec Google » à côté du mot de passe, créez un client OAuth dans la
+[console Google Cloud](https://console.cloud.google.com/apis/credentials) :
+
+1. Un projet (n'importe lequel), puis « Écran de consentement OAuth » : type « Interne » pour une
+   organisation Google Workspace (seules ses adresses peuvent se connecter), « Externe » sinon.
+   Les informations de base suffisent : Udon ne demande que l'adresse e-mail, le nom et la photo.
+2. « Identifiants » > « Créer des identifiants » > « ID client OAuth », type « Application Web »,
+   avec l'URI de redirection autorisée `https://docs.monentreprise.fr/api/auth/callback/google`
+   (votre `APP_URL` suivie de `/api/auth/callback/google`).
+3. Dans le `.env`, puis redémarrez :
+
+```bash
+APP_URL=https://docs.monentreprise.fr
+GOOGLE_CLIENT_ID=123456789-abc.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=GOCSPX-...
+```
+
+Google ne donne pas accès à l'espace : créer un compte demande toujours une invitation. Une personne
+invitée clique « Continuer avec Google » sur la page de l'invitation ; une personne qui a déjà un compte
+avec la même adresse lie Google depuis « Mon compte » (menu de l'espace), une fois connectée avec son
+mot de passe. Udon ne lie pas Google de lui-même à un compte dont l'adresse n'a jamais été vérifiée,
+pour que personne ne prépare un compte au nom d'un autre en attendant qu'il se connecte avec Google
+(une invitation envoyée par e-mail vérifie l'adresse du compte créé avec elle).
+
+## Double authentification
+
+Chacun l'active dans « Mon compte » : un QR code à scanner avec une application d'authentification
+(Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden…), puis dix codes de secours à
+garder ailleurs. Elle protège la connexion par mot de passe ; avec Google, c'est la sécurité du compte
+Google qui s'applique. Les secrets sont chiffrés avec `APP_SECRET` (ou `DATA_DIR/secret`) : une
+sauvegarde restaurée sur un serveur dont le secret diffère ne les lit plus, et chacun doit la
+désactiver puis la réactiver.
+
+Pour une personne qui a perdu son téléphone et ses codes de secours :
+
+```bash
+docker compose exec app udon disable-2fa lea@monentreprise.fr
+```
+
+Son mot de passe suffit ensuite pour se connecter ; elle réactive la double authentification
+dans « Mon compte ».
+
 ## Sauvegarder
 
 ```bash
