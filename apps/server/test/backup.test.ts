@@ -9,7 +9,9 @@ import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BackupError, restoreBackup, writeBackup } from "../src/backup";
 import { appliedMigration, holdsData, knownMigrations, migrateTo, NewerDatabaseError, openDatabase, schema, type Db } from "../src/db";
-import { DataDirInUseError, readLock } from "../src/local";
+import { backupCommand, restoreCommand } from "../src/cli";
+import { loadConfig } from "../src/config";
+import { DataDirInUseError, lockHolderRunning, readLock } from "../src/local";
 import { startServer } from "../src/server";
 import { diskStore, type FileStore } from "../src/storage";
 import { changesSince } from "../src/store";
@@ -123,7 +125,7 @@ afterAll(async () => {
 describe("a backup", () => {
   it("holds every table and file, and says so on its last line", async () => {
     const lines = linesOf(backup).map((line) => JSON.parse(line) as Record<string, unknown>);
-    expect(lines[0]).toMatchObject({ udon: "backup", version: 1, migration: await latest() });
+    expect(lines[0]).toMatchObject({ udon: "backup", version: 2, migration: await latest() });
     const end = lines.at(-1)!.end as { tables: Record<string, number>; files: number };
     expect(end.files).toBe(1);
     expect(end.tables).toMatchObject({ user: 1, workspaces: 1, comments: 2 });
@@ -255,7 +257,7 @@ describe("a restore refuses", () => {
   it("a backup of a newer version", async () => {
     const lines = linesOf(backup);
     const header = JSON.parse(lines[0]!) as Record<string, unknown>;
-    for (const changed of [{ ...header, migration: (await latest()) + 1 }, { ...header, version: 2 }]) {
+    for (const changed of [{ ...header, migration: (await latest()) + 1 }, { ...header, version: 3 }]) {
       const { error, restoredAnything } = await attempt(gzipLines([JSON.stringify(changed), ...lines.slice(1)]));
       expect((error as Error).message).toMatch(/plus récente/);
       expect(restoredAnything).toBe(false);
@@ -279,6 +281,104 @@ describe("a restore refuses", () => {
       expect(restoredAnything, name).toBe(false);
     }
   }, 60_000);
+});
+
+describe("a backup being written", () => {
+  it("stops, without waiting forever, when its destination goes away", async () => {
+    const out = new PassThrough();
+    // A reader that takes a little, then leaves.
+    out.once("data", () => out.destroy());
+    await expect(writeBackup(source.db, source.files, out)).rejects.toThrow();
+  });
+
+  it("fails rather than leave out files the store cannot read", async () => {
+    const broken: FileStore = {
+      ...source.files,
+      read: () => Promise.reject(new Error("accès refusé")),
+    };
+    await expect(writeBackup(source.db, broken, new PassThrough().resume())).rejects.toThrow(/n'ont pas pu être lus.*accès refusé/);
+  });
+
+  it("goes on without a file that is missing, and says which", async () => {
+    const missing: FileStore = { ...source.files, read: () => Promise.reject(Object.assign(new Error("absent"), { code: "ENOENT" })) };
+    const out = new PassThrough();
+    const parts: Buffer[] = [];
+    out.on("data", (part: Buffer) => parts.push(part));
+    const summary = await writeBackup(source.db, missing, out);
+    expect(summary).toMatchObject({ files: 0, missingFiles: [file.id] });
+    expect(JSON.parse(linesOf(Buffer.concat(parts)).at(-1)!)).toMatchObject({ end: { files: 0, missingFiles: [file.id] } });
+  });
+});
+
+describe("a backup of the first format", () => {
+  it("files before tables, is still restored", async () => {
+    const lines = linesOf(backup);
+    const header = { ...(JSON.parse(lines[0]!) as Record<string, unknown>), version: 1 };
+    const isFileLine = (line: string) => /^\{"(file|chunk|fileEnd)":/.test(line);
+    const reordered = [JSON.stringify(header), ...lines.slice(1, -1).filter(isFileLine), ...lines.slice(1, -1).filter((line) => !isFileLine(line)), lines.at(-1)!];
+    const target = await fresh();
+    try {
+      const summary = await restoreBackup({ db: target.db, files: diskStore(path.join(scratch, "v1-files")), migrationsDir, input: Readable.from(gzipLines(reordered)) });
+      expect(summary.files).toBe(1);
+      expect(summary.tables.pages).toBeGreaterThan(0);
+    } finally {
+      await target.close();
+    }
+  });
+});
+
+describe("the udon command", () => {
+  const configOf = (dataDir: string) => ({ ...loadConfig({ DATA_DIR: dataDir, APP_SECRET: secret }), migrationsDir });
+
+  it("writes a checked backup under its name only, and restores it in place of the current database", async () => {
+    const dataDir = path.join(scratch, "command");
+    mkdirSync(path.join(dataDir, "files"), { recursive: true });
+    // An instance with its own data, the one a restore replaces.
+    const current = await openDatabase({ databaseUrl: null, dataDir, migrationsDir });
+    await current.db.insert(schema.user).values({ id: "ancien", name: "Ancien", email: "ancien@example.test", emailVerified: false, createdAt: new Date(), updatedAt: new Date() });
+    await current.close();
+    const config = configOf(dataDir);
+
+    const written = path.join(scratch, "command-backup.udon");
+    await backupCommand(config, written);
+    expect(existsSync(written)).toBe(true);
+    expect(existsSync(`${written}.partial`)).toBe(false);
+
+    const source = path.join(scratch, "command-source.udon");
+    writeFileSync(source, backup);
+    // Without --replace, data is never put aside.
+    await expect(restoreCommand(config, source, false)).rejects.toThrow(/--replace/);
+
+    // A backup that fails half-way changes nothing: the current database stays, and nothing is left aside.
+    const damaged = path.join(scratch, "command-damaged.udon");
+    writeFileSync(damaged, gzipLines(linesOf(backup).slice(0, -1)));
+    await expect(restoreCommand(config, damaged, true)).rejects.toBeInstanceOf(BackupError);
+    expect(readdirSync(dataDir).filter((name) => name.startsWith("pg"))).toEqual(["pg"]);
+    const unchanged = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    expect((await unchanged.db.select().from(schema.user)).map((row) => row.id)).toEqual(["ancien"]);
+    await unchanged.close();
+
+    await restoreCommand(config, source, true);
+    const aside = readdirSync(dataDir).filter((name) => name.startsWith("pg-avant-restauration-"));
+    expect(aside).toHaveLength(1);
+    const restored = await openDatabase({ databaseUrl: null, dataDir, migrationsDir, migrate: false });
+    expect((await restored.db.select().from(schema.user)).map((row) => row.email)).toEqual([email]);
+    await restored.close();
+    expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
+  }, 60_000);
+
+  it("keeps away from a folder whose server is still starting", async () => {
+    const dataDir = path.join(scratch, "starting");
+    mkdirSync(dataDir);
+    // Another live process that took the folder and listens on no port yet.
+    writeFileSync(path.join(dataDir, "udon.lock"), JSON.stringify({ pid: process.ppid, port: 0, token: "t" }));
+    expect(await lockHolderRunning(readLock(dataDir)!)).toBe(true);
+    await expect(backupCommand(configOf(dataDir), path.join(scratch, "starting.udon"))).rejects.toThrow(/démarre/);
+    await expect(restoreCommand(configOf(dataDir), path.join(scratch, "command-source.udon"), true)).rejects.toBeInstanceOf(DataDirInUseError);
+    // One left by this very process id, as a new container gets the id of the one before, is stale.
+    writeFileSync(path.join(dataDir, "udon.lock"), JSON.stringify({ pid: process.pid, port: 0, token: "t" }));
+    expect(await lockHolderRunning(readLock(dataDir)!)).toBe(false);
+  });
 });
 
 describe("an upgrade", () => {

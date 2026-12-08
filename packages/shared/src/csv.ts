@@ -32,10 +32,13 @@ export function separatorOf(input: string): string {
   return [";", ",", "\t"].map((char) => ({ char, count: firstLine.split(char).length })).sort((a, b) => b.count - a.count)[0]!.char;
 }
 
-/** Reads CSV text into lines of cells, quoted cells included; blank lines are left out. */
-export function parseCsv(input: string): string[][] {
-  const text = input.replace(/^﻿/, "");
-  const separator = separatorOf(text);
+/**
+ * Reads CSV text into lines of cells, quoted cells included; blank lines are left out. The separator
+ * is guessed from the first line unless the writer is known to use one.
+ */
+export function parseCsv(input: string, knownSeparator?: string): string[][] {
+  const text = input.replace(/^\ufeff/, "");
+  const separator = knownSeparator ?? separatorOf(text);
   const lines: string[][] = [];
   let line: string[] = [];
   let cell = "";

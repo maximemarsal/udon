@@ -2,7 +2,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { parseChannel, type Change, type ID } from "@app/shared";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "./db";
-import { webhooks } from "./db/schema";
+import { webhooks, workspaces } from "./db/schema";
 import { PostError, postJson } from "./features/outbound";
 import type { Hub } from "./hub";
 import { canRead, filterVisibleChanges, memberRole, pageAccess } from "./permissions";
@@ -30,13 +30,18 @@ export interface WebhookEvent {
 }
 
 export interface WebhookPayload {
-  /** Unique per delivery: a receiver that gets the same one twice (a retry after a lost answer) can tell. */
+  /** Unique per attempt: a retry carries the same events under a new one (`seq` tells them apart). */
   deliveryId: string;
   webhookId: ID;
   workspaceId: ID;
   sentAt: string;
   /** Set on the delivery sent by the "test" button: it carries no change. */
   test?: true;
+  /**
+   * Set when changes could not be sent: the webhook was stopped longer than the journal keeps them.
+   * Those after `after` up to `upTo` included are lost; the receiver reads again what it keeps.
+   */
+  missed?: { after: number; upTo: number };
   events: WebhookEvent[];
 }
 
@@ -106,11 +111,39 @@ export function createWebhooks(deps: { db: Db; hub: Hub; privateNetworks: boolea
     await db.update(webhooks).set(values).where(eq(webhooks.id, id));
   }
 
+  const envelope = (webhook: WebhookRow) => ({ deliveryId: randomUUID(), webhookId: webhook.id, workspaceId: webhook.workspaceId, sentAt: new Date().toISOString() });
+
+  /** Records how a delivery went: the cursor moves to `delivered` once received, or a retry is planned. Whether it was received. */
+  async function settle(webhook: WebhookRow, result: DeliveryResult, delivered: number): Promise<boolean> {
+    const now = new Date();
+    if (result.ok) {
+      await record(webhook.id, { deliveredSeq: delivered, failures: 0, nextAttemptAt: null, lastAttemptAt: now, lastStatus: result.status, lastError: null });
+      return true;
+    }
+    const failures = webhook.failures + 1;
+    await record(webhook.id, {
+      failures,
+      lastAttemptAt: now,
+      lastStatus: result.status,
+      lastError: result.reason,
+      ...(failures >= MAX_FAILURES ? { disabledAt: now, nextAttemptAt: null } : { nextAttemptAt: new Date(now.getTime() + retryDelayMs(failures)) }),
+    });
+    return false;
+  }
+
   /** Delivers what the journal holds past the webhook's cursor, a batch at a time, until done or failing. */
   async function run(id: ID): Promise<void> {
     for (let batches = 0; batches < 50 && !stopped; batches++) {
       const [webhook] = await db.select().from(webhooks).where(eq(webhooks.id, id));
       if (!webhook || webhook.disabledAt || (webhook.nextAttemptAt && webhook.nextAttemptAt > new Date())) return;
+      const [workspace] = await db.select({ floor: workspaces.journalFloor }).from(workspaces).where(eq(workspaces.id, webhook.workspaceId));
+      if (workspace && webhook.deliveredSeq < workspace.floor) {
+        // Stopped longer than the journal is kept: the purge took changes it never sent. It says so,
+        // for the receiver to read again what it keeps, and goes on from what is left.
+        const result = await post(webhook, { ...envelope(webhook), missed: { after: webhook.deliveredSeq, upTo: workspace.floor }, events: [] });
+        if (!(await settle(webhook, result, workspace.floor))) return;
+        continue;
+      }
       const batch = await journalAfter(db, webhook.workspaceId, webhook.deliveredSeq, WEBHOOK_BATCH);
       if (batch.length === 0) return;
       const last = batch.at(-1)!.seq;
@@ -125,26 +158,10 @@ export function createWebhooks(deps: { db: Db; hub: Hub; privateNetworks: boolea
         continue;
       }
       const result = await post(webhook, {
-        deliveryId: randomUUID(),
-        webhookId: webhook.id,
-        workspaceId: webhook.workspaceId,
-        sentAt: new Date().toISOString(),
+        ...envelope(webhook),
         events: visible.map((change) => ({ seq: change.seq, type: `${change.entity}.${change.op}`, id: change.id, actorId: change.actorId, record: change.record })),
       });
-      const now = new Date();
-      if (result.ok) {
-        await record(id, { deliveredSeq: last, failures: 0, nextAttemptAt: null, lastAttemptAt: now, lastStatus: result.status, lastError: null });
-        continue;
-      }
-      const failures = webhook.failures + 1;
-      await record(id, {
-        failures,
-        lastAttemptAt: now,
-        lastStatus: result.status,
-        lastError: result.reason,
-        ...(failures >= MAX_FAILURES ? { disabledAt: now, nextAttemptAt: null } : { nextAttemptAt: new Date(now.getTime() + retryDelayMs(failures)) }),
-      });
-      return;
+      if (!(await settle(webhook, result, last))) return;
     }
     // A long journal: the rest goes on in a run of its own, after others had their turn.
     if (!stopped) again.add(id);

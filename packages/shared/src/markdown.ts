@@ -1,5 +1,10 @@
 import { Lexer, type Token, type Tokens } from "marked";
 
+/** Adds items one by one: `push(...items)` passes them as arguments, and a long page has more than a call can take. */
+function append<T>(target: T[], items: Iterable<T>): void {
+  for (const item of items) target.push(item);
+}
+
 /**
  * A block of a page as the editor stores it (ProseMirror JSON, with the editor's names): what the
  * API writes and an import brings in. `blocksToDoc` (ydoc.ts) turns a list of them into a page body.
@@ -75,7 +80,7 @@ class Reader {
         case "del": {
           const type = token.type === "strong" ? "bold" : token.type === "em" ? "italic" : "strike";
           const inner = this.inline((token as Tokens.Strong).tokens, marks.some((mark) => mark.type === type) ? marks : [...marks, { type }], blocks);
-          content.push(...inner.content);
+          append(content, inner.content);
           break;
         }
         case "codespan":
@@ -84,7 +89,7 @@ class Reader {
         case "link": {
           const href = this.link((token as Tokens.Link).href);
           const inner = this.inline((token as Tokens.Link).tokens, href ? [...marks.filter((mark) => mark.type !== "link"), { type: "link", attrs: { href } }] : marks, blocks);
-          content.push(...inner.content);
+          append(content, inner.content);
           break;
         }
         case "image": {
@@ -96,7 +101,7 @@ class Reader {
           content.push({ type: "hardBreak" });
           break;
         case "text":
-          if ((token as Tokens.Text).tokens) content.push(...this.inline((token as Tokens.Text).tokens, marks, blocks).content);
+          if ((token as Tokens.Text).tokens) append(content, this.inline((token as Tokens.Text).tokens, marks, blocks).content);
           else text(decode((token as Tokens.Text).text));
           break;
         case "escape":
@@ -135,10 +140,10 @@ class Reader {
           break;
         }
         case "paragraph":
-          out.push(...this.paragraphs((token as Tokens.Paragraph).tokens));
+          append(out, this.paragraphs((token as Tokens.Paragraph).tokens));
           break;
         case "text":
-          out.push(...this.paragraphs((token as Tokens.Text).tokens ?? [{ type: "text", raw: token.raw, text: (token as Tokens.Text).text } as Tokens.Text]));
+          append(out, this.paragraphs((token as Tokens.Text).tokens ?? [{ type: "text", raw: token.raw, text: (token as Tokens.Text).text } as Tokens.Text]));
           break;
         case "blockquote": {
           const inner = this.blocks((token as Tokens.Blockquote).tokens);
@@ -228,28 +233,98 @@ function decode(text: string): string {
   return text.replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/g, (_, name: string) => ENTITIES[name]!);
 }
 
-/**
- * `<aside>…</aside>`, a passage set apart, becomes a callout, its leading emoji as icon. Notion
- * writes its callouts this way.
- */
-const ASIDE = /^<aside>[ \t]*\n?([\s\S]*?)\n?[ \t]*<\/aside>[ \t]*$/gm;
+/** The emoji a callout starts with, which becomes its icon. */
 const LEADING_EMOJI = /^\s*(\p{Extended_Pictographic}(?:️|‍\p{Extended_Pictographic})*)\s*/u;
+
+/**
+ * Emphasis is read in a time that grows with the length of a paragraph times the `*`, `_` and `~`
+ * it holds, which a text can leave unclosed by the thousand. Past this much, a paragraph keeps its
+ * signs as written: no real paragraph comes near (one of 10,000 characters with 200 signs is 2,000,000).
+ */
+const MAX_INLINE_WORK = 4_000_000;
+
+class GuardedLexer extends Lexer {
+  override inlineTokens(src: string, tokens: Token[] = []): Token[] {
+    let signs = 0;
+    for (let index = 0; index < src.length; index++) {
+      const code = src.charCodeAt(index);
+      if (code === 42 || code === 95 || code === 126) signs++;
+    }
+    if (signs * src.length <= MAX_INLINE_WORK) return super.inlineTokens(src, tokens);
+    tokens.push({ type: "text", raw: src, text: src } as Tokens.Text);
+    return tokens;
+  }
+}
+
+const FENCE = /^ {0,3}(`{3,}|~{3,})/;
+
+/** The code fence still open after a line: the one it opens, or none once it closes the open one. */
+function fenceAfter(line: string, open: string | null): string | null {
+  const match = FENCE.exec(line);
+  if (!match) return open;
+  const marker = match[1]!;
+  if (open === null) return marker;
+  return marker[0] === open[0] && marker.length >= open.length && line.slice(match[0].length).trim() === "" ? null : open;
+}
+
+/**
+ * The text cut where a callout stands, `<aside>` … `</aside>` as Notion writes it (a passage set
+ * apart, its leading emoji as icon): a line at a time, outside code
+ * blocks, so that HTML shown as code stays code and an aside never closed costs one pass.
+ */
+function splitAsides(source: string): { text: string; aside: boolean }[] {
+  const lines = source.split("\n");
+  const parts: { text: string; aside: boolean }[] = [];
+  let plain: string[] = [];
+  let fence: string | null = null;
+  // Once a search for `</aside>` reached the end, no later aside can close either.
+  let closable = true;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    const opening = fence === null && closable ? /^[ \t]*<aside>/.exec(line) : null;
+    let end = -1;
+    const inner: string[] = [];
+    if (opening) {
+      let innerFence: string | null = null;
+      for (let at = index; at < lines.length; at++) {
+        const text = at === index ? line.slice(opening[0].length) : lines[at]!;
+        const closing = innerFence === null ? /<\/aside>[ \t]*$/.exec(text) : null;
+        if (closing) {
+          inner.push(text.slice(0, closing.index));
+          end = at;
+          break;
+        }
+        inner.push(text);
+        innerFence = fenceAfter(text, innerFence);
+      }
+      if (end < 0) closable = false;
+    }
+    if (end < 0) {
+      plain.push(line);
+      fence = fenceAfter(line, fence);
+      continue;
+    }
+    parts.push({ text: plain.join("\n"), aside: false }, { text: inner.join("\n"), aside: true });
+    plain = [];
+    index = end;
+  }
+  parts.push({ text: plain.join("\n"), aside: false });
+  return parts;
+}
 
 /** The blocks a Markdown text describes. */
 export function markdownToBlocks(markdown: string, options: MarkdownOptions = {}): Block[] {
   const reader = new Reader(options);
-  const lex = (text: string) => reader.blocks(new Lexer({ gfm: true }).lex(text));
+  const lex = (text: string) => reader.blocks(new GuardedLexer({ gfm: true }).lex(text));
   const out: Block[] = [];
-  let at = 0;
-  const source = markdown.replace(/\r\n?/g, "\n");
-  for (const match of source.matchAll(ASIDE)) {
-    out.push(...lex(source.slice(at, match.index)));
-    const inner = match[1]!;
-    const emoji = LEADING_EMOJI.exec(inner);
-    const content = lex(emoji ? inner.slice(emoji[0].length) : inner);
+  for (const part of splitAsides(markdown.replace(/\r\n?/g, "\n"))) {
+    if (!part.aside) {
+      append(out, lex(part.text));
+      continue;
+    }
+    const emoji = LEADING_EMOJI.exec(part.text);
+    const content = lex(emoji ? part.text.slice(emoji[0].length) : part.text);
     out.push({ type: "callout", attrs: emoji ? { icon: emoji[1]! } : {}, content: content.length ? content : [paragraph([])] });
-    at = match.index + match[0].length;
   }
-  out.push(...lex(source.slice(at)));
   return out;
 }

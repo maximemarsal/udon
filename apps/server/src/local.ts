@@ -31,8 +31,9 @@ export function readLock(dataDir: string): Lock | null {
   }
 }
 
-/** Whether the server that wrote the lock is still running and answering on its port. */
-export async function lockHolderRunning(lock: Lock): Promise<boolean> {
+/** Whether the server that wrote the lock answers on its port. */
+export async function lockHolderAnswers(lock: Lock): Promise<boolean> {
+  if (lock.port <= 0) return false;
   try {
     const response = await fetch(`http://127.0.0.1:${lock.port}/api/local/ping`, {
       headers: { authorization: `Bearer ${lock.token}` },
@@ -44,21 +45,47 @@ export async function lockHolderRunning(lock: Lock): Promise<boolean> {
   }
 }
 
+/**
+ * Whether the process that wrote the lock may still hold the database. One that answers does; one
+ * that does not answer yet (it is opening the database, or migrating it) does too while its process
+ * lives. Our own process id in a lock is one a previous container left: every container starts its
+ * server under the same id.
+ */
+export async function lockHolderRunning(lock: Lock): Promise<boolean> {
+  if (await lockHolderAnswers(lock)) return true;
+  if (lock.pid === process.pid) return false;
+  try {
+    process.kill(lock.pid, 0);
+    return true;
+  } catch (error) {
+    // Another user's process is alive too: only "no such process" frees the folder.
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export class DataDirInUseError extends Error {}
+
+function inUse(dataDir: string, lock: Lock): string {
+  return `Un serveur Udon utilise déjà ce dossier de données (${dataDir}, processus ${lock.pid}). Arrêtez-le d'abord ; s'il est déjà arrêté, supprimez ${lockPath(dataDir)}.`;
+}
 
 /** Refuses to open a data folder a running server already uses. A lock left by a server that stopped is taken over. */
 export async function assertDataDirFree(dataDir: string): Promise<void> {
   const lock = readLock(dataDir);
-  if (lock && (await lockHolderRunning(lock))) {
-    throw new DataDirInUseError(`Un serveur Udon utilise déjà ce dossier de données (${dataDir}, port ${lock.port}). Arrêtez-le d'abord.`);
-  }
+  if (lock && (await lockHolderRunning(lock))) throw new DataDirInUseError(inUse(dataDir, lock));
 }
 
-export function writeLock(dataDir: string, port: number): { token: string; release(): void } {
+/**
+ * Takes the folder, before the database is opened: from then on the `udon` command keeps away from it.
+ * The port is told once the server listens; until then the lock names none.
+ */
+export function writeLock(dataDir: string, port = 0): { token: string; listening(port: number): void; release(): void } {
   const token = randomBytes(32).toString("base64url");
-  writeFileSync(lockPath(dataDir), JSON.stringify({ pid: process.pid, port, token } satisfies Lock), { mode: 0o600 });
+  const write = (at: number) => writeFileSync(lockPath(dataDir), JSON.stringify({ pid: process.pid, port: at, token } satisfies Lock), { mode: 0o600 });
+  write(port);
   return {
     token,
+    listening: write,
     release() {
       // Only its own lock: another server may have taken over a folder this one no longer held.
       if (readLock(dataDir)?.token === token && existsSync(lockPath(dataDir))) rmSync(lockPath(dataDir));

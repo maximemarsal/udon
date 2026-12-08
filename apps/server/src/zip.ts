@@ -53,6 +53,7 @@ const ZIP64_EOCD = 0x06064b50;
 const CENTRAL = 0x02014b50;
 const LOCAL = 0x04034b50;
 const EOCD_SIZE = 22;
+const LOCAL_HEADER_SIZE = 30;
 const MAX_COMMENT = 0xffff;
 const MAX_ENTRIES = 200_000;
 /** The central directory is read in one piece; past this, the archive is not one a person exported. */
@@ -167,21 +168,32 @@ export async function openZip(file: string): Promise<ZipArchive> {
       position = next;
     }
 
+    // Each entry's data in a place of its own, before the directory: entries that share their data
+    // would let a small archive expand into any number of copies of its largest entry.
+    const byOffset = [...entries].sort((a, b) => a.offset - b.offset);
+    for (const [index, entry] of byOffset.entries()) {
+      const end = entry.offset + LOCAL_HEADER_SIZE + entry.compressedSize;
+      if (end > (byOffset[index + 1]?.offset ?? directoryOffset)) throw new ZipError("damaged", entry.name);
+    }
+
     /** Where the data of an entry starts, after its local header, which has its own name and extra lengths. */
     const dataStart = async (entry: ZipEntry): Promise<number> => {
-      const header = await readAt(handle, entry.offset, 30);
+      const header = await readAt(handle, entry.offset, LOCAL_HEADER_SIZE);
       if (header.readUInt32LE(0) !== LOCAL) throw notZip();
-      const start = entry.offset + 30 + header.readUInt16LE(26) + header.readUInt16LE(28);
+      const start = entry.offset + LOCAL_HEADER_SIZE + header.readUInt16LE(26) + header.readUInt16LE(28);
       if (start + entry.compressedSize > size) throw notZip();
       return start;
     };
 
+    const damaged = (entry: ZipEntry) => new ZipError("damaged", entry.name);
     const check = (entry: ZipEntry, maxBytes: number) => {
       if (entry.encrypted) throw new ZipError("encrypted", entry.name);
       if (entry.method !== 0 && entry.method !== 8) throw new ZipError("method", entry.name);
       if (entry.size > maxBytes) throw new ZipError("too-large", entry.name);
+      // Compressed data never takes much more room than the data itself: what is read from the
+      // archive stays in proportion with what the entry declares.
+      if (entry.compressedSize > (entry.method === 0 ? entry.size : entry.size + Math.ceil(entry.size / 8) + 1024)) throw damaged(entry);
     };
-    const damaged = (entry: ZipEntry) => new ZipError("damaged", entry.name);
 
     return {
       entries,

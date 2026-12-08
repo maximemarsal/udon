@@ -47,15 +47,18 @@ async function mayUpload(db: Db, userId: ID, workspaceId: ID): Promise<boolean> 
   });
 }
 
-/** Writes a file on disk and records it for the workspace. */
+/**
+ * Records a file for the workspace, then stores its content. In that order, a process stopped
+ * in between leaves a record nothing refers to, which the purge removes, never content no record names.
+ */
 async function storeFile(deps: Deps, file: { workspaceId: ID; userId: ID; name: string; mime: string; bytes: Buffer }): Promise<FileRef> {
   const id = newId();
   const name = cleanName(file.name);
-  await deps.files.put(id, file.bytes, file.mime);
+  await deps.db.insert(files).values({ id, workspaceId: file.workspaceId, name, mime: file.mime, size: file.bytes.length, createdBy: file.userId });
   try {
-    await deps.db.insert(files).values({ id, workspaceId: file.workspaceId, name, mime: file.mime, size: file.bytes.length, createdBy: file.userId });
+    await deps.files.put(id, file.bytes, file.mime);
   } catch (error) {
-    await deps.files.remove(id).catch(() => undefined);
+    await deps.db.delete(files).where(eq(files.id, id)).catch(() => undefined);
     throw error;
   }
   return { id, name, url: fileUrl(id, name), size: file.bytes.length, mime: file.mime };
@@ -189,9 +192,11 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  */
 export const FILE_GRACE_MS = DAY_MS;
 const ANY_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-/** Rows of pages read at a time; bodies are larger, and read fewer at a time. */
+/** Rows of pages read at a time. */
 const PAGE_BATCH = 500;
-const BODY_BATCH = 50;
+/** Bodies are read by their size: a page may weigh megabytes, and the history keeps many. */
+const BODY_KEYS_BATCH = 5_000;
+const BODY_BYTES = 16 * 1024 * 1024;
 /** Files marked, unmarked or removed at a time. */
 const FILE_BATCH = 200;
 
@@ -202,14 +207,63 @@ const FILE_BATCH = 200;
  */
 const bytesAsText = (state: Uint8Array) => Buffer.from(state.buffer, state.byteOffset, state.byteLength).toString("latin1");
 
+/**
+ * Lets the rest of the server go on between two batches. The embedded database answers in this
+ * process: a purge that never waited would hold every request until it is done.
+ */
+const pause = (signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => setImmediate(() => (signal?.aborted ? reject(signal.reason) : resolve())));
+
 /** Reads a table in the order of its key, a batch at a time, until `done` says there is nothing left to look for. */
-async function readAll<T>(read: (last: string | null) => Promise<T[]>, key: (row: T) => string, visit: (row: T) => void, done: () => boolean): Promise<void> {
+async function readAll<T>(
+  read: (last: string | null) => Promise<T[]>,
+  key: (row: T) => string,
+  visit: (row: T) => void,
+  done: () => boolean,
+  signal?: AbortSignal,
+): Promise<void> {
   let last: string | null = null;
   while (!done()) {
     const rows = await read(last);
     if (rows.length === 0) return;
     rows.forEach(visit);
     last = key(rows.at(-1)!);
+    await pause(signal);
+  }
+}
+
+/**
+ * Reads bodies a few megabytes at a time: first their keys and sizes, which Postgres knows without
+ * reading them, then the bodies of each group whose sizes add up to `BODY_BYTES`.
+ */
+async function readBodies(
+  keys: (last: string | null) => Promise<{ id: string; size: number }[]>,
+  bodies: (ids: string[]) => Promise<{ state: Uint8Array }[]>,
+  visit: (text: string) => void,
+  done: () => boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  let last: string | null = null;
+  while (!done()) {
+    const rows = await keys(last);
+    if (rows.length === 0) return;
+    last = rows.at(-1)!.id;
+    let group: string[] = [];
+    let size = 0;
+    const flush = async () => {
+      if (group.length === 0) return;
+      for (const { state } of await bodies(group)) visit(bytesAsText(state));
+      group = [];
+      size = 0;
+      await pause(signal);
+    };
+    for (const row of rows) {
+      if (done()) return;
+      if (size + row.size > BODY_BYTES) await flush();
+      group.push(row.id);
+      size += row.size;
+    }
+    await flush();
   }
 }
 
@@ -223,9 +277,10 @@ function* chunks<T>(items: T[], size: number): Generator<T[]> {
  * of a row, a cover, or a version of a body kept by the history, since restoring it brings the file
  * back. Pages in the trash count, as they may come back; a page deleted for good takes its body and
  * versions with it, and so lets go of its files. Any id found counts, whatever holds it: a file is
- * kept when in doubt. Runs with the purge of the journal.
+ * kept when in doubt. Runs once a day with the purge of the journal; `signal` stops it between two
+ * batches, when the server stops, leaving everything as a later purge expects to find it.
  */
-export async function purgeFiles(db: Db, store: FileStore, now = Date.now()): Promise<number> {
+export async function purgeFiles(db: Db, store: FileStore, now = Date.now(), signal?: AbortSignal): Promise<number> {
   const cutoff = new Date(now - FILE_GRACE_MS);
 
   // Files old enough to go, with when they were first found unused.
@@ -241,6 +296,7 @@ export async function purgeFiles(db: Db, store: FileStore, now = Date.now()): Pr
     (row) => row.id,
     (row) => candidates.set(row.id, row.unusedSince),
     () => false,
+    signal,
   );
   if (candidates.size === 0) return 0;
 
@@ -261,33 +317,37 @@ export async function purgeFiles(db: Db, store: FileStore, now = Date.now()): Pr
     (row) => row.id,
     (row) => see(row.text),
     done,
+    signal,
   );
-  await readAll(
+  await readBodies(
     (last) =>
       db
-        .select({ id: pageDocs.pageId, state: pageDocs.state })
+        .select({ id: pageDocs.pageId, size: sql<number>`octet_length(${pageDocs.state})::int` })
         .from(pageDocs)
         .where(last ? gt(pageDocs.pageId, last) : undefined)
         .orderBy(asc(pageDocs.pageId))
-        .limit(BODY_BATCH),
-    (row) => row.id,
-    (row) => see(bytesAsText(row.state)),
+        .limit(BODY_KEYS_BATCH),
+    (ids) => db.select({ state: pageDocs.state }).from(pageDocs).where(inArray(pageDocs.pageId, ids)),
+    see,
     done,
+    signal,
   );
-  await readAll(
+  await readBodies(
     (last) =>
       db
-        .select({ id: pageVersions.id, state: pageVersions.state })
+        .select({ id: pageVersions.id, size: sql<number>`octet_length(${pageVersions.state})::int` })
         .from(pageVersions)
         .where(last ? gt(pageVersions.id, last) : undefined)
         .orderBy(asc(pageVersions.id))
-        .limit(BODY_BATCH),
-    (row) => row.id,
-    (row) => see(bytesAsText(row.state)),
+        .limit(BODY_KEYS_BATCH),
+    (ids) => db.select({ state: pageVersions.state }).from(pageVersions).where(inArray(pageVersions.id, ids)),
+    see,
     done,
+    signal,
   );
+  signal?.throwIfAborted();
 
-  const usedAgain = [...candidates].filter(([id, since]) => since !== null && !unused.has(id)).map(([id]) => id);
+const usedAgain = [...candidates].filter(([id, since]) => since !== null && !unused.has(id)).map(([id]) => id);
   const newlyUnused = [...unused].filter((id) => candidates.get(id) === null);
   const due = [...unused].filter((id) => {
     const since = candidates.get(id);
@@ -308,6 +368,7 @@ export async function purgeFiles(db: Db, store: FileStore, now = Date.now()): Pr
   let removed = 0;
   let failures = 0;
   for (const batch of chunks(due, FILE_BATCH)) {
+    if (signal?.aborted) break;
     const results = await Promise.allSettled(batch.map((id) => store.remove(id)));
     const gone = batch.filter((_, index) => results[index]!.status === "fulfilled");
     const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");

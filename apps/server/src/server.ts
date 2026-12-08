@@ -2,7 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createWriteStream, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { createWriteStream, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import type { Duplex } from "node:stream";
 import { serve } from "@hono/node-server";
 import { WebSocketServer } from "ws";
@@ -13,6 +13,7 @@ import type { Config } from "./config";
 import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
 import { purgeFiles } from "./features/files";
+import { removeImportLeftovers } from "./features/imports";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
 import { assertDataDirFree, writeLock } from "./local";
@@ -46,6 +47,9 @@ function reject(socket: Duplex, status: string): void {
   socket.destroy();
 }
 
+/** Unused files are looked for at most this often: their purge reads every body. */
+const FILE_PURGE_EVERY_MS = 20 * 60 * 60 * 1000;
+
 /** How many backups taken before an upgrade are kept, the most recent ones. */
 const UPGRADE_BACKUPS_KEPT = 5;
 
@@ -57,25 +61,40 @@ async function backupBeforeUpgrade(db: Parameters<typeof writeBackup>[0], dataDi
   const folder = path.join(dataDir, "backups");
   mkdirSync(folder, { recursive: true });
   const file = path.join(folder, `avant-mise-a-jour-${new Date().toISOString().replace(/[:.]/g, "-")}.udon`);
-  await writeBackup(db, null, createWriteStream(file));
+  // Written aside, then named: a backup cut short by a crash is never taken for one, nor kept in place of a good one.
+  const partial = `${file}.partial`;
+  try {
+    await writeBackup(db, null, createWriteStream(partial, { mode: 0o600 }));
+  } catch (error) {
+    rmSync(partial, { force: true });
+    throw error;
+  }
+  renameSync(partial, file);
   console.log(`Sauvegarde de la base avant la mise à jour : ${file}`);
-  const older = readdirSync(folder).filter((name) => name.startsWith("avant-mise-a-jour-")).sort().slice(0, -UPGRADE_BACKUPS_KEPT);
-  for (const name of older) rmSync(path.join(folder, name));
+  const complete = readdirSync(folder).filter((name) => name.startsWith("avant-mise-a-jour-") && name.endsWith(".udon"));
+  for (const name of complete.sort().slice(0, -UPGRADE_BACKUPS_KEPT)) rmSync(path.join(folder, name));
 }
 
 export async function startServer(options: ServerOptions) {
   // The embedded database belongs to one process: a second server on the same folder would corrupt it.
   const embeddedDir = options.databaseUrl ? null : options.dataDir;
   if (embeddedDir) await assertDataDirFree(embeddedDir);
+  // Taken before the database opens, so that no `udon` command opens it too while it migrates.
+  const lock = embeddedDir ? writeLock(embeddedDir) : null;
   const dataDir = options.dataDir;
-  const database = await openDatabase({ ...options, beforeUpgrade: dataDir ? (db) => backupBeforeUpgrade(db, dataDir) : undefined });
+  let database: Awaited<ReturnType<typeof openDatabase>>;
+  try {
+    database = await openDatabase({ ...options, beforeUpgrade: dataDir ? (db) => backupBeforeUpgrade(db, dataDir) : undefined });
+  } catch (error) {
+    lock?.release();
+    throw error;
+  }
   const { db } = database;
   const auth = createAuth(db, options);
   const hub = new Hub();
   const collab = createCollab({ db, auth, hub });
   const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "udon-files"), "files"));
   const webhooks = createWebhooks({ db, hub, privateNetworks: options.webhookPrivateNetworks ?? false });
-  let lock: ReturnType<typeof writeLock> | null = null;
   const app = createApp({ db, auth, hub, collab, files, webhooks, config: options, localToken: () => lock?.token ?? null });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
@@ -83,16 +102,27 @@ export async function startServer(options: ServerOptions) {
   attachSync(syncWss, { db, hub });
 
   // The journal is kept as long as a tab may stay away and catch up; older entries are removed
-  // a minute after start, then four times a day, and old notifications and unused files with them.
+  // a minute after start, then four times a day, with old notifications. Unused files are looked for
+  // once a day: that reads every body. Stopping the server stops a purge between two batches.
   let purging: Promise<unknown> = Promise.resolve();
+  const stopping = new AbortController();
+  let lastFilePurge = 0;
   const purge = () => {
     purging = purging
       .then(() => purgeJournal(db, new Date(Date.now() - JOURNAL_RETENTION_MS)))
       .catch((error: unknown) => console.error("journal purge failed", error))
       .then(() => purgeNotifications(db))
       .catch((error: unknown) => console.error("notification purge failed", error))
-      .then(() => purgeFiles(db, files))
-      .catch((error: unknown) => console.error("file purge failed", error));
+      .then(async () => {
+        if (Date.now() - lastFilePurge < FILE_PURGE_EVERY_MS || stopping.signal.aborted) return;
+        lastFilePurge = Date.now();
+        await purgeFiles(db, files, Date.now(), stopping.signal);
+      })
+      .catch((error: unknown) => {
+        if (!stopping.signal.aborted) console.error("file purge failed", error);
+      })
+      .then(() => removeImportLeftovers(options.dataDir))
+      .catch((error: unknown) => console.error("import leftovers removal failed", error));
   };
   const firstPurge = setTimeout(purge, 60_000);
   const purges = setInterval(purge, 6 * 60 * 60 * 1000);
@@ -136,7 +166,7 @@ export async function startServer(options: ServerOptions) {
   });
 
   const port = (http.address() as AddressInfo).port;
-  if (embeddedDir) lock = writeLock(embeddedDir, port);
+  lock?.listening(port);
 
   return {
     port,
@@ -148,13 +178,15 @@ export async function startServer(options: ServerOptions) {
     async close() {
       clearTimeout(firstPurge);
       clearInterval(purges);
-      await purging;
       // Writers go first, so that nothing is typed while the pages are saved, then every page waiting
-      // to be saved is written, those their last reader just left included.
+      // to be saved is written, those their last reader just left included: before anything else, as
+      // a stop may not wait long. A purge under way stops at its next batch.
       collabWss.close();
       for (const ws of collabWss.clients) ws.terminate();
       await new Promise((resolve) => setImmediate(resolve));
       await collab.flush();
+      stopping.abort();
+      await purging;
       for (const ws of syncWss.clients) ws.terminate();
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));

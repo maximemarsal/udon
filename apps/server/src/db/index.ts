@@ -27,6 +27,8 @@ export interface DatabaseOptions {
   databaseUrl: string | null;
   /** Folder for the embedded database. `null` keeps it in memory (tests). */
   dataDir: string | null;
+  /** The embedded database's folder inside `dataDir`: `pg` but for a restore, which fills a new one aside. */
+  embeddedFolder?: string;
   migrationsDir: string;
   /**
    * `false` opens the database as it is, for a restore that first brings it to the level of a backup.
@@ -130,7 +132,7 @@ async function connect(options: DatabaseOptions): Promise<Database> {
   const { pg_trgm } = await import("@electric-sql/pglite/contrib/pg_trgm");
   const { drizzle } = await import("drizzle-orm/pglite");
   const extensions = { pg_trgm };
-  const client = options.dataDir ? new PGlite(path.join(options.dataDir, "pg"), { extensions }) : new PGlite({ extensions });
+  const client = options.dataDir ? new PGlite(path.join(options.dataDir, options.embeddedFolder ?? "pg"), { extensions }) : new PGlite({ extensions });
   await client.waitReady;
   const db = drizzle(client, { schema });
   return { db: db as unknown as Db, kind: "embedded", close: () => client.close() };

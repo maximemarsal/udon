@@ -372,15 +372,24 @@ describe("an import from Notion", () => {
     const noPages = await alice.importNotion(zip([{ name: "photo.png", data: PNG }]));
     expect(noPages).toMatchObject({ status: 422, data: { error: "Cette archive ne contient pas de pages Notion : exportez au format « Markdown & CSV »." } });
 
-    // A page whose bytes do not match its checksum: the picture stored before it goes too.
+    // A database whose bytes do not match its checksum, read once the picture of the page before it
+    // is stored: the picture goes too, its content and its record.
+    const stored: string[] = [];
+    const put = server.files.put;
+    server.files.put = (fileId, bytes, mime) => (stored.push(fileId), put(fileId, bytes, mime));
     const damaged = zip([
       { name: `A ${id()}.md`, data: `# A\n\n![x](x.png)` },
       { name: "x.png", data: PNG, store: true },
-      { name: `B ${id()}.md`, data: "# B\n\nTexte original", store: true },
+      { name: `B ${id()}.csv`, data: "Nom,Ville\nDurand,Lyon", store: true },
     ]);
-    const at = damaged.indexOf("Texte original");
-    damaged.write("Texte modifié!", at, "latin1");
-    expect(await alice.importNotion(damaged)).toMatchObject({ status: 422, data: { error: "Cette archive est abîmée : téléchargez l'exportation de nouveau." } });
+    damaged.write("Dupont", damaged.indexOf("Durand"), "latin1");
+    try {
+      expect(await alice.importNotion(damaged)).toMatchObject({ status: 422, data: { error: "Cette archive est abîmée : téléchargez l'exportation de nouveau." } });
+    } finally {
+      server.files.put = put;
+    }
+    expect(stored).toHaveLength(1);
+    await expect(server.files.read(stored[0]!)).rejects.toThrow();
     expect(await count()).toEqual(before);
 
     // Guests do not bring pages into the workspace.
@@ -408,15 +417,38 @@ describe("the ZIP reader", () => {
   it("refuses an entry that inflates past the size it declares", async () => {
     const big = Buffer.alloc(1024 * 1024, "a");
     const archive = zip([{ name: "bombe.txt", data: big }]);
-    // Declare one byte instead of a megabyte, in both headers.
+    // Declare 2,000 bytes instead of a megabyte, in both headers: still more than its compressed size.
     const central = archive.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
-    archive.writeUInt32LE(1, central + 24);
-    archive.writeUInt32LE(1, 22);
+    archive.writeUInt32LE(2000, central + 24);
+    archive.writeUInt32LE(2000, 22);
     const reader = await openZip(await onDisk(archive));
     try {
-      expect(reader.entries[0]!.size).toBe(1);
+      expect(reader.entries[0]!.size).toBe(2000);
+      expect(reader.entries[0]!.compressedSize).toBeLessThan(2000);
+      // Inflated in memory, and streamed to a file: both stop at the declared size.
       await expect(reader.read(reader.entries[0]!, 10 * 1024 * 1024)).rejects.toMatchObject({ code: "damaged" });
-      await expect(reader.read(reader.entries[0]!, 0)).rejects.toBeInstanceOf(ZipError);
+      await expect(reader.extract(reader.entries[0]!, path.join(tmpdir(), `udon-test-${newId()}`), 10 * 1024 * 1024)).rejects.toMatchObject({ code: "damaged" });
+    } finally {
+      await reader.close();
+    }
+  });
+
+  it("refuses entries that share their data, and compressed data far larger than what it declares", async () => {
+    // Two names for the same bytes: a few kilobytes that would expand into any number of copies.
+    const shared = zip([
+      { name: `A ${id()}.md`, data: "# A\n\nTexte" },
+      { name: `B ${id()}.md`, data: "# B\n\nTexte" },
+    ]);
+    const second = shared.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    shared.writeUInt32LE(0, second + 42);
+    await expect(openZip(await onDisk(shared))).rejects.toMatchObject({ code: "damaged" });
+
+    const archive = zip([{ name: "petit.txt", data: Buffer.alloc(64 * 1024, "a"), store: true }]);
+    const central = archive.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    archive.writeUInt32LE(10, central + 24);
+    const reader = await openZip(await onDisk(archive));
+    try {
+      await expect(reader.read(reader.entries[0]!, 1024)).rejects.toMatchObject({ code: "damaged" });
     } finally {
       await reader.close();
     }
@@ -476,7 +508,7 @@ describe("the columns of a Notion database", () => {
     const result = await columns(
       [
         "Nom,Montant,Part,Quantité,Note,Faux jour,Contact",
-        `A,"1 234,50 €",50%,"1,200",Appeler lundi,31/02/2026,anne@exemple.fr`,
+        `A,"1 234,50 €",50%,1 200,Appeler lundi,31/02/2026,anne@exemple.fr`,
         `B,80 €,12.5%,3,Rien de prévu,01/01/2026,paul@exemple.fr`,
         `C,0 €,100%,-4,Relancer,02/01/2026,`,
       ].join("\n"),
@@ -488,4 +520,94 @@ describe("the columns of a Notion database", () => {
     expect(result.values("Part")).toEqual([0.5, 0.125, 1]);
     expect(result.values("Quantité")).toEqual([1200, 3, -4]);
   });
+
+  it("keeps as written the codes, the figures and dates it could misread, and text with commas", async () => {
+    const result = await columns(
+      [
+        "Nom,Téléphone,Code postal,Référence,Milliers,Décimales,Ambigu,Jour,Adresse,Étiquettes,Prix; HT",
+        `A,06 12 34 56 78,01000,007,1.000,"1,5","1,250",03/04/2024,"12 rue Victor Hugo, Lyon","Urgent, Client",10`,
+        `B,07 98 76 54 32,75011,012,2.500,"1,250",750,11/12/2024,"3 place Bellecour, Lyon",Client,20`,
+        `C,,,,750,"2,75",3,,"8 quai Perrache, Lyon",Urgent,30`,
+      ].join("\n"),
+    );
+    expect(result.types).toEqual({
+      Nom: "title",
+      // Leading zeros and pairs of digits: codes, not quantities.
+      Téléphone: "text",
+      "Code postal": "text",
+      Référence: "text",
+      // 1.000 is one in English and a thousand in French: the column stays as written.
+      Milliers: "text",
+      Décimales: "number",
+      Ambigu: "text",
+      // Day or month first, nothing tells.
+      Jour: "text",
+      // Parts that each appear once are not options.
+      Adresse: "text",
+      Étiquettes: "multi_select",
+      // Notion separates cells with commas: a semicolon in a name is part of it.
+      "Prix; HT": "number",
+    });
+    expect(result.values("Décimales")).toEqual([1.5, 1.25, 2.75]);
+    expect(result.values("Téléphone")).toEqual(["06 12 34 56 78", "07 98 76 54 32", null]);
+  });
+});
+
+describe("the pages of a Notion export", () => {
+  /** The plan of an import of these files, the attachments stored as they are asked for. */
+  async function plan(entries: Record<string, string | Buffer>) {
+    const archive: ArchiveFile[] = Object.entries(entries).map(([name, data]) => {
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, "utf8");
+      return { path: name, size: bytes.length, read: async () => bytes };
+    });
+    return planNotionImport(archive, {
+      parentId: null,
+      position: positionBetween(null, null),
+      wrapperTitle: "Import",
+      storeFile: async (file, mime) => ({ id: newId(), name: path.posix.basename(file.path), url: `/api/files/${newId()}`, size: file.size, mime }),
+    });
+  }
+  const created = (ops: Op[]) => ops.filter((op): op is Extract<Op, { type: "page.create" }> => op.type === "page.create");
+  const textOf = (blocks: Body[] | undefined): string => (blocks ?? []).map((block) => (block.text ?? "") + textOf(block.content)).join(" ");
+
+  it("gives each line of a database the page that says the same, when titles repeat", async () => {
+    const base = `Réunions ${id()}`;
+    const result = await plan({
+      [`${base}.csv`]: "Nom,Note\nRéunion,première\nRéunion,seconde\nLearn C#,troisième\n,quatrième\n",
+      // Files in an order that is not the lines'.
+      [`${base}/Réunion ${id()}.md`]: "# Réunion\n\nNote: seconde\n\nCompte rendu B.",
+      [`${base}/Réunion ${id()}.md`]: "# Réunion\n\nNote: première\n\nCompte rendu A.",
+      [`${base}/Learn C# ${id()}.md`]: "# Learn C#\n\nNote: troisième\n\nUn langage.",
+      [`${base}/Untitled ${id()}.md`]: "# Untitled\n\nNote: quatrième\n\nSans titre.",
+    });
+    const rows = created(result.ops).filter((op) => op.kind === "page");
+    // One row per line: none split into a row with the values and another with the text.
+    expect(rows.map((row) => row.title)).toEqual(["Réunion", "Réunion", "Learn C#", ""]);
+    const note = result.ops.find((op): op is Extract<Op, { type: "property.create" }> => op.type === "property.create" && op.name === "Note")!;
+    const bodyOf = (value: string) => textOf(result.bodies.get(rows.find((row) => row.props?.[note.id] === value)!.id) as Body[]);
+    expect(bodyOf("première")).toContain("Compte rendu A.");
+    expect(bodyOf("seconde")).toContain("Compte rendu B.");
+    expect(bodyOf("troisième")).toContain("Un langage.");
+    expect(bodyOf("quatrième")).toContain("Sans titre.");
+  });
+
+  it("finds pictures and files whose names hold parentheses", async () => {
+    const page = `Page ${id()}`;
+    const result = await plan({
+      [`${page}.md`]: `# Page\n\n![Capture (1).png](${enc(`${page}/Capture (1).png`)})\n\n[devis (v2).pdf](${enc(`${page}/devis (v2).pdf`)})\n`,
+      [`${page}/Capture (1).png`]: PNG,
+      [`${page}/devis (v2).pdf`]: "%PDF-1.4",
+    });
+    const body = result.bodies.get(result.rootId) as Body[];
+    expect(body.map((block) => [block.type, block.attrs?.name])).toEqual([
+      ["media", "Capture (1).png"],
+      ["media", "devis (v2).pdf"],
+    ]);
+  });
+
+  it("reads a page of a hundred thousand paragraphs", async () => {
+    const page = `Longue ${id()}`;
+    const result = await plan({ [`${page}.md`]: "# Longue\n\n" + "Une ligne.\n\n".repeat(150_000) });
+    expect((result.bodies.get(result.rootId) as Body[]).length).toBe(150_000);
+  }, 60_000);
 });

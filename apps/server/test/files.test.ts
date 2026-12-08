@@ -219,4 +219,37 @@ describe("purge of unused files", () => {
     expect(row).toEqual({ unusedSince: null });
     expect((await exists(fresh!)).row).toBe(true);
   });
+  it("stops between two batches when told to, removing nothing", async () => {
+    const file = await oldUpload("interrompu.png");
+    await server.db.update(files).set({ unusedSince: new Date(Date.now() - FILE_GRACE_MS - 60_000) }).where(eq(files.id, file.id));
+    const stop = new AbortController();
+    stop.abort();
+    await expect(purgeFiles(server.db, server.files, Date.now(), stop.signal)).rejects.toThrow();
+    expect((await exists(file)).row).toBe(true);
+    await purgeFiles(server.db, server.files);
+    expect(await exists(file)).toEqual({ row: false, content: null });
+  });
+
+  it("reads bodies a few megabytes at a time, and finds a file named by the last of them", async () => {
+    const file = await oldUpload("au-fond.png");
+    const pageIds = Array.from({ length: 120 }, () => newId());
+    expect((await tx(pageIds.map((id, index) => page(id, `Page ${index}`)))).status).toBe(200);
+    const last = pageIds.reduce((a, b) => (a > b ? a : b));
+    for (const id of pageIds) await saveBody(id, body({ text: "x".repeat(200_000), ...(id === last ? { media: file } : {}) }));
+    await purgeTwice();
+    expect((await exists(file)).row).toBe(true);
+  }, 60_000);
+});
+
+it("records an upload before storing it: a store that fails leaves no record behind", async () => {
+  const put = server.files.put;
+  const before = await server.db.select({ id: files.id }).from(files);
+  server.files.put = () => Promise.reject(new Error("disque plein"));
+  try {
+    const { status } = await upload("perdu.png", "image/png", "rien");
+    expect(status).toBe(500);
+  } finally {
+    server.files.put = put;
+  }
+  expect(await server.db.select({ id: files.id }).from(files)).toHaveLength(before.length);
 });

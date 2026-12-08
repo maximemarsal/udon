@@ -38,11 +38,11 @@ Les réponses sont en JSON. Une erreur a un statut HTTP et un message en frança
 
 | Statut | Signification                                                                 |
 | ------ | ----------------------------------------------------------------------------- |
-| 400    | Requête mal formée (JSON invalide, champ inconnu, type incorrect).            |
+| 400    | Requête mal formée (JSON invalide, champ inconnu, type incorrect) ; `field`.  |
 | 401    | Clé absente, invalide, supprimée, ou dont le créateur a quitté l'espace.      |
 | 403    | La clé voit la page mais n'a pas le droit de la modifier.                     |
 | 404    | Page introuvable, d'un autre espace, ou que la clé ne peut pas lire.          |
-| 409    | La page ne peut pas être modifiée pour le moment (réessayer).                 |
+| 409    | Page dans la corbeille, ou qui ne peut pas être modifiée pour le moment.      |
 | 422    | Une valeur ne convient pas ; `field` nomme le champ en cause.                 |
 | 429    | Trop de requêtes : attendre un peu.                                           |
 
@@ -166,7 +166,7 @@ La base et ses propriétés :
 
 ### `GET /databases/:id/rows?cursor=`
 
-Les lignes, cent à la fois, dans l'ordre de la base : `{ "rows": [...], "nextCursor": "…" }`.
+Les lignes, jusqu'à 2 000 à la fois, dans l'ordre de la base : `{ "rows": [...], "nextCursor": "…" }`.
 Tant que `nextCursor` n'est pas `null`, la suite s'obtient avec `?cursor=<nextCursor>`.
 
 ### `POST /databases/:id/rows`
@@ -203,7 +203,10 @@ voir**, par requêtes `POST` en JSON :
   rempli.
 - `record` est l'objet tel qu'Udon le stocke : les valeurs d'une ligne y sont rangées par
   identifiant de propriété et d'option. Pour les lire par nom, demander la ligne à l'API.
-- `seq` croît strictement : un récepteur peut ignorer un événement déjà vu.
+- `seq` croît strictement : un récepteur peut ignorer un événement déjà vu (un réessai renvoie les
+  mêmes événements sous un nouveau `deliveryId`). Après la restauration d'une sauvegarde, la
+  numérotation reprend à celle de la sauvegarde : des numéros déjà reçus reviennent pour d'autres
+  changements, et un récepteur qui garde les numéros vus les oublie.
 - Un envoi regroupe jusqu'à 100 événements.
 - Les modifications du **contenu** d'une page (le texte tapé dans l'éditeur) ne produisent pas
   d'événement ; titres, icônes, propriétés, déplacements, partage et corbeille, si.
@@ -232,6 +235,11 @@ suivies. Sinon l'envoi est retenté, avec les mêmes événements, après 30 s, 
 6 h d'écart. Après 18 échecs d'affilée (environ deux jours), le webhook s'arrête ; il reprend où il
 en était quand un administrateur le réactive. Il s'arrête aussi quand la personne qui l'a créé
 quitte l'espace.
+
+Udon garde les changements 30 jours. Un webhook arrêté plus longtemps ne peut plus envoyer ceux qui
+ont été effacés entre-temps : il le dit par un envoi sans événements, `"missed": { "after": 120,
+"upTo": 480 }` (les changements de 121 à 480 sont perdus), puis continue avec les suivants. Le
+récepteur relit alors par l'API ce qu'il tient à jour.
 
 Les envois d'un webhook partent un par un, dans l'ordre : le suivant attend que le précédent soit
 reçu.

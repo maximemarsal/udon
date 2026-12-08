@@ -1,5 +1,5 @@
 import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -7,9 +7,10 @@ import { pipeline } from "node:stream/promises";
 import { newId, positionBetween, type FileRef, type ID } from "@app/shared";
 import { opSchema } from "@app/shared/schema";
 import { blocksToDocState } from "@app/shared/ydoc";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import type { Deps } from "../app";
+import type { Db } from "../db";
 import { files as filesTable, pageDocs, pages } from "../db/schema";
 import { ApiError } from "../errors";
 import { MAX_ATTACHMENT_BYTES, NotionImportError, planNotionImport, type ArchiveFile } from "../notion";
@@ -25,6 +26,49 @@ export const MAX_IMPORT_BYTES = 1024 * 1024 * 1024;
 /** Archives inside the export (Notion splits a big one in parts) are written out first, up to this much. */
 const MAX_NESTED_BYTES = 4 * MAX_IMPORT_BYTES;
 const INSERT_CHUNK = 200;
+/** Page bodies written at a time, by size: a statement past 1 GB is refused by Postgres. */
+const BODY_CHUNK_BYTES = 32 * 1024 * 1024;
+/** Imports run at once on the server: each may take gigabytes of disk while it runs. */
+const MAX_RUNNING_IMPORTS = 2;
+/** A temporary file of an import older than this belongs to no import still running: a server stopped during one. */
+const LEFTOVER_AGE_MS = 6 * 60 * 60 * 1000;
+
+/** Removes what imports cut short by a stopped server left in the temporary folder. Runs with the purges. */
+export async function removeImportLeftovers(dataDir: string | null, now = Date.now()): Promise<void> {
+  const folder = path.join(dataDir ?? tmpdir(), "tmp");
+  const names = await readdir(folder).catch(() => [] as string[]);
+  for (const name of names) {
+    if (!/^import-[0-9a-f-]{36}\.zip$/.test(name)) continue;
+    const file = path.join(folder, name);
+    const { mtimeMs } = await stat(file).catch(() => ({ mtimeMs: now }));
+    if (now - mtimeMs > LEFTOVER_AGE_MS) await rm(file, { force: true });
+  }
+}
+
+/** Groups of items whose sizes add up to at most `max` (an item larger than that alone). */
+function bySize<T>(items: T[], size: (item: T) => number, max: number): T[][] {
+  const groups: T[][] = [];
+  let group: T[] = [];
+  let total = 0;
+  for (const item of items) {
+    if (group.length > 0 && (total + size(item) > max || group.length >= INSERT_CHUNK)) (groups.push(group), (group = []), (total = 0));
+    group.push(item);
+    total += size(item);
+  }
+  if (group.length > 0) groups.push(group);
+  return groups;
+}
+
+/** Removes stored files of an import that did not go through, content and record. */
+async function forget(db: Db, store: Deps["files"], ids: string[]): Promise<void> {
+  await Promise.all(ids.map((id) => store.remove(id).catch(() => undefined)));
+  for (let offset = 0; offset < ids.length; offset += INSERT_CHUNK) {
+    await db
+      .delete(filesTable)
+      .where(inArray(filesTable.id, ids.slice(offset, offset + INSERT_CHUNK)))
+      .catch(() => undefined);
+  }
+}
 
 function zipFailure(error: ZipError): ApiError {
   switch (error.code) {
@@ -53,6 +97,10 @@ function importFailure(error: NotionImportError): ApiError {
       return new ApiError(422, "Cette exportation contient trop de pages : importez-la en plusieurs fois.");
     case "too-many-rows":
       return new ApiError(422, "Une base de cette exportation dépasse 20 000 lignes.");
+    case "too-much-text":
+      return new ApiError(422, "Cette exportation contient trop de texte pour un seul import : importez-la en plusieurs fois.");
+    case "too-many-files":
+      return new ApiError(422, "Les fichiers joints de cette exportation dépassent 8 Go : importez-la en plusieurs fois.");
     default:
       return new ApiError(422, "Une page de cette exportation est trop volumineuse.");
   }
@@ -72,6 +120,7 @@ function limit(max: number): Transform {
 
 export function registerImportRoutes(app: Hono, deps: Deps): void {
   const { db, hub } = deps;
+  let running = 0;
 
   /**
    * The export of a Notion workspace or page, "Markdown & CSV", sent as the body of the request.
@@ -87,6 +136,8 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
     const body = c.req.raw.body;
     if (!body) throw new ApiError(400, "Aucun fichier reçu.");
     const title = (c.req.query("title") ?? "").trim().slice(0, 200) || "Import Notion";
+    if (running >= MAX_RUNNING_IMPORTS) throw new ApiError(429, "D'autres imports sont en cours : réessayez dans quelques minutes.");
+    running++;
 
     // Next to the data, where there is room for it; the system's temporary folder for a server without one.
     const folder = path.join(deps.config.dataDir ?? tmpdir(), "tmp");
@@ -148,9 +199,12 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
           }
           const id = newId();
           const name = cleanName(path.posix.basename(file.path));
-          await deps.files.put(id, bytes, mime);
+          // Recorded before it is stored, and marked unused: if the server stops before the import
+          // is written, the purge of unused files takes it away like any other.
+          await db.insert(filesTable).values({ id, workspaceId, name, mime, size: bytes.length, createdBy: user.id, unusedSince: new Date() });
           const ref: FileRef = { id, name, url: fileUrl(id, name), size: bytes.length, mime };
           storedFiles.push(ref);
+          await deps.files.put(id, bytes, mime);
           return ref;
         },
       });
@@ -169,22 +223,22 @@ export function registerImportRoutes(app: Hono, deps: Deps): void {
       });
       await executeTx(db, hub, user.id, { workspaceId, txId: newId(), ops: plan.ops }, async (trx) => {
         for (let offset = 0; offset < storedFiles.length; offset += INSERT_CHUNK) {
-          await trx.insert(filesTable).values(
-            storedFiles.slice(offset, offset + INSERT_CHUNK).map((file) => ({ id: file.id, workspaceId, name: file.name, mime: file.mime, size: file.size, createdBy: user.id })),
-          );
+          const batch = storedFiles.slice(offset, offset + INSERT_CHUNK).map((file) => file.id);
+          await trx.update(filesTable).set({ unusedSince: null }).where(inArray(filesTable.id, batch));
         }
-        for (let offset = 0; offset < bodies.length; offset += INSERT_CHUNK) {
-          await trx.insert(pageDocs).values(bodies.slice(offset, offset + INSERT_CHUNK));
+        for (const group of bySize(bodies, (body) => body.state.byteLength + body.text.length, BODY_CHUNK_BYTES)) {
+          await trx.insert(pageDocs).values(group);
         }
       });
       return c.json({ pageId: plan.rootId satisfies ID, ...plan.counts });
     } catch (error) {
       // Nothing was recorded: the files stored for it go too.
-      await Promise.all(storedFiles.map((file) => deps.files.remove(file.id).catch(() => undefined)));
+      await forget(db, deps.files, storedFiles.map((file) => file.id));
       if (error instanceof ZipError) throw zipFailure(error);
       if (error instanceof NotionImportError) throw importFailure(error);
       throw error;
     } finally {
+      running--;
       await Promise.all(archives.map((archive) => archive.close().catch(() => undefined)));
       await Promise.all(temporary.map((file) => rm(file, { force: true })));
     }

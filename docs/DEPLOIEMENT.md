@@ -132,7 +132,9 @@ udon backup
 commentaires, et les fichiers envoyés (lus sur le disque ou dans le bucket). Par défaut le fichier va
 dans `DATA_DIR/backups/udon-<date>.udon` ; on peut donner un chemin, ou `-` pour l'écrire sur la
 sortie standard. La commande marche serveur en marche : la sauvegarde est une photo cohérente, même
-si des gens travaillent. Une fois écrite, elle est relue jusqu'à sa dernière ligne.
+si des gens travaillent. Elle est écrite à côté (`.partial`), relue jusqu'à sa dernière ligne, puis
+renommée : un fichier `.udon` est toujours une sauvegarde entière. Un fichier envoyé qui manque au
+stockage est signalé ; un stockage qu'on ne peut pas lire fait échouer la sauvegarde.
 
 | Installation            | Commande                                                              |
 | ----------------------- | --------------------------------------------------------------------- |
@@ -193,8 +195,10 @@ docker run --rm -i -v udon-data:/data udon udon restore - --replace < udon-2026-
 docker start udon
 ```
 
-`--replace` met la base actuelle de côté (`/data/pg-avant-restauration-<date>`) au lieu de
-l'effacer ; supprimez ce dossier une fois la restauration vérifiée.
+La sauvegarde est restaurée dans un nouveau dossier, qui ne remplace la base actuelle qu'une fois la
+restauration réussie : en cas d'échec, rien ne change. `--replace` est demandé quand la base actuelle
+contient des données ; elle est alors mise de côté (`/data/pg-avant-restauration-<date>`) au lieu
+d'être effacée ; supprimez ce dossier une fois la restauration vérifiée.
 
 Les personnes connectées doivent se reconnecter si le secret de session a changé (nouvelle machine
 sans le même `APP_SECRET` ni le même fichier `DATA_DIR/secret`). Les onglets restés ouverts pendant

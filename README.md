@@ -58,7 +58,7 @@ L'application écoute sur le port 3000. Un seul conteneur suffit aussi, avec la 
 pour un essai ou une très petite équipe :
 
 ```bash
-docker build -t udon . && docker run -d -p 3000:3000 -v udon-data:/data udon
+docker build -t udon . && docker run -d --name udon -p 3000:3000 -v udon-data:/data udon
 ```
 
 Sans Docker :

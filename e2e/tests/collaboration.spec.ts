@@ -55,6 +55,13 @@ test("two people write in the same page and each sees the other's text at once",
   await second.keyboard.type("Bruno appelle le client demain.");
   await expect(editor(first)).toContainText("Bruno appelle le client demain.");
 
+  // And what Alice types now reaches Bruno's open page as she types it.
+  await editor(first).click();
+  await first.keyboard.press("ControlOrMeta+End");
+  await first.keyboard.press("Enter");
+  await first.keyboard.type("Alice prépare le devis.");
+  await expect(editor(second)).toContainText("Alice prépare le devis.");
+
   // A title changed by one is the other's title too.
   await title.fill("Compte rendu du lundi");
   await expect(second.getByRole("textbox", { name: "Titre de la page" })).toHaveValue("Compte rendu du lundi");
@@ -72,6 +79,14 @@ test("a row added to a database by one appears for the other, with the values se
 
   await addRow(second, "Devis Martin");
   await expect(first.getByRole("row").filter({ hasText: "Devis Martin" })).toBeVisible();
+
+  // A column added and a value set by one are the other's at once.
+  await first.getByRole("button", { name: "Ajouter une propriété" }).click();
+  await first.getByRole("button", { name: "Case à cocher" }).click();
+  await first.keyboard.press("Escape");
+  await first.getByRole("row").filter({ hasText: "Devis Durand" }).getByRole("checkbox", { name: "Case à cocher" }).click();
+  await expect(second.getByRole("row").filter({ hasText: "Devis Durand" }).getByRole("checkbox", { name: "Case à cocher" })).toHaveAttribute("aria-checked", "true");
+  await expect(second.getByRole("row").filter({ hasText: "Devis Martin" }).getByRole("checkbox", { name: "Case à cocher" })).toHaveAttribute("aria-checked", "false");
 });
 
 test("a page moved to the trash leaves the other's sidebar, and comes back when restored", async () => {

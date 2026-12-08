@@ -53,7 +53,7 @@ export interface ImportPlan {
 }
 
 export class NotionImportError extends Error {
-  constructor(readonly code: "empty" | "too-many-pages" | "too-many-rows" | "too-large-text") {
+  constructor(readonly code: "empty" | "too-many-pages" | "too-many-rows" | "too-large-text" | "too-much-text" | "too-many-files") {
     super(code);
   }
 }
@@ -62,6 +62,13 @@ export const MAX_IMPORTED_PAGES = 50_000;
 export const MAX_IMPORTED_ROWS = 20_000;
 export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024 * 1024;
+/**
+ * The text of every page and database, together: it is all held at once while the import is planned.
+ * A compressed archive can declare far more than it weighs, so the total is bounded, not only each file.
+ */
+export const MAX_TOTAL_TEXT_BYTES = 256 * 1024 * 1024;
+/** The attachments of an import, together. */
+export const MAX_TOTAL_FILE_BYTES = 8 * 1024 * 1024 * 1024;
 const MAX_NAME = 200;
 const MAX_TITLE = 2_000;
 const MAX_TEXT_VALUE = 20_000;
@@ -110,7 +117,8 @@ export function mimeOf(file: string): string {
 
 /** The kind of block that shows a file best, as the editor names them. */
 function mediaKind(mime: string): "image" | "video" | "audio" | "pdf" | "file" {
-  if (/^image\/(png|jpeg|gif|webp|avif|svg\+xml)$/.test(mime)) return "image";
+  // As the server shows them inline: an SVG, which can run scripts, is only ever downloaded.
+  if (/^image\/(png|jpeg|gif|webp|avif)$/.test(mime)) return "image";
   if (/^video\/(mp4|webm|ogg)$/.test(mime)) return "video";
   if (/^audio\//.test(mime)) return "audio";
   if (mime === "application/pdf") return "pdf";
@@ -133,9 +141,12 @@ function resolve(from: string, reference: string): string | null {
   return joined.startsWith("../") || joined === ".." ? null : joined.normalize("NFC");
 }
 
-/** Every reference of a Markdown text: links and images, `[text](target)` and `![alt](target)`. */
+/**
+ * Every reference of a Markdown text: links and images, `[text](target)` and `![alt](target)`. A
+ * target may hold balanced parentheses, as Markdown allows: `Capture (1).png`.
+ */
 function references(markdown: string): string[] {
-  return [...markdown.matchAll(/\]\((<[^>]+>|[^)\s]+)(?:\s+"[^"]*")?\)/g)].map((match) => match[1]!);
+  return [...markdown.matchAll(/\]\((<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g)].map((match) => match[1]!);
 }
 
 interface Node {
@@ -227,36 +238,66 @@ function parseDate(text: string, order: SlashOrder): DateValue | null {
   return start.time || end.time ? { start: start.value, end: end.value, includeTime: true } : { start: start.value, end: end.value };
 }
 
-/** Numeric dates are day first unless a value shows otherwise: a day past 12 in second place. */
-function slashOrder(values: string[]): SlashOrder {
+/**
+ * The order of a column's numeric dates, as its values show it: a number past 12 can only be a day.
+ * Null when they do not tell (`03/04/2024` alone) or disagree: such a column stays text, as written,
+ * rather than risk swapping days and months.
+ */
+function slashOrder(values: string[]): SlashOrder | null {
   let dayFirst = false;
   let monthFirst = false;
+  let unclear = false;
   for (const value of values) {
     const match = /^(\d{1,2})[/.](\d{1,2})[/.]\d{4}/.exec(value.trim());
     if (!match) continue;
-    if (Number(match[1]) > 12) dayFirst = true;
-    if (Number(match[2]) > 12) monthFirst = true;
+    const [first, second] = [Number(match[1]), Number(match[2])];
+    if (first > 12) dayFirst = true;
+    else if (second > 12) monthFirst = true;
+    else if (first !== second) unclear = true;
   }
-  return monthFirst && !dayFirst ? "mdy" : "dmy";
+  if (dayFirst !== monthFirst) return dayFirst ? "dmy" : "mdy";
+  return dayFirst || unclear ? null : "dmy";
 }
 
 type NumberFormat = "number" | "percent" | "euro" | "dollar";
+/** The sign before decimals: `1,234.5` in English, `1 234,5` or `1.234,5` in French. */
+type DecimalMark = "." | ",";
 
-function parseNumber(text: string): { value: number; format: NumberFormat } | null {
-  let value = text.trim().replace(/[\s  ]/g, "");
+/** Spaces that group thousands: the ordinary one, and the no-break ones French typography uses. */
+const SPACES = "   ";
+
+function numberPattern(mark: DecimalMark): RegExp {
+  const decimals = mark === "." ? String.raw`(?:\.\d+)?` : String.raw`(?:,\d+)?`;
+  // Thousands grouped by the other sign or by a space, the same one throughout.
+  const group = `[${mark === "." ? "," : "."}${SPACES}]`;
+  return new RegExp(String.raw`^-?(?:\d+|\d{1,3}(${group})\d{3}(?:\1\d{3})*)${decimals}$`);
+}
+const NUMBER: Record<DecimalMark, RegExp> = { ".": numberPattern("."), ",": numberPattern(",") };
+const GROUPS: Record<DecimalMark, RegExp> = { ".": new RegExp(`[,${SPACES}]`, "g"), ",": new RegExp(`[.${SPACES}]`, "g") };
+
+function parseNumber(text: string, mark: DecimalMark): { value: number; format: NumberFormat } | null {
+  let value = text.trim();
   let format: NumberFormat = "number";
-  if (/%$/.test(value)) (format = "percent"), (value = value.slice(0, -1));
-  if (/^€|€$/.test(value)) (format = "euro"), (value = value.replace("€", ""));
-  else if (/^-?\$|\$$/.test(value)) (format = "dollar"), (value = value.replace("$", ""));
-  let normal: string | null = null;
-  if (/^-?\d+(\.\d+)?$/.test(value)) normal = value;
-  else if (/^-?\d{1,3}(,\d{3})+(\.\d+)?$/.test(value)) normal = value.replace(/,/g, "");
-  else if (/^-?\d+,\d+$/.test(value)) normal = value.replace(",", ".");
-  else if (/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(value)) normal = value.replace(/\./g, "").replace(",", ".");
-  if (normal === null) return null;
-  const number = Number(normal);
+  if (/%$/.test(value)) (format = "percent"), (value = value.slice(0, -1).trim());
+  if (/^€|€$/.test(value)) (format = "euro"), (value = value.replace("€", "").trim());
+  else if (/^-?\$|\$$/.test(value)) (format = "dollar"), (value = value.replace("$", "").trim());
+  // A leading zero makes a code, not a quantity: a postcode, a phone number, a reference.
+  if (/^-?0\d/.test(value) || !NUMBER[mark].test(value)) return null;
+  const number = Number(value.replace(GROUPS[mark], "").replace(",", "."));
   if (!Number.isFinite(number)) return null;
   return { value: format === "percent" ? number / 100 : number, format };
+}
+
+/**
+ * How a column writes its numbers, when every value is one and reads the same whichever way it is
+ * taken: `1,250` is 1250 or 1.25, and a column where that matters stays text, as written.
+ */
+function decimalMark(values: string[]): DecimalMark | null {
+  const english = values.map((value) => parseNumber(value, "."));
+  const french = values.map((value) => parseNumber(value, ","));
+  const all = (numbers: typeof english) => numbers.every((number) => number !== null);
+  if (all(english) && all(french)) return english.every((number, index) => number!.value === french[index]!.value) ? "." : null;
+  return all(english) ? "." : all(french) ? "," : null;
 }
 
 const TRUE = new Set(["yes", "oui", "true", "vrai", "✓", "x"]);
@@ -272,7 +313,7 @@ const items = (value: string) =>
 /** The items of a relation cell: `Title (path/to/Title id.md)`, or `Title (https://www.notion.so/…id)`. */
 function relationItems(value: string): { title: string; reference: string }[] | null {
   const found: { title: string; reference: string }[] = [];
-  const pattern = /\s*(.*?)\s+\(([^()]*?(?:\.md|[0-9a-f]{32}[^()]*))\)\s*(?:,|$)/giy;
+  const pattern = /\s*(.*?)\s+\(((?:[^()]|\([^()]*\))*?(?:\.md|[0-9a-f]{32}(?:[^()]|\([^()]*\))*))\)\s*(?:,|$)/giy;
   let match: RegExpExecArray | null;
   let end = 0;
   while ((match = pattern.exec(value)) !== null) {
@@ -336,11 +377,19 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     while (node.parent && node.parent.kind !== "page") node.parent = node.parent.parent;
   }
 
+  // Text is held in memory until the import is written: each file and all of them together are bounded.
+  let textBytes = 0;
+  const readText = async (file: ArchiveFile): Promise<string> => {
+    if (file.size > MAX_TEXT_BYTES) throw new NotionImportError("too-large-text");
+    textBytes += file.size;
+    if (textBytes > MAX_TOTAL_TEXT_BYTES) throw new NotionImportError("too-much-text");
+    return (await file.read(MAX_TEXT_BYTES)).toString("utf8").replace(/^\ufeff/, "");
+  };
   for (const node of nodes.values()) {
     if (node.kind === "database") continue;
-    if (node.file.size > MAX_TEXT_BYTES) throw new NotionImportError("too-large-text");
-    node.text = (await node.file.read(MAX_TEXT_BYTES)).toString("utf8").replace(/^﻿/, "").replace(/\r\n?/g, "\n");
-    const heading = /^#\s+(.+?)\s*#*\s*(\n|$)/.exec(node.text);
+    node.text = (await readText(node.file)).replace(/\r\n?/g, "\n");
+    // A closing run of `#` goes only after a space: "Learn C#" keeps its sign.
+    const heading = /^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*(\n|$)/.exec(node.text);
     if (heading) {
       node.title = heading[1]!.trim();
       node.text = node.text.slice(heading[0].length);
@@ -365,12 +414,15 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
 
   // Attachments, stored once each, as they are first needed.
   const stored = new Map<string, Promise<FileRef | null>>();
+  let fileBytes = 0;
   const store = (filePath: string): Promise<FileRef | null> => {
     let pending = stored.get(filePath);
     if (!pending) {
       const file = byPath.get(filePath);
-      pending =
-        file && !/\.(md|csv)$/i.test(filePath) && file.size <= MAX_ATTACHMENT_BYTES ? options.storeFile(file, mimeOf(filePath)) : Promise.resolve(null);
+      if (file && !/\.(md|csv)$/i.test(filePath) && file.size <= MAX_ATTACHMENT_BYTES) {
+        fileBytes += file.size;
+        pending = fileBytes > MAX_TOTAL_FILE_BYTES ? Promise.reject(new NotionImportError("too-many-files")) : options.storeFile(file, mimeOf(filePath));
+      } else pending = Promise.resolve(null);
       stored.set(filePath, pending);
     }
     return pending;
@@ -393,11 +445,18 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
 
   const ops: Op[] = [];
   const later: Op[] = [];
+  // Every page made counts, rows of a CSV without a page of their own included.
+  let pageCount = 0;
+  const counted = (count: number) => {
+    pageCount += count;
+    if (pageCount > MAX_IMPORTED_PAGES) throw new NotionImportError("too-many-pages");
+  };
   const bodies = new Map<ID, Block[]>();
   let rowCount = 0;
 
   const rootId = roots.length === 1 ? roots[0]!.id : newId();
   if (roots.length > 1) {
+    counted(1);
     ops.push({ type: "page.create", id: rootId, parentId: options.parentId, kind: "page", title: truncate(options.wrapperTitle, MAX_TITLE), position: options.position });
     bodies.set(rootId, roots.map(blockFor));
   }
@@ -461,6 +520,7 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
   }
 
   async function createPage(node: Node, parentId: ID | null, position: string): Promise<void> {
+    counted(1);
     ops.push({ type: "page.create", id: node.id, parentId, kind: "page", title: truncate(node.title, MAX_TITLE), position });
     bodies.set(node.id, await bodyOf(node, node.text));
     await createChildren(node);
@@ -475,8 +535,8 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
   }
 
   async function createDatabase(node: Node, parentId: ID | null, position: string): Promise<void> {
-    if (node.file.size > MAX_TEXT_BYTES) throw new NotionImportError("too-large-text");
-    const lines = parseCsv((await node.file.read(MAX_TEXT_BYTES)).toString("utf8"));
+    // Notion separates cells with commas, whatever the language: guessing could split on a `;` in a name.
+    const lines = parseCsv(await readText(node.file), ",");
     const header = lines[0] ?? ["Name"];
     const data = lines.slice(1);
     const rows = nodesOf(node);
@@ -508,14 +568,25 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
     );
     ops.push({ type: "view.create", id: newId(), databaseId: node.id, name: "Table", viewType: "table", position: positions[0]! });
 
-    // Each line of the CSV meets the page of the same title, in order; pages without a line still come.
+    // Each line of the CSV meets the page of the same title (a row without one is "Untitled" in its file).
+    // Between pages of the same title, the one whose `Property: value` lines say what the line's cells do.
+    // Pages without a line still come.
+    const titleKey = (title: string) => title.trim() || "Untitled";
     const waiting = new Map<string, Node[]>();
-    for (const row of rows) waiting.set(row.title.trim(), [...(waiting.get(row.title.trim()) ?? []), row]);
+    for (const row of rows) waiting.set(titleKey(row.title), [...(waiting.get(titleKey(row.title)) ?? []), row]);
+    const agreement = (page: Node, cells: string[]) => {
+      const shown = shownProperties(page.text, names).values;
+      return names.reduce((score, name, index) => score + (index > 0 && shown.get(name.toLowerCase()) === (cells[index] ?? "").trim() ? 1 : 0), 0);
+    };
     const entries: { title: string; cells: string[]; page: Node | null }[] = data.map((cells) => {
       const title = (cells[0] ?? "").trim();
-      return { title, cells, page: waiting.get(title)?.shift() ?? null };
+      const candidates = waiting.get(titleKey(title)) ?? [];
+      let best = 0;
+      for (let index = 1; index < candidates.length; index++) if (agreement(candidates[index]!, cells) > agreement(candidates[best]!, cells)) best = index;
+      return { title, cells, page: candidates.splice(best, 1)[0] ?? null };
     });
     for (const left of waiting.values()) for (const page of left) entries.push({ title: page.title, cells: [], page });
+    counted(1 + entries.length);
 
     const rowPositions = positionsAfter(null, entries.length);
     for (const [index, entry] of entries.entries()) {
@@ -605,31 +676,36 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
       return { name, type: "checkbox", value: async (cell) => TRUE.has(cell.trim().toLowerCase()) };
     }
 
-    const numbers = values.map(parseNumber);
-    if (numbers.every((number) => number !== null)) {
-      const formats = new Set(numbers.map((number) => number!.format));
+    const mark = decimalMark(values);
+    if (mark) {
+      const formats = new Set(values.map((value) => parseNumber(value, mark)!.format));
       const format = formats.size === 1 ? [...formats][0]! : "number";
       return {
         name,
         type: "number",
         ...(format !== "number" ? { config: { numberFormat: format } } : {}),
-        value: async (cell) => parseNumber(cell)?.value ?? null,
+        value: async (cell) => parseNumber(cell, mark)?.value ?? null,
       };
     }
 
     const order = slashOrder(values);
-    if (values.every((value) => parseDate(value, order) !== null)) {
+    if (order && values.every((value) => parseDate(value, order) !== null)) {
       return { name, type: "date", value: async (cell) => parseDate(cell, order) };
     }
     if (values.every((value) => /^https?:\/\/\S+$/i.test(value))) return { name, type: "url", value: async (cell) => truncate(cell.trim(), MAX_TEXT_VALUE) };
     if (values.every((value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))) return { name, type: "email", value: async (cell) => truncate(cell.trim(), MAX_TEXT_VALUE) };
 
-    // Options: short values that come back. A list of them when cells hold several.
+    // Options: short values that come back (one that never does is text). A list of them when cells hold several.
     const short = (value: string) => value.length <= 100 && !value.includes("\n");
     const tokens = values.flatMap(items);
     const distinctTokens = [...new Set(tokens)];
     const several = values.some((value) => items(value).length > 1);
-    if (several && tokens.every(short) && distinctTokens.length <= MAX_OPTIONS && distinctTokens.length < tokens.length) {
+    // Options are few and come back, most of them in several cells. The parts of a text with commas
+    // (an address, "Oui, merci") mostly appear once.
+    const uses = new Map<string, number>();
+    for (const token of tokens) uses.set(token, (uses.get(token) ?? 0) + 1);
+    const once = [...uses.values()].filter((count) => count === 1).length;
+    if (several && tokens.every(short) && distinctTokens.length <= MAX_OPTIONS && distinctTokens.length < tokens.length && once * 2 <= distinctTokens.length) {
       const options = optionsFor(distinctTokens);
       const idOf = new Map(options.map((option) => [option.name, option.id]));
       return {
@@ -643,7 +719,7 @@ export async function planNotionImport(files: ArchiveFile[], options: ImportOpti
       };
     }
     const distinct = [...new Set(values)];
-    if (!several && values.every(short) && distinct.length <= Math.min(MAX_OPTIONS, 100) && distinct.length <= Math.ceil(values.length * 0.6)) {
+    if (!several && values.every(short) && distinct.length < values.length && distinct.length <= Math.min(MAX_OPTIONS, 100) && distinct.length <= Math.ceil(values.length * 0.6)) {
       const options = optionsFor(distinct);
       const idOf = new Map(options.map((option) => [option.name, option.id]));
       return { name, type: "select", config: { options }, value: async (cell) => idOf.get(truncate(cell.trim(), MAX_NAME)) ?? null };
@@ -685,17 +761,26 @@ function optionsFor(names: string[]): SelectOption[] {
   return options;
 }
 
-/** The text of a row without the `Property: value` lines Notion writes under its title. */
-function withoutProperties(text: string, names: string[]): string {
+/** The `Property: value` lines Notion writes under the title of a row, and where its text starts after them. */
+function shownProperties(text: string, names: string[]): { values: Map<string, string>; lines: string[]; end: number } {
   const known = new Set(names.map((name) => name.toLowerCase()));
+  const values = new Map<string, string>();
   const lines = text.split("\n");
   let index = 0;
   while (index < lines.length && lines[index]!.trim() === "") index++;
   const start = index;
   while (index < lines.length) {
-    const match = /^([^:]{1,200}):\s/.exec(lines[index]!);
-    if (!match || !known.has(match[1]!.trim().toLowerCase())) break;
+    const match = /^([^:]{1,200}):\s(.*)$/.exec(lines[index]!);
+    const name = match?.[1]!.trim().toLowerCase();
+    if (!name || !known.has(name)) break;
+    values.set(name, match![2]!.trim());
     index++;
   }
-  return index > start ? lines.slice(index).join("\n") : text;
+  return { values, lines, end: index > start ? index : 0 };
+}
+
+/** The text of a row without the `Property: value` lines Notion writes under its title. */
+function withoutProperties(text: string, names: string[]): string {
+  const { lines, end } = shownProperties(text, names);
+  return end > 0 ? lines.slice(end).join("\n") : text;
 }

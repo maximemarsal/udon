@@ -295,8 +295,13 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   main (une centaine de lignes, vérifiée sur les valeurs de test publiées par AWS) plutôt que d'ajouter le SDK.
   Un PDF collé par son adresse est importé (`/files/import`) : un cadre vers un autre site ne peut pas être
   isolé, un fichier de l'instance si. Seul un vrai PDF (`%PDF-`) de 50 Mo au plus est gardé.
-  Un fichier appartient à un espace, pas à une page : `purgeFiles`, lancée avec celle du journal, retire
-  (contenu puis ligne, par paquets de 200) ceux auxquels plus rien ne renvoie. Un fichier est nommé par son
+  Un fichier appartient à un espace, pas à une page : `purgeFiles`, lancée une fois par jour avec celle du
+  journal, retire (contenu puis ligne, par paquets de 200) ceux auxquels plus rien ne renvoie. Les corps sont
+  lus par paquets de 16 Mo au plus (leurs tailles d'abord, que Postgres connaît sans les lire), et la purge
+  rend la main entre deux paquets : la base embarquée répond dans le même processus. L'arrêt du serveur
+  enregistre d'abord les pages en attente, puis interrompt la purge au paquet suivant. Un envoi est enregistré
+  en base avant que son contenu soit écrit : un arrêt entre les deux laisse une ligne sans contenu, que la
+  purge retire, jamais un contenu qu'aucune ligne ne nomme. Un fichier est nommé par son
   id, dans son adresse ; tout id trouvé compte, où qu'il soit : couverture, icône et valeurs des pages et des
   lignes, corps et versions gardées des corps (une restauration ramène ses fichiers), pages de la corbeille
   comprises, et de tous les espaces (une page collée d'un espace dans un autre garde ses adresses). Un état
@@ -374,19 +379,27 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   plus), puis lu par un lecteur ZIP maison (`zip.ts`) : le répertoire central d'abord, puis chaque
   fichier à sa place, à la demande. ZIP64 compris ; un export découpé en parties (une archive
   d'archives) est déplié sur disque. Une entrée qui se décompresse au-delà de la taille qu'elle annonce,
-  ou dont la somme de contrôle ne correspond pas, est refusée : pas de bombe de décompression.
+  ou dont la somme de contrôle ne correspond pas, est refusée, comme une archive dont les entrées se
+  chevauchent ou dont une entrée compressée est plus grosse que ce que sa taille permet : pas de bombe de
+  décompression. Au plus 256 Mo de texte et 8 Go de fichiers par import, et deux imports à la fois.
 - La conversion (`notion.ts`) reconstruit l'arbre à partir des chemins : `Titre <id>.md` est une page,
   le dossier `Titre <id>/` son contenu ; `Titre <id>.csv` (ou `_all.csv`, toutes les lignes) une base,
-  les `.md` de son dossier ses lignes, rapprochées des lignes du CSV par leur titre. Les liens relatifs
+  les `.md` de son dossier ses lignes, rapprochées des lignes du CSV par leur titre (deux lignes de même
+  titre, par les propriétés que leur page affiche). Les liens relatifs
   et les adresses `notion.so` mènent aux pages importées (par le chemin, sinon par l'identifiant Notion) ;
   images et pièces jointes deviennent des fichiers de l'espace. Une ligne qui n'est qu'un lien vers une
   sous-page devient le bloc de cette sous-page, et une sous-page jamais citée est ajoutée à la fin.
 - Le CSV ne donne pas de types : chaque colonne reçoit celui que toutes ses valeurs permettent, du plus
   précis au plus général (relation, fichiers, case, nombre avec euro ou pourcentage, date en anglais,
-  en français ou en chiffres, URL, e-mail, sélection multiple, sélection), et du texte sinon.
+  en français ou en chiffres, URL, e-mail, sélection multiple, sélection), et du texte sinon. Dans le
+  doute, c'est du texte : un numéro de téléphone, un code postal ou une référence à zéro en tête, un
+  nombre qui se lit autrement en anglais et en français (`1,200`), une date dont on ne sait pas si le
+  jour vient avant le mois, une adresse avec des virgules ne deviennent ni nombre, ni date, ni sélection.
 - Tout entre en une transaction, par les mêmes opérations que l'interface (droits vérifiés, journal,
   webhooks) : pages, propriétés et lignes d'abord, relations ensuite, puis les corps des pages et les
-  fichiers. Un échec n'en laisse rien, fichiers déjà stockés compris.
+  fichiers. Un échec n'en laisse rien, fichiers déjà stockés compris ; chaque fichier est enregistré en base
+  (marqué inutilisé) avant d'être stocké, et ceux d'un import arrêté net partent avec la purge, comme les
+  archives restées sur disque.
 
 ## Tests
 
@@ -430,21 +443,32 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   plus ancienne refuse de démarrer sur une base qu'une plus récente a migrée. Le secret de session est généré
   au premier lancement.
 - Sauvegarde (`backup.ts`) : un fichier gzip de lignes JSON, lu et écrit en flux quelle que soit sa taille.
-  Il commence par la version du format et la date de la dernière migration de la base, puis contient les
-  fichiers envoyés (par morceaux de 1 Mo), puis chaque table, parents avant enfants, et se termine par le
-  compte de ce qu'il contient. Une sauvegarde sans cette dernière ligne est coupée. Les lignes sont écrites
-  et relues par Postgres lui-même (`row_to_json`, `json_populate_recordset`), donc chaque type passe tel quel,
-  avec la base embarquée comme avec une vraie. La lecture se fait dans une transaction `repeatable read` :
-  une photo cohérente, même pendant que les gens travaillent.
+  Il commence par la version du format (2) et la date de la dernière migration de la base, puis contient
+  chaque table, parents avant enfants, puis les fichiers envoyés (par morceaux de 1 Mo), et se termine par le
+  compte de ce qu'il contient et la liste des fichiers absents du stockage. Une sauvegarde sans cette dernière
+  ligne est coupée. Les tables sont celles de la base telle qu'elle est, lues dans son catalogue (clés primaires
+  et étrangères), pas celles que le code connaît. Les lignes sont écrites et relues par Postgres lui-même
+  (`row_to_json`, `json_populate_recordset`), donc chaque type passe tel quel, avec la base embarquée comme
+  avec une vraie. La lecture des tables se fait dans une transaction `repeatable read` : une photo cohérente,
+  même pendant que les gens travaillent ; les fichiers qu'elle nomme sont copiés après, hors transaction (ils
+  ne changent jamais). Un stockage illisible (clés fausses, réseau coupé) fait échouer la sauvegarde ; seul
+  un fichier absent est sauté, et signalé. Une destination qui se ferme ou se remplit arrête l'écriture au
+  lieu de la bloquer. `udon backup` écrit dans `<fichier>.partial`, relit le tout, puis le renomme : un
+  fichier au nom d'une sauvegarde est toujours entier. Le format 1 (fichiers avant les tables) se lit encore.
 - Restauration : seulement dans une base vide. Le schéma est d'abord amené au niveau de la sauvegarde, les
-  lignes entrent en une transaction (une sauvegarde coupée ou incohérente ne laisse rien), puis les migrations
-  suivantes s'appliquent comme sur l'instance d'origine. Les compteurs reprennent après les valeurs restaurées,
-  et chaque espace est marqué comme changé : les onglets ouverts avant rechargent leurs données au lieu de
-  rattraper un journal qui n'est plus celui qu'ils ont vu (un onglet « en avance » sur le journal est aussi
-  renvoyé au rechargement).
-- La base embarquée n'appartient qu'à un processus. Le serveur l'annonce dans `DATA_DIR/udon.lock` (port et
-  jeton, lisible du seul propriétaire) ; un second serveur refuse le dossier, et `udon backup` demande la
-  sauvegarde au serveur en marche par `/api/local/backup` au lieu d'ouvrir la base dans son dos. Sans le jeton,
-  ces adresses répondent qu'elles n'existent pas.
+  lignes entrent en une transaction (une sauvegarde coupée ou incohérente ne laisse rien, et les fichiers déjà
+  copiés sont retirés), puis les migrations suivantes s'appliquent comme sur l'instance d'origine. Les compteurs
+  reprennent après les valeurs restaurées, et chaque espace est marqué comme changé : les onglets ouverts avant
+  rechargent leurs données au lieu de rattraper un journal qui n'est plus celui qu'ils ont vu (un onglet « en
+  avance » sur le journal est aussi renvoyé au rechargement). Avec la base embarquée, `udon restore` remplit
+  un nouveau dossier (`pg-restauration-<date>`) qui ne prend la place de `pg` qu'une fois la restauration
+  réussie : un échec laisse tout comme avant.
+- La base embarquée n'appartient qu'à un processus. Le serveur l'annonce dans `DATA_DIR/udon.lock` (processus,
+  port et jeton, lisible du seul propriétaire) avant même d'ouvrir la base, puis y ajoute son port quand il
+  écoute. Un second serveur refuse le dossier, `udon restore` aussi, et `udon backup` demande la sauvegarde au
+  serveur en marche par `/api/local/backup` au lieu d'ouvrir la base dans son dos. Un verrou dont le processus
+  vit encore est respecté même s'il ne répond pas (le serveur démarre, ou migre) ; un verrou portant le numéro
+  du processus lui-même vient d'un conteneur précédent et est repris. Sans le jeton, ces adresses répondent
+  qu'elles n'existent pas.
 - À l'arrêt, le serveur enregistre les pages en attente et attend la fin de l'écriture (dix secondes au plus).
 - Passage à plusieurs serveurs : remplacer le diffuseur en mémoire (`hub.ts`) par Postgres `LISTEN/NOTIFY` ou Redis.

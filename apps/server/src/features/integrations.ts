@@ -169,7 +169,8 @@ export function registerIntegrationRoutes(app: Hono, deps: Deps): void {
     return c.json({ ok: true });
   });
 
-  // Turned on again after failures: it picks up where it stopped, or now if it is turned off by hand.
+  // Turned on again, after failures or by hand: it picks up where it stopped, changes made since included
+  // (or, past the 30 days the journal keeps, with a delivery that says some were missed).
   app.post("/api/webhooks/:webhookId/enable", async (c) => {
     const row = await webhookRow(c);
     // The person turning it on now answers for what it sees.

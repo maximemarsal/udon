@@ -135,6 +135,26 @@ describe("Markdown into a page", () => {
     expect(root.child(1).attrs.icon).toBe("💡");
   });
 
+  it("leaves code alone: an aside shown as HTML in a code block stays code", () => {
+    const code = "<aside>\nhello\n</aside>";
+    expect(markdownToBlocks("```html\n" + code + "\n```")).toEqual([{ type: "codeBlock", attrs: { language: "html" }, content: [{ type: "text", text: code }] }]);
+    // An aside of its own may hold code that writes one.
+    const blocks = markdownToBlocks("<aside>\n```\n</aside>\n```\n</aside>");
+    expect(blocks.map((block) => block.type)).toEqual(["callout"]);
+    expect(blocks[0]!.content![0]).toMatchObject({ type: "codeBlock", content: [{ text: "</aside>" }] });
+  });
+
+  it("reads hostile text in a time that grows with its length, not its square", () => {
+    for (const text of ["<aside>\n".repeat(40_000), "*a".repeat(250_000), "_a".repeat(250_000), ("_" + "a".repeat(499)).repeat(1000)]) {
+      const start = performance.now();
+      const blocks = markdownToBlocks(text);
+      expect(performance.now() - start).toBeLessThan(1500);
+      expect(blocks.length).toBeGreaterThan(0);
+    }
+    // Signs left as written, past what a real paragraph holds.
+    expect(markdownToBlocks("*a".repeat(5_000))[0]!.content![0]).toEqual({ type: "text", text: "*a".repeat(5_000) });
+  });
+
   it("keeps raw HTML and odd characters as the text they are", () => {
     expect(read("Array<string> & <b>gras</b>\n\n<div>bloc</div>")).toEqual([{ paragraph: ["Array<string> & <b>gras</b>"] }, { paragraph: ["<div>bloc</div>"] }]);
     expect(markdownToBlocks("")).toEqual([]);

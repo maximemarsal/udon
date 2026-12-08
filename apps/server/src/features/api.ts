@@ -27,7 +27,7 @@ import type { Deps } from "../app";
 import { apiKeys, pageDocs, pages, properties as propertiesTable } from "../db/schema";
 import { ApiError } from "../errors";
 import { toProperty } from "../mapping";
-import { canRead, canWrite, memberRole, pageAccess } from "../permissions";
+import { canRead, canWrite, isTrashed, loadChains, memberRole, pageAccess } from "../permissions";
 import { databaseSnapshot, databaseRows, executeTx, workspaceSnapshot } from "../store";
 import { takeAuthors } from "./documents";
 import { saveVersion } from "./history";
@@ -61,7 +61,10 @@ export class ApiFieldError extends ApiError {
 
 /** How often the last use of a key is written down, at most: not on every request. */
 const LAST_USED_EVERY_MS = 60_000;
-/** Requests one key may make in a minute: enough for any script, not for one gone wild. */
+/**
+ * Requests one key may make in a minute: enough for any script, not for one gone wild. A bucket
+ * that refills at this pace, holding at most a minute's worth: no burst past it at the turn of a minute.
+ */
 export const API_REQUESTS_PER_MINUTE = 600;
 const MAX_MARKDOWN = 500_000;
 /** Values a person cannot write: computed from the row or from other values. */
@@ -71,19 +74,29 @@ const NOT_EXPOSED = new Set<Property["type"]>(["formula", "rollup", "button"]);
 
 const icon = z.string().max(64).nullable();
 const propertyInput = z.record(z.string().min(1).max(200), z.unknown());
-const createInput = z.object({
+// Strict: a field misspelt (`parentID`) is refused, not ignored, which would put the page elsewhere.
+const createInput = z.strictObject({
   parentId: z.uuid().nullable().default(null),
   title: z.string().max(2_000).default(""),
   icon: icon.optional(),
   properties: propertyInput.optional(),
   markdown: z.string().max(MAX_MARKDOWN).optional(),
 });
-const updateInput = z.object({
+const updateInput = z.strictObject({
   title: z.string().max(2_000).optional(),
   icon: icon.optional(),
   properties: propertyInput.optional(),
   markdown: z.string().max(MAX_MARKDOWN).optional(),
 });
+
+/** The body of a request as the schema reads it; refused naming the first field at fault. */
+async function bodyOf<T extends z.ZodType>(c: Context, schema: T): Promise<z.infer<T>> {
+  const parsed = schema.safeParse(await c.req.json().catch(() => null));
+  if (parsed.success) return parsed.data;
+  const issue = parsed.error.issues[0];
+  const field = issue?.code === "unrecognized_keys" ? issue.keys[0] : issue?.path.join(".");
+  throw field ? new ApiFieldError(400, "Requête invalide.", field) : new ApiError(400, "Requête invalide.");
+}
 
 function kindOf(page: Page): "page" | "database" | "row" {
   return page.kind === "database" ? "database" : page.databaseId ? "row" : "page";
@@ -134,26 +147,31 @@ function valueIn(input: unknown, property: Property): PropValue {
 export function registerApiRoutes(app: Hono, deps: Deps): void {
   const { db, hub } = deps;
   const api = new Hono<Env>();
-  /** Requests of each key in the current minute, counted in memory: a restart starts the count again. */
-  const usage = new Map<ID, { minute: number; count: number }>();
+  /** What each key may still send, counted in memory: a restart fills the buckets again. */
+  const buckets = new Map<ID, { tokens: number; at: number }>();
+  let lastSweep = Date.now();
 
   api.use("*", async (c, next) => {
     const key = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
     if (!key?.startsWith(API_KEY_PREFIX)) throw new ApiError(401, "Clé d'API manquante ou invalide.");
     const [row] = await db.select().from(apiKeys).where(eq(apiKeys.hash, hashKey(key))).limit(1);
     if (!row) throw new ApiError(401, "Clé d'API manquante ou invalide.");
-    const minute = Math.floor(Date.now() / 60_000);
-    const used = usage.get(row.id);
-    if (used?.minute === minute && used.count >= API_REQUESTS_PER_MINUTE) {
-      c.header("Retry-After", String(60 - Math.floor((Date.now() / 1000) % 60)));
+    const now = Date.now();
+    const perMs = API_REQUESTS_PER_MINUTE / 60_000;
+    if (now - lastSweep > 60_000) {
+      // A bucket idle for a minute is full again: forgotten, so the map stays as small as the keys in use.
+      for (const [id, entry] of buckets) if (now - entry.at >= 60_000) buckets.delete(id);
+      lastSweep = now;
+    }
+    const bucket = buckets.get(row.id) ?? { tokens: API_REQUESTS_PER_MINUTE, at: now };
+    bucket.tokens = Math.min(API_REQUESTS_PER_MINUTE, bucket.tokens + (now - bucket.at) * perMs);
+    bucket.at = now;
+    buckets.set(row.id, bucket);
+    if (bucket.tokens < 1) {
+      c.header("Retry-After", String(Math.ceil((1 - bucket.tokens) / perMs / 1000)));
       throw new ApiError(429, "Trop de requêtes avec cette clé : réessayez dans une minute.");
     }
-    if (used?.minute === minute) used.count++;
-    else {
-      // Keys idle since an earlier minute are forgotten, so the map stays as small as the keys in use.
-      for (const [id, entry] of usage) if (entry.minute < minute) usage.delete(id);
-      usage.set(row.id, { minute, count: 1 });
-    }
+    bucket.tokens -= 1;
     // The key speaks for its creator only while they belong to the workspace.
     const role = await memberRole(db, row.userId, row.workspaceId);
     if (!role) throw new ApiError(401, "Cette clé d'API ne donne plus accès à son espace.");
@@ -178,7 +196,16 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
   const propertiesOf = async (databaseId: ID): Promise<Property[]> =>
     (await db.select().from(propertiesTable).where(eq(propertiesTable.databaseId, databaseId))).map(toProperty).sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0));
 
-  const pageOut = (c: Context, page: Page, props?: Property[]) => ({
+  /**
+   * Which of these pages are in the trash, themselves or inside a page that is: what a page holds goes
+   * to the trash with it, though only the page itself carries the date.
+   */
+  const trashedAmong = async (workspaceId: ID, ids: ID[]): Promise<Set<ID>> => {
+    const chains = await loadChains(db, workspaceId, ids);
+    return new Set(ids.filter((id) => isTrashed(chains, id)));
+  };
+
+  const pageOut = (c: Context, page: Page, trashed: boolean, props?: Property[]) => ({
     id: page.id,
     object: kindOf(page),
     parentId: page.parentId,
@@ -190,7 +217,7 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     createdBy: page.createdBy,
     updatedAt: page.updatedAt,
     updatedBy: page.updatedBy,
-    trashed: page.deletedAt !== null,
+    trashed,
     ...(props ? { properties: Object.fromEntries(props.filter((property) => !NOT_EXPOSED.has(property.type)).map((property) => [property.name, valueOut(page, property)])) } : {}),
   });
 
@@ -228,14 +255,16 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     const key = c.get("key");
     const snapshot = await workspaceSnapshot(db, key.workspaceId, { userId: key.userId, role: key.role });
     const parent = c.req.query("parentId");
-    const live = snapshot.pages.filter((page) => page.deletedAt === null && !page.databaseId && (parent === undefined || page.parentId === (parent === "" ? null : parent)));
-    return c.json({ pages: live.map((page) => pageOut(c, page)) });
+    const listed = snapshot.pages.filter((page) => !page.databaseId && (parent === undefined || page.parentId === (parent === "" ? null : parent)));
+    const trashed = await trashedAmong(key.workspaceId, listed.map((page) => page.id));
+    return c.json({ pages: listed.filter((page) => !trashed.has(page.id)).map((page) => pageOut(c, page, false)) });
   });
 
   api.get("/pages/:pageId", async (c) => {
     const { page } = await readable(c, c.req.param("pageId"));
     const props = page.databaseId ? await propertiesOf(page.databaseId) : undefined;
-    return c.json({ page: { ...pageOut(c, page, props), text: page.kind === "database" ? "" : await textOf(page.id) } });
+    const trashed = (await trashedAmong(page.workspaceId, [page.id])).has(page.id);
+    return c.json({ page: { ...pageOut(c, page, trashed, props), text: page.kind === "database" ? "" : await textOf(page.id) } });
   });
 
   /** Creates a page, or a row when the parent is a database, with its body written from Markdown. */
@@ -271,22 +300,17 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
       await trx.insert(pageDocs).values({ pageId: id, state, text: bodyText(documentFromState(state)) });
     });
     const created = changes.find((change) => change.entity === "page" && change.id === id)!.record as Page;
-    return c.json({ page: { ...pageOut(c, created, props.length ? props : undefined), text: blocks ? await textOf(id) : "" } }, 201);
+    return c.json({ page: { ...pageOut(c, created, false, props.length ? props : undefined), text: blocks ? await textOf(id) : "" } }, 201);
   };
 
-  api.post("/pages", async (c) => {
-    const parsed = createInput.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) throw new ApiError(400, "Requête invalide.");
-    return create(c, parsed.data);
-  });
+  api.post("/pages", async (c) => create(c, await bodyOf(c, createInput)));
 
   api.patch("/pages/:pageId", async (c) => {
     const key = c.get("key");
     const { page, access } = await readable(c, c.req.param("pageId"));
     if (!canWrite(access)) throw new ApiError(403, "Vous n'avez pas le droit de modifier cette page.");
-    const parsed = updateInput.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) throw new ApiError(400, "Requête invalide.");
-    const input = parsed.data;
+    const input = await bodyOf(c, updateInput);
+    if ((await trashedAmong(page.workspaceId, [page.id])).has(page.id)) throw new ApiError(409, "Cette page est dans la corbeille : restaurez-la pour la modifier.");
     const props = page.databaseId ? await propertiesOf(page.databaseId) : [];
     if (input.properties && !page.databaseId) throw new ApiFieldError(422, "Seules les lignes d'une base ont des propriétés.", "properties");
     if (input.markdown !== undefined && page.kind === "database") throw new ApiFieldError(422, "Une base n'a pas de texte.", "markdown");
@@ -315,7 +339,7 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
         await connection.disconnect();
       }
     }
-    return c.json({ page: { ...pageOut(c, current, page.databaseId ? props : undefined), text: current.kind === "database" ? "" : await textOf(page.id) } });
+    return c.json({ page: { ...pageOut(c, current, false, page.databaseId ? props : undefined), text: current.kind === "database" ? "" : await textOf(page.id) } });
   });
 
   // To the trash, from which it can be restored for thirty days.
@@ -335,9 +359,10 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
   api.get("/databases/:databaseId", async (c) => {
     const database = await readableDatabase(c);
     const props = await propertiesOf(database.id);
+    const trashed = (await trashedAmong(database.workspaceId, [database.id])).has(database.id);
     return c.json({
       database: {
-        ...pageOut(c, database),
+        ...pageOut(c, database, trashed),
         properties: props.map((property) => ({
           id: property.id,
           name: property.name,
@@ -349,20 +374,20 @@ export function registerApiRoutes(app: Hono, deps: Deps): void {
     });
   });
 
-  // A hundred rows at a time, in the order of the database; `cursor` comes from the previous answer.
+  // Rows a page at a time (up to 2,000), in the order of the database; `cursor` comes from the previous answer.
   api.get("/databases/:databaseId/rows", async (c) => {
     const database = await readableDatabase(c);
     const cursor = c.req.query("cursor");
     const [props, found] = await Promise.all([propertiesOf(database.id), cursor ? databaseRows(db, database.id, cursor) : databaseSnapshot(db, database)]);
     const rows = found.rows.filter((row) => !row.template);
-    return c.json({ rows: rows.map((row) => pageOut(c, row, props)), nextCursor: found.next });
+    // A row is in the trash on its own, or with its database.
+    const databaseTrashed = (await trashedAmong(database.workspaceId, [database.id])).has(database.id);
+    return c.json({ rows: rows.map((row) => pageOut(c, row, databaseTrashed || row.deletedAt !== null, props)), nextCursor: found.next });
   });
 
   api.post("/databases/:databaseId/rows", async (c) => {
     const database = await readableDatabase(c);
-    const parsed = createInput.omit({ parentId: true }).safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) throw new ApiError(400, "Requête invalide.");
-    return create(c, { ...parsed.data, parentId: database.id });
+    return create(c, { ...(await bodyOf(c, createInput.omit({ parentId: true }))), parentId: database.id });
   });
 
   api.all("*", () => {

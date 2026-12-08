@@ -28,7 +28,13 @@ export function diskStore(folder: string): FileStore {
       await stat(location(id));
       return Readable.toWeb(createReadStream(location(id), range)) as ReadableStream;
     },
-    remove: (id) => unlink(location(id)).catch(() => undefined),
+    async remove(id) {
+      // Already gone is removed; anything else (no permission, a disk error) fails, and the file's
+      // record stays for the next attempt.
+      await unlink(location(id)).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    },
   };
 }
 
@@ -96,10 +102,20 @@ export function authorization(request: SignedRequest, credentials: { accessKeyId
 }
 
 class StorageError extends Error {
-  constructor(action: string, status: number, detail: string) {
+  constructor(
+    action: string,
+    readonly status: number,
+    detail: string,
+  ) {
     super(`File storage: ${action} answered ${status}${detail ? ` (${detail.slice(0, 200)})` : ""}`);
     this.name = "StorageError";
   }
+}
+
+/** Whether a failure to read a file says it is not there, rather than that the store could not be read. */
+export function isMissingFile(error: unknown): boolean {
+  if (error instanceof StorageError) return error.status === 404;
+  return (error as NodeJS.ErrnoException | null)?.code === "ENOENT";
 }
 
 export function s3Store(settings: S3Settings): FileStore {

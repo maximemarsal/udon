@@ -1,23 +1,25 @@
 import { createInterface } from "node:readline";
 import { Readable, type Writable } from "node:stream";
 import { createGunzip, createGzip } from "node:zlib";
-import { getTableColumns, is, sql } from "drizzle-orm";
-import { getTableConfig, PgTable } from "drizzle-orm/pg-core";
-import { appliedMigration, holdsData, knownMigrations, migrateTo, schema, type Db, type DbTx } from "./db";
-import type { FileStore } from "./storage";
+import { sql } from "drizzle-orm";
+import { appliedMigration, holdsData, knownMigrations, migrateTo, type Db, type DbTx } from "./db";
+import { isMissingFile, type FileStore } from "./storage";
 
 /**
  * A backup is one gzipped file of JSON lines, readable and writable as a stream whatever its size:
  *
- *   {"udon":"backup", "version":1, "createdAt", "migration"}   what wrote it, and the schema it holds
- *   {"file":{"id","size"}} then {"chunk":"<base64>"}…        each uploaded file, before the tables
+ *   {"udon":"backup", "version":2, "createdAt", "migration"}   what wrote it, and the schema it holds
  *   {"table":"<name>"} then {"rows":[…]}…                    each table, parents before children
- *   {"end":{"tables":{…}, "files":n}}                         written last: a backup without it is cut short
+ *   {"file":{"id","size","mime"}} then {"chunk":"<base64>"}… each uploaded file, then {"fileEnd":id}
+ *   {"end":{"tables":{…}, "files":n, "missingFiles":[…]}}     written last: a backup without it is cut short
  *
  * Rows are read and written by Postgres itself (`row_to_json`, `json_populate_recordset`), so every
- * type, bytes included, goes through unchanged, with the embedded database as with a real one.
+ * type, bytes included, goes through unchanged, with the embedded database as with a real one. The
+ * tables are those of the database as it is, not those this code knows: a database a newer or older
+ * version prepared is saved whole. Version 1 had the files before the tables; it is still read.
  */
-export const BACKUP_FORMAT = 1;
+export const BACKUP_FORMAT = 2;
+const READABLE_FORMATS = new Set([1, 2]);
 
 const ROWS_PER_FETCH = 100;
 /** Rows go together on a line up to about this size: a page body alone may weigh megabytes. */
@@ -41,36 +43,77 @@ export interface BackupSummary {
 
 export class BackupError extends Error {}
 
-/** The tables of the schema, each after those it points to, with the columns that point to itself. */
-function tablesInOrder(): { name: string; table: PgTable; selfReferences: string[] }[] {
-  const tables = (Object.values(schema) as unknown[]).filter((value): value is PgTable => is(value, PgTable));
-  const byName = new Map(tables.map((table) => [getTableConfig(table).name, table]));
-  const ordered: string[] = [];
+interface TableShape {
+  name: string;
+  /** The columns of its primary key, in order. */
+  primary: string[];
+  /** Its columns that point to another row of the same table. */
+  selfReferences: string[];
+  columns: Set<string>;
+}
+
+/** The tables of the database as it is, each after those it points to, as its own catalog describes them. */
+async function tablesInOrder(trx: DbTx): Promise<TableShape[]> {
+  const { rows: columnRows } = await trx.execute<{ table: string; name: string }>(sql`
+    select c.table_name as table, c.column_name as name from information_schema.columns c
+    join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name
+    where c.table_schema = 'public' and t.table_type = 'BASE TABLE'`);
+  const { rows: constraints } = await trx.execute<{ table: string; kind: string; target: string | null; columns: string[] }>(sql`
+    select source.relname as table, c.contype as kind, target.relname as target,
+      array(select a.attname::text from unnest(c.conkey) with ordinality k(number, place)
+            join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.number order by k.place) as columns
+    from pg_constraint c
+    join pg_class source on source.oid = c.conrelid
+    join pg_namespace n on n.oid = source.relnamespace
+    left join pg_class target on target.oid = c.confrelid
+    where n.nspname = 'public' and c.contype in ('p', 'f')`);
+  const shapes = new Map<string, TableShape & { targets: Set<string> }>();
+  for (const { table, name } of columnRows) {
+    const shape = shapes.get(table) ?? { name: table, primary: [], selfReferences: [], columns: new Set(), targets: new Set() };
+    shape.columns.add(name);
+    shapes.set(table, shape);
+  }
+  for (const constraint of constraints) {
+    const shape = shapes.get(constraint.table);
+    if (!shape) continue;
+    if (constraint.kind === "p") shape.primary = constraint.columns;
+    else if (constraint.target === constraint.table) shape.selfReferences.push(...constraint.columns);
+    else if (constraint.target) shape.targets.add(constraint.target);
+  }
+  const ordered: TableShape[] = [];
+  const placed = new Set<string>();
   const visit = (name: string, path: string[]) => {
-    if (ordered.includes(name)) return;
+    const shape = shapes.get(name);
+    if (!shape || placed.has(name)) return;
     if (path.includes(name)) throw new Error(`foreign keys form a cycle through ${name}`);
-    for (const key of getTableConfig(byName.get(name)!).foreignKeys) {
-      const target = getTableConfig(key.reference().foreignTable).name;
-      if (target !== name) visit(target, [...path, name]);
-    }
-    ordered.push(name);
+    for (const target of [...shape.targets].sort()) visit(target, [...path, name]);
+    placed.add(name);
+    ordered.push(shape);
   };
-  for (const name of [...byName.keys()].sort()) visit(name, []);
-  return ordered.map((name) => {
-    const table = byName.get(name)!;
-    const selfReferences = getTableConfig(table)
-      .foreignKeys.map((key) => key.reference())
-      .filter((reference) => getTableConfig(reference.foreignTable).name === name)
-      .flatMap((reference) => reference.columns.map((column) => column.name));
-    return { name, table, selfReferences };
-  });
+  for (const name of [...shapes.keys()].sort()) visit(name, []);
+  return ordered;
 }
 
 const quoted = (name: string) => sql.raw(`"${name.replace(/"/g, '""')}"`);
 
-/** Writes lines to a gzipped stream, waiting whenever it asks to. */
+/**
+ * Writes lines to a gzipped stream, waiting whenever it asks to. A failure of the output (a full disk,
+ * a reader gone) fails the next write: the backup stops there, never waits forever nor crashes.
+ */
 function lineWriter(out: Writable) {
   const gzip = createGzip();
+  let failure: Error | null = null;
+  let ending = false;
+  const fail = (error: Error) => {
+    failure ??= error;
+    gzip.destroy();
+  };
+  out.on("error", fail);
+  gzip.on("error", fail);
+  // A reader that leaves before the end closes the output without an error.
+  out.once("close", () => {
+    if (!ending) fail(new BackupError("La sauvegarde a été interrompue : sa destination s'est fermée avant la fin."));
+  });
   gzip.pipe(out);
   return {
     async write(value: unknown) {
@@ -78,17 +121,30 @@ function lineWriter(out: Writable) {
     },
     /** A line already written as JSON: rows come from Postgres that way. */
     async writeRaw(line: string) {
-      if (!gzip.write(line)) await new Promise((resolve) => gzip.once("drain", resolve));
+      if (failure) throw failure;
+      if (gzip.write(line)) return;
+      await new Promise<void>((resolve, reject) => {
+        const settle = () => {
+          gzip.off("drain", settle);
+          gzip.off("close", settle);
+          if (failure) reject(failure);
+          else resolve();
+        };
+        gzip.once("drain", settle);
+        gzip.once("close", settle);
+      });
     },
     async close() {
+      if (failure) throw failure;
+      ending = true;
       const finished = new Promise<void>((resolve, reject) => {
-        out.once("finish", resolve);
+        // Standard output is never finished: past the end of the compressed data, nothing is left to wait for.
+        if (out === process.stdout) gzip.once("end", resolve);
+        else out.once("finish", resolve);
+        gzip.once("close", () => (failure ? reject(failure) : undefined));
         out.once("error", reject);
-        gzip.once("error", reject);
       });
       gzip.end();
-      // Standard output is never finished: past the end of the compressed data, nothing is left to wait for.
-      if (out === process.stdout) return new Promise<void>((resolve) => gzip.once("end", resolve));
       return finished;
     },
   };
@@ -97,60 +153,31 @@ function lineWriter(out: Writable) {
 /**
  * Writes everything the instance holds: accounts, workspaces, pages and their content, history,
  * comments, and the uploaded files unless `files` is `null`. The rows are read in one snapshot,
- * consistent even while people keep working.
+ * consistent even while people keep working; the files it names are copied after it, outside the
+ * transaction, which the embedded database would otherwise hold for as long as the copy takes.
  */
 export async function writeBackup(db: Db, files: FileStore | null, out: Writable): Promise<BackupSummary> {
   const writer = lineWriter(out);
   const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [] };
+  let listed: { id: string; size: number; mime: string; unused: boolean }[] = [];
   await db.transaction(
     async (trx) => {
       const migration = await appliedMigration(trx as unknown as Db);
       if (migration === null) throw new BackupError("Cette base n'a jamais été préparée par Udon : il n'y a rien à sauvegarder.");
       await writer.write({ udon: "backup", version: BACKUP_FORMAT, createdAt: new Date().toISOString(), migration } satisfies Header);
 
-      // Files never change once stored: those the snapshot names are all there is to copy.
-      if (files) {
-        const { rows } = await trx.execute<{ id: string; size: number; mime: string }>(sql`select id, size, mime from files order by created_at, id`);
-        for (const file of rows) {
-          let stream: ReadableStream;
-          try {
-            stream = await files.read(file.id);
-          } catch {
-            summary.missingFiles.push(file.id);
-            continue;
-          }
-          await writer.write({ file: { id: file.id, size: file.size, mime: file.mime } });
-          let pending = Buffer.alloc(0);
-          for await (const part of Readable.fromWeb(stream as import("node:stream/web").ReadableStream<Uint8Array>)) {
-            pending = Buffer.concat([pending, part as Buffer]);
-            while (pending.length >= CHUNK_BYTES) {
-              await writer.write({ chunk: pending.subarray(0, CHUNK_BYTES).toString("base64") });
-              pending = pending.subarray(CHUNK_BYTES);
-            }
-          }
-          if (pending.length > 0) await writer.write({ chunk: pending.toString("base64") });
-          await writer.write({ fileEnd: file.id });
-          summary.files++;
-        }
-      }
-
-      // The database may be behind this code: backed up before an upgrade, it has not met the newest
-      // migrations yet. Only what it holds is written, and read back at its own migration.
-      const present = await existingColumns(trx as unknown as DbTx);
-      for (const { name, table, selfReferences } of tablesInOrder()) {
-        const columns = present.get(name);
-        if (!columns) continue;
+      const tables = await tablesInOrder(trx as unknown as DbTx);
+      for (const { name, primary, selfReferences, columns } of tables) {
         await writer.write({ table: name });
         // A row pointing at another of its table comes after those that point nowhere else: replies
         // after the comment that opens their thread, which points at itself. Threads are one level deep.
-        const keys = getTableConfig(table).primaryKeys.flatMap((key) => key.columns.map((column) => column.name));
-        const primary = (keys.length > 0 ? keys : Object.values(getTableColumns(table)).filter((column) => column.primary).map((column) => column.name)).filter((column) => columns.has(column));
-        const parentsFirst = selfReferences.filter((column) => columns.has(column)).map((column) =>
+        const parentsFirst = selfReferences.map((column) =>
           primary.length === 1 ? sql`coalesce(${quoted(column)} <> ${quoted(primary[0]!)}, false)` : sql`${quoted(column)} is not null`,
         );
         const order = [...parentsFirst, ...primary.map((column) => sql`${quoted(column)}`)];
+        const orderBy = order.length > 0 ? sql` order by ${sql.join(order, sql`, `)}` : sql``;
         // A cursor reads the table in parts, inside the snapshot.
-        await trx.execute(sql`declare backup_rows no scroll cursor for select row_to_json(t)::text as row from ${quoted(name)} t order by ${sql.join(order, sql`, `)}`);
+        await trx.execute(sql`declare backup_rows no scroll cursor for select row_to_json(t)::text as row from ${quoted(name)} t${orderBy}`);
         let count = 0;
         let line: string[] = [];
         let size = 0;
@@ -173,11 +200,45 @@ export async function writeBackup(db: Db, files: FileStore | null, out: Writable
         await flush();
         await trx.execute(sql`close backup_rows`);
         summary.tables[name] = count;
+        if (name === "files" && files) {
+          // Older schemas have no mark of unused files.
+          const unused = columns.has("unused_since") ? sql`unused_since is not null` : sql`false`;
+          ({ rows: listed } = await trx.execute<{ id: string; size: number; mime: string; unused: boolean }>(
+            sql`select id, size, mime, ${unused} as unused from files order by created_at, id`,
+          ));
+        }
       }
-      await writer.write({ end: { tables: summary.tables, files: summary.files } });
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
+
+  // Files never change once stored: those the snapshot names are all there is to copy.
+  for (const file of listed) {
+    let stream: ReadableStream;
+    try {
+      stream = await files!.read(file.id);
+    } catch (error) {
+      // Only a file that is not there is left out. A store that cannot be read (wrong keys, a network
+      // down) fails the backup: one quietly without its files would be found out on the day it is needed.
+      if (!isMissingFile(error)) throw new BackupError(`Les fichiers n'ont pas pu être lus : ${(error as Error).message}`);
+      // One found unused may have been removed by the purge since: it is not missed.
+      if (!file.unused) summary.missingFiles.push(file.id);
+      continue;
+    }
+    await writer.write({ file: { id: file.id, size: file.size, mime: file.mime } });
+    let pending = Buffer.alloc(0);
+    for await (const part of Readable.fromWeb(stream as import("node:stream/web").ReadableStream<Uint8Array>)) {
+      pending = Buffer.concat([pending, part as Buffer]);
+      while (pending.length >= CHUNK_BYTES) {
+        await writer.write({ chunk: pending.subarray(0, CHUNK_BYTES).toString("base64") });
+        pending = pending.subarray(CHUNK_BYTES);
+      }
+    }
+    if (pending.length > 0) await writer.write({ chunk: pending.toString("base64") });
+    await writer.write({ fileEnd: file.id });
+    summary.files++;
+  }
+  await writer.write({ end: { tables: summary.tables, files: summary.files, missingFiles: summary.missingFiles } });
   await writer.close();
   return summary;
 }
@@ -230,7 +291,7 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
   const first = await lines.next();
   const header = first.value as Partial<Header> | undefined;
   if (first.done || header?.udon !== "backup") throw new BackupError("Ce fichier n'est pas une sauvegarde d'Udon.");
-  if (header.version !== BACKUP_FORMAT) throw new BackupError("Cette sauvegarde a été écrite par une version plus récente d'Udon : mettez Udon à jour pour la restaurer.");
+  if (!READABLE_FORMATS.has(header.version as number)) throw new BackupError("Cette sauvegarde a été écrite par une version plus récente d'Udon : mettez Udon à jour pour la restaurer.");
 
   const known = await knownMigrations(migrationsDir);
   const level = header.migration ?? null;
@@ -247,61 +308,80 @@ export async function restoreBackup({ db, files, migrationsDir, input }: Restore
   if (level !== null) await migrateTo(db, migrationsDir, level);
 
   const summary: BackupSummary = { tables: {}, files: 0, missingFiles: [] };
-  const tables = new Set(tablesInOrder().map((table) => table.name));
-  let next = await lines.next();
+  // Files are stored as they come, outside the database: those of a restore that fails go again.
+  const stored: string[] = [];
 
-  // Files first: stored under their own id, a file put twice is the same file.
-  while (!next.done && "file" in next.value) {
-    const { id, size, mime } = next.value.file as { id: string; size: number; mime: string };
-    const parts: Buffer[] = [];
-    for (next = await lines.next(); !next.done && "chunk" in next.value; next = await lines.next()) {
-      parts.push(Buffer.from(String(next.value.chunk), "base64"));
-    }
-    const bytes = Buffer.concat(parts);
-    if (next.done || next.value.fileEnd !== id || bytes.length !== size) throw new BackupError("La sauvegarde est incomplète : un fichier est coupé.");
-    await files.put(id, bytes, mime);
-    summary.files++;
-    next = await lines.next();
-  }
-
-  await db.transaction(async (trx: DbTx) => {
-    let table: string | null = null;
-    const columns = new Map<string, string[]>();
-    for (; !next.done; next = await lines.next()) {
-      const line = next.value;
-      if (typeof line.table === "string") {
-        if (!tables.has(line.table)) throw new BackupError(`La sauvegarde contient une table inconnue : ${line.table}.`);
-        table = line.table;
-        summary.tables[table] = 0;
-      } else if (Array.isArray(line.rows)) {
-        if (table === null) throw new BackupError("La sauvegarde est abîmée : des lignes n'appartiennent à aucune table.");
-        const names = columns.get(table) ?? (await insertableColumns(trx, table));
-        columns.set(table, names);
-        const list = sql.join(names.map((name) => quoted(name)), sql`, `);
-        try {
-          await trx.execute(sql`insert into ${quoted(table)} (${list}) select ${list} from json_populate_recordset(null::${quoted(table)}, ${JSON.stringify(line.rows)}::json)`);
-        } catch (error) {
-          // A row the others contradict (a missing parent, the same key twice): the backup was changed or mixed up.
-          if (/^23/.test(sqlState(error) ?? "")) throw new BackupError(`La sauvegarde est abîmée : des lignes de la table ${table} ne correspondent pas aux autres.`);
-          throw error;
+  try {
+    await db.transaction(async (trx: DbTx) => {
+      let table: string | null = null;
+      const columns = new Map<string, string[]>();
+      for (let next = await lines.next(); !next.done; next = await lines.next()) {
+        const line = next.value;
+        if (line.file && typeof line.file === "object") {
+          // A file, then its parts, then its end: stored under its own id, a file put twice is the same file.
+          const { id, size, mime } = line.file as { id: string; size: number; mime: string };
+          const parts: Buffer[] = [];
+          for (next = await lines.next(); !next.done && "chunk" in next.value; next = await lines.next()) {
+            parts.push(Buffer.from(String(next.value.chunk), "base64"));
+          }
+          const bytes = Buffer.concat(parts);
+          if (next.done || next.value.fileEnd !== id || bytes.length !== size) throw new BackupError("La sauvegarde est incomplète : un fichier est coupé.");
+          // One already there (the instance being restored over) is not this restore's to take back.
+          if (!(await fileExists(files, id))) stored.push(id);
+          await files.put(id, bytes, mime);
+          summary.files++;
+        } else if (typeof line.table === "string") {
+          // The schema is at the backup's level: its tables are those that level has.
+          const names = await insertableColumns(trx, line.table);
+          if (names.length === 0) throw new BackupError(`La sauvegarde contient une table inconnue : ${line.table}.`);
+          table = line.table;
+          columns.set(table, names);
+          summary.tables[table] = 0;
+        } else if (Array.isArray(line.rows)) {
+          if (table === null) throw new BackupError("La sauvegarde est abîmée : des lignes n'appartiennent à aucune table.");
+          const names = columns.get(table)!;
+          const list = sql.join(names.map((name) => quoted(name)), sql`, `);
+          try {
+            await trx.execute(sql`insert into ${quoted(table)} (${list}) select ${list} from json_populate_recordset(null::${quoted(table)}, ${JSON.stringify(line.rows)}::json)`);
+          } catch (error) {
+            // A row the others contradict (a missing parent, the same key twice): the backup was changed or mixed up.
+            if (/^23/.test(sqlState(error) ?? "")) throw new BackupError(`La sauvegarde est abîmée : des lignes de la table ${table} ne correspondent pas aux autres.`);
+            throw error;
+          }
+          summary.tables[table]! += line.rows.length;
+        } else if (line.end) {
+          const expected = line.end as { tables: Record<string, number>; files?: number; missingFiles?: string[] };
+          for (const [name, count] of Object.entries(expected.tables)) {
+            if ((summary.tables[name] ?? 0) !== count) throw new BackupError(`La sauvegarde est incomplète : la table ${name} n'a pas toutes ses lignes.`);
+          }
+          if (expected.files !== undefined && expected.files !== summary.files) throw new BackupError("La sauvegarde est incomplète : des fichiers manquent.");
+          summary.missingFiles = expected.missingFiles ?? [];
+          await resetSequences(trx);
+          return;
+        } else {
+          throw new BackupError("La sauvegarde est abîmée : une ligne n'a pas la forme attendue.");
         }
-        summary.tables[table]! += line.rows.length;
-      } else if (line.end) {
-        const expected = (line.end as { tables: Record<string, number> }).tables;
-        for (const [name, count] of Object.entries(expected)) {
-          if ((summary.tables[name] ?? 0) !== count) throw new BackupError(`La sauvegarde est incomplète : la table ${name} n'a pas toutes ses lignes.`);
-        }
-        await resetSequences(trx);
-        return;
-      } else {
-        throw new BackupError("La sauvegarde est abîmée : une ligne n'a pas la forme attendue.");
       }
-    }
-    throw new BackupError("La sauvegarde est incomplète : elle s'arrête avant sa fin.");
-  });
+      throw new BackupError("La sauvegarde est incomplète : elle s'arrête avant sa fin.");
+    });
+  } catch (error) {
+    await Promise.all(stored.map((id) => files.remove(id).catch(() => undefined)));
+    throw error;
+  }
 
   await migrateTo(db, migrationsDir);
   return summary;
+}
+
+/** Whether the store holds a file, without reading it. */
+async function fileExists(files: FileStore, id: string): Promise<boolean> {
+  try {
+    await (await files.read(id)).cancel();
+    return true;
+  } catch (error) {
+    if (isMissingFile(error)) return false;
+    throw error;
+  }
 }
 
 /** The code Postgres gave an error, through the wrapping of either driver. */
@@ -311,15 +391,6 @@ function sqlState(error: unknown): string | undefined {
     if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
   }
   return undefined;
-}
-
-/** The tables of the database as it is, with their columns. */
-async function existingColumns(trx: DbTx): Promise<Map<string, Set<string>>> {
-  const { rows } = await trx.execute<{ table: string; name: string }>(sql`
-    select table_name as table, column_name as name from information_schema.columns where table_schema = 'public'`);
-  const tables = new Map<string, Set<string>>();
-  for (const { table, name } of rows) tables.set(table, (tables.get(table) ?? new Set()).add(name));
-  return tables;
 }
 
 /** The columns of a table a row can be given: a computed column is computed again. */

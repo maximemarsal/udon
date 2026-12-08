@@ -79,12 +79,16 @@ async function loadRecords(trx: DbTx, workspaceId: ID, ops: Op[]): Promise<Recor
   const loadPages = async (ids: ID[]) => {
     const missing = ids.filter((id) => !records.pages[id]);
     if (missing.length === 0) return [];
-    const rows = await trx
-      .select()
-      .from(pages)
-      .where(and(eq(pages.workspaceId, workspaceId), inArray(pages.id, missing)));
-    for (const row of rows) records.pages[row.id] = toPage(row);
-    return rows.map(toPage);
+    const loaded: Page[] = [];
+    // A batch at a time: a query names at most 65,535 values, and an import creates up to 50,000 pages.
+    for (const batch of batches(missing)) {
+      const rows = await trx
+        .select()
+        .from(pages)
+        .where(and(eq(pages.workspaceId, workspaceId), inArray(pages.id, batch)));
+      for (const row of rows) loaded.push((records.pages[row.id] = toPage(row)));
+    }
+    return loaded;
   };
 
   await loadPages([...pageIds]);

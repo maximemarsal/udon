@@ -6,11 +6,12 @@ import { fileURLToPath } from "node:url";
 import { createDatabaseOps, newId, positionBetween, type Op, type PageAccess } from "@app/shared";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { pageDocs, pageVersions, webhooks } from "../src/db/schema";
+import { pageDocs, pageVersions, webhooks, workspaces } from "../src/db/schema";
 import { API_REQUESTS_PER_MINUTE } from "../src/features/api";
 import { PostError, postJson } from "../src/features/outbound";
 import { bodyText, documentFromState } from "../src/features/text";
 import { startServer } from "../src/server";
+import { purgeJournal } from "../src/store";
 import { signature, type WebhookPayload } from "../src/webhooks";
 
 /**
@@ -134,10 +135,10 @@ describe("API keys", () => {
     const busy = (await createKey(alice, "Boucle")).data.secret;
     const calm = script((await createKey(alice, "Calme")).data.secret);
     const get = () => fetch(`${base}/api/v1/me`, { headers: { authorization: `Bearer ${busy}` } });
-    // A minute may end during the loop and start the count again: at most twice the limit is enough.
+    // A minute's worth goes through at once, then the key gets what refills while the loop runs (ten a second).
     let refused: Response | null = null;
     let accepted = 0;
-    for (let i = 0; i < 2 * API_REQUESTS_PER_MINUTE + 1 && !refused; i++) {
+    for (let i = 0; i < 2 * API_REQUESTS_PER_MINUTE && !refused; i++) {
       const response = await get();
       if (response.status === 429) refused = response;
       else {
@@ -146,7 +147,8 @@ describe("API keys", () => {
       }
     }
     expect(refused).not.toBeNull();
-    expect(accepted).toBeGreaterThanOrEqual(1);
+    expect(accepted).toBeGreaterThanOrEqual(API_REQUESTS_PER_MINUTE);
+    expect(accepted).toBeLessThan(API_REQUESTS_PER_MINUTE + 150);
     const wait = Number(refused!.headers.get("retry-after"));
     expect(wait).toBeGreaterThanOrEqual(1);
     expect(wait).toBeLessThanOrEqual(60);
@@ -281,6 +283,28 @@ describe("pages through the API", () => {
     expect((await call("GET", "/rien")).status).toBe(404);
     expect((await call("POST", "/pages", { title: 3 })).status).toBe(400);
   });
+
+  it("refuses a misspelt field rather than ignore it, which could put a page elsewhere", async () => {
+    const misspelt = await call("POST", "/pages", { title: "Faute", parentID: newId() });
+    expect(misspelt).toMatchObject({ status: 400, data: { error: "Requête invalide.", field: "parentID" } });
+    const page = await call<{ page: { id: string } }>("POST", "/pages", { title: "Bonne" });
+    expect(await call("PATCH", `/pages/${page.data.page.id}`, { Properties: { Statut: "Fait" } })).toMatchObject({ status: 400, data: { field: "Properties" } });
+  });
+
+  it("counts what a page in the trash holds as in the trash too", async () => {
+    const parent = await call<{ page: { id: string } }>("POST", "/pages", { title: "Archives" });
+    const child = await call<{ page: { id: string; trashed: boolean } }>("POST", "/pages", { title: "Dans les archives", parentId: parent.data.page.id });
+    expect(child.data.page.trashed).toBe(false);
+    expect((await call("DELETE", `/pages/${parent.data.page.id}`)).status).toBe(200);
+
+    const listed = await call<{ pages: { id: string }[] }>("GET", "/pages");
+    expect(listed.data.pages.map((page) => page.id)).not.toContain(child.data.page.id);
+    expect((await call<{ page: { trashed: boolean } }>("GET", `/pages/${child.data.page.id}`)).data.page.trashed).toBe(true);
+    expect(await call("PATCH", `/pages/${child.data.page.id}`, { markdown: "Encore là ?" })).toMatchObject({
+      status: 409,
+      data: { error: "Cette page est dans la corbeille : restaurez-la pour la modifier." },
+    });
+  });
 });
 
 describe("webhooks", () => {
@@ -413,5 +437,28 @@ describe("webhooks", () => {
       expect((refused as PostError).reason, address).toBe("private");
     }
     expect((await postJson(`http://127.0.0.1:${port}/`, "{}", { headers: {}, timeoutMs: 2_000, privateNetworks: true })).status).toBe(200);
+  });
+
+  it("say so when the journal no longer holds changes they could not send", async () => {
+    const created = await alice.request<{ webhook: { id: string } }>("POST", `/api/workspaces/${workspaceId}/webhooks`, { url: receiverUrl });
+    const { id } = created.data.webhook;
+    await alice.request("POST", `/api/webhooks/${id}/disable`);
+    await alice.tx([{ type: "page.create", id: newId(), parentId: null, kind: "page", title: "Pendant un long arrêt", position: "a3" }]);
+    // Stopped past the 30 days the journal keeps: the purge takes what it never sent.
+    await purgeJournal(server.db, new Date(Date.now() + 1_000));
+    const [{ floor } = { floor: 0 }] = await server.db.select({ floor: workspaces.journalFloor }).from(workspaces).where(eq(workspaces.id, workspaceId));
+    const [before] = await server.db.select().from(webhooks).where(eq(webhooks.id, id));
+    expect(before!.deliveredSeq).toBeLessThan(floor);
+
+    await alice.request("POST", `/api/webhooks/${id}/enable`);
+    await settled();
+    const mine = () => deliveries().filter((payload) => payload.webhookId === id);
+    expect(mine()).toEqual([expect.objectContaining({ missed: { after: before!.deliveredSeq, upTo: floor }, events: [] })]);
+
+    // Then it goes on with what comes next.
+    await alice.tx([{ type: "page.create", id: newId(), parentId: null, kind: "page", title: "Après la reprise", position: "a4" }]);
+    await settled();
+    expect(mine().at(-1)!.events.map((event) => (event.record as { title: string }).title)).toEqual(["Après la reprise"]);
+    expect((await alice.request("POST", `/api/webhooks/${id}/delete`)).status).toBe(200);
   });
 });
