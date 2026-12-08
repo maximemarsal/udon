@@ -64,9 +64,9 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Groupement dans la vue table (sous-totaux par groupe, groupes repliables, glisser d'un groupe à l'autre)
 - [x] Vues liées : une même base affichée ailleurs avec ses propres vues, filtres et tris
 - [x] Table virtualisée : seules les lignes à l'écran sont dessinées (5 000 lignes s'ouvrent en un quart de seconde)
-- [ ] Modèles de lignes
-- [ ] Chargement paginé (une base est chargée entière, plafond de 20 000 lignes), colonnes virtualisées
-- [ ] Recalcul incrémental des formules (aujourd'hui recalculées à l'affichage)
+- [x] Modèles de lignes : modèle par défaut par vue, corps de page et valeurs copiés, menu « Nouveau »
+- [x] Chargement paginé (premières lignes en 150 ms, réponses compressées), colonnes virtualisées
+- [x] Recalcul incrémental des formules et agrégations (seules les valeurs atteintes par un changement)
 
 ## Phase 3 — Collaboration et permissions
 
@@ -84,9 +84,9 @@ Vérifié par : les tests du modèle partagé et du serveur, un essai à deux co
 - [x] Dupliquer une page, avec ses sous-pages, ses bases et leurs lignes
 - [ ] Cellule en cours d'édition visible par les autres
 
-Vérifié par : 53 tests du modèle partagé (formules, relations, agrégations, conversions, filtres, tris, accès,
-CSV), 112 tests d'intégration du serveur (synchronisation, permissions, commentaires, historique, recherche,
-fichiers, duplication, blocs synchronisés, montée en charge) et 6 tests de traduction, joués sur la base
+Vérifié par : 57 tests du modèle partagé (formules, relations, agrégations, recalcul incrémental, conversions,
+filtres, tris, accès, CSV), 119 tests d'intégration du serveur (synchronisation, permissions, commentaires,
+historique, recherche, fichiers, duplication, modèles, blocs synchronisés, montée en charge, pagination) et 6 tests de traduction, joués sur la base
 embarquée et sur Postgres 14 ; essais dans le navigateur à deux comptes plus un invité et un visiteur sans
 compte, en français et en anglais.
 

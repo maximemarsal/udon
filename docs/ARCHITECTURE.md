@@ -32,6 +32,9 @@ Une ligne de base de données est une page. Tout vit dans la table `pages` :
 - `parent_id` porte l'arbre et l'héritage des permissions ; `access` (JSONB) porte le partage propre à une page.
 - `props` (JSONB) contient les valeurs des propriétés d'une ligne, indexées par identifiant de propriété.
 - `page_docs` contient l'état Yjs du corps de chaque page.
+- `template` marque un modèle de ligne : une page de la base, montrée seulement dans le menu « Nouveau ».
+  Les vues, relations, agrégations et numéros l'ignorent (`isLiveRow`) ; créer une ligne depuis un modèle
+  le duplique côté serveur (`POST /api/pages/:id/duplicate` avec `{ as: "row" }`), corps de page compris.
 
 Les identifiants sont générés par le client (UUID), ce qui permet l'affichage optimiste.
 L'ordre entre frères utilise des index fractionnaires (`position`).
@@ -103,6 +106,11 @@ Une valeur calculée n'est jamais stockée : elle est lue à l'affichage par `re
   relu depuis une autre ligne, il est compté une fois dans le budget du lecteur, si bien qu'une formule
   ne dépasse pas le budget selon l'ordre dans lequel les lignes ont été calculées.
 - Le client charge les bases liées (deux sauts) dès qu'une vue en a besoin (`useRelatedDatabases`).
+- Les valeurs lues sont gardées d'un affichage à l'autre avec ce qu'elles ont lu : une page, une valeur
+  d'une autre ligne, l'index des lignes qui pointent vers une ligne, l'heure. `nextValueContext` compare
+  les pages par identité, et n'oublie que les valeurs qui dépendaient de ce qui a changé, de proche en proche.
+  Un changement de schéma ou de membres repart de zéro ; `now()` est relu à chaque nouvelle minute.
+  Sur 20 000 lignes avec une formule et des agrégations, une modification coûte environ 11 ms au lieu de 45.
 
 Conséquence assumée : filtrer ou trier sur une valeur calculée se fait dans le navigateur, pas en SQL.
 
@@ -115,9 +123,15 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
 
 ## Grandes bases
 
-- La table ne dessine que les lignes à l'écran (`apps/web/src/database/window.ts`) : hauteur de ligne fixe,
-  fenêtre calculée par rapport à la fenêtre du navigateur, déplacée par paliers pour ne pas redessiner à chaque
-  image. Les groupes repliés ou hors écran ne coûtent rien. Les colonnes, elles, sont toutes dessinées.
+- Une base arrive par pages de 2 000 lignes (`/api/databases/:id/snapshot` puis `/rows?after=`), dans
+  l'ordre de leur position, avec un curseur sur (position, identifiant) qui ne saute ni ne répète aucune ligne
+  même si la base change pendant le chargement : le client s'abonne aux changements dès la première page.
+  Les premières lignes s'affichent en environ 150 ms ; l'export CSV attend la fin du chargement. Les réponses
+  sont compressées (1,7 Mo au lieu de 25 Mo pour 20 000 lignes), sauf les fichiers téléversés.
+- La table ne dessine que les lignes et les colonnes à l'écran (`apps/web/src/database/window.ts`) : hauteur
+  de ligne fixe, fenêtre calculée par rapport à la fenêtre du navigateur, déplacée par paliers pour ne pas
+  redessiner à chaque image. Les groupes repliés ou hors écran ne coûtent rien ; la colonne de la cellule
+  sélectionnée reste dessinée pour garder le focus clavier.
 - Le tableau kanban montre 50 cartes par colonne puis « Afficher 50 de plus » ; le calendrier, 6 entrées par jour.
 - Un lot d'opérations (import CSV, conversion d'un type) est appliqué sans recopier les collections à chaque
   opération (`applyOps`, `applyChanges`) : le coût est proportionnel au lot, pas au lot × la base.
@@ -148,8 +162,9 @@ Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce cont
 
 ## Limites connues du modèle
 
-- Le client garde une base entière en mémoire (plafond de 20 000 lignes par base). La table est virtualisée
-  en lignes, pas en colonnes.
+- Le client garde une base entière en mémoire une fois chargée (plafond de 20 000 lignes par base) : le
+  chargement est paginé, pas la mémoire. Filtrer, trier et calculer se font sur toutes les lignes, dans le
+  navigateur.
 - Les valeurs calculées ne sont pas indexées côté serveur (voir ci-dessus).
 - Le journal `changes` garde chaque version de chaque enregistrement, sans purge.
 - Un fichier téléversé est rattaché à l'espace de travail, pas à une page : tout membre ou invité de l'espace
@@ -228,6 +243,7 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   transaction. Tout ce qui nomme un enregistrement copié (relations, liens, blocs) pointe vers sa copie ; ce qui
   nomme l'extérieur continue d'y mener. Seul ce que la personne peut lire est copié. Une page restreinte reste
   privée à qui la copie ; les autres héritent de l'endroit où la copie arrive ; un lien public n'est jamais copié.
+  Avec `{ as: "row" }`, un modèle de ligne devient une ligne : même titre, placée en fin de base, numérotée.
 
 ## Base de données et déploiement
 
