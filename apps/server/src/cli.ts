@@ -4,11 +4,15 @@ import { Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createInterface } from "node:readline";
 import { createGunzip } from "node:zlib";
+import { createAuth, passwordResetToken } from "./auth";
 import { BackupError, NotUpgradedError, restoreBackup, writeBackup, type BackupSummary } from "./backup";
 import type { Config } from "./config";
 import { holdsData, openDatabase } from "./db";
 import { DataDirInUseError, lockHolderAnswers, readLock, takeLock } from "./local";
 import { diskStore, s3Store, type FileStore } from "./storage";
+
+/** A command that cannot do what it was asked: its message is all there is to say. */
+export class CommandError extends Error {}
 
 /** Messages go to the error output: the standard output may be the backup itself. */
 const say = (text: string) => process.stderr.write(`${text}\n`);
@@ -186,4 +190,50 @@ export async function restoreCommand(config: Config, source: string | undefined,
   } finally {
     lock.release();
   }
+}
+
+/**
+ * `udon reset-password <e-mail>`: prints a link to choose a new password for that account, working
+ * one hour and once, for an instance that sends no mails, or a person who no longer receives them.
+ * Whoever runs it can read the data folder: they could do anything already.
+ */
+export async function resetPasswordCommand(config: Config, email: string | undefined): Promise<void> {
+  if (!email) throw new CommandError("Indiquez l'adresse e-mail du compte : udon reset-password personne@exemple.fr");
+  let token: string | null;
+  let base = config.appUrl;
+  const lock = config.databaseUrl ? null : readLock(config.dataDir);
+  if (lock && (await lockHolderAnswers(lock))) {
+    const response = await fetch(`http://127.0.0.1:${lock.port}/api/local/reset-password`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${lock.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ email }),
+    });
+    if (!response.ok) throw new CommandError("Le serveur en marche n'a pas pu créer le lien.");
+    token = ((await response.json()) as { token: string | null }).token;
+    base ??= `http://localhost:${lock.port}`;
+  } else {
+    let held: Awaited<ReturnType<typeof takeLock>> | null = null;
+    if (!config.databaseUrl) {
+      try {
+        held = await takeLock(config.dataDir);
+      } catch (error) {
+        if (!(error instanceof DataDirInUseError)) throw error;
+        throw new CommandError("Un serveur utilise ce dossier de données mais ne répond pas d'ici : lancez la commande dans son conteneur (docker exec).");
+      }
+    }
+    try {
+      const database = await openDatabase({ ...config, migrate: false });
+      try {
+        token = await passwordResetToken(createAuth(database.db, config), email);
+      } finally {
+        await database.close();
+      }
+    } finally {
+      held?.release();
+    }
+    base ??= `http://localhost:${config.port}`;
+  }
+  if (!token) throw new CommandError(`Aucun compte n'a l'adresse ${email}.`);
+  say(`Lien pour choisir un nouveau mot de passe, valable une heure et une seule fois (les sessions ouvertes du compte seront fermées) :`);
+  process.stdout.write(`${base}/reset/${encodeURIComponent(token)}\n`);
 }

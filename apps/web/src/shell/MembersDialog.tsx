@@ -1,13 +1,13 @@
 import type { ID, Member, Role } from "@app/shared";
 import { copyText } from "../lib/clipboard";
-import { Check, ChevronDown, Copy, Trash2, UserPlus } from "lucide-react";
+import { Check, ChevronDown, Copy, Mail, Trash2, UserPlus } from "lucide-react";
 import { Dialog, DropdownMenu } from "radix-ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { locale, t } from "../i18n";
 import { api } from "../lib/api";
 import { notify, useStore } from "../lib/store";
 import { CopyField } from "../page/ShareButton";
-import { Avatar, Button, cx, IconButton, menuItem, panel } from "../ui";
+import { Avatar, Button, cx, IconButton, menuItem, panel, TextInput } from "../ui";
 
 const roleLabels: Record<Role, string> = {
   owner: t("Propriétaire"),
@@ -29,6 +29,8 @@ interface PendingInvite {
   pageId: ID | null;
   pageTitle: string | null;
   singleUse: boolean;
+  /** The address it was sent to, for one sent by mail. */
+  email: string | null;
   expiresAt: string;
 }
 
@@ -42,6 +44,9 @@ export function MembersDialog({ open, onOpenChange }: { open: boolean; onOpenCha
   const members = useStore((state) => state.members);
   const [link, setLink] = useState<string | null>(null);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
+  const mail = useStore((state) => state.instance.mail);
+  const [email, setEmail] = useState("");
+  const [sending, setSending] = useState(false);
   const admin = workspace.role === "owner" || workspace.role === "admin";
   const base = `/api/workspaces/${workspace.id}`;
 
@@ -65,6 +70,22 @@ export function MembersDialog({ open, onOpenChange }: { open: boolean; onOpenCha
       void loadInvites();
     } catch (error) {
       failure(error, t("Impossible de créer l'invitation."));
+    }
+  };
+
+  const sendInvite = async (event: FormEvent) => {
+    event.preventDefault();
+    if (sending) return;
+    setSending(true);
+    try {
+      await api("POST", `${base}/invites`, { role: "member", email });
+      notify(t("Invitation envoyée à {email}.", { email }));
+      setEmail("");
+      void loadInvites();
+    } catch (error) {
+      failure(error, t("Impossible d'envoyer l'invitation."));
+    } finally {
+      setSending(false);
     }
   };
 
@@ -148,6 +169,22 @@ export function MembersDialog({ open, onOpenChange }: { open: boolean; onOpenCha
           </ul>
           {admin && (
             <div className="mt-4 flex-none border-t border-line pt-4">
+              {mail && (
+                <form onSubmit={(event) => void sendInvite(event)} className="mb-3 flex gap-2">
+                  <TextInput
+                    type="email"
+                    value={email}
+                    onChange={(event) => setEmail(event.target.value)}
+                    placeholder={t("Adresse e-mail de la personne à inviter")}
+                    aria-label={t("Adresse e-mail de la personne à inviter")}
+                    required
+                    className="min-w-0 flex-1"
+                  />
+                  <Button type="submit" variant="primary" disabled={sending}>
+                    <Mail className="size-4" /> {t("Inviter")}
+                  </Button>
+                </form>
+              )}
               {link ? (
                 <>
                   <CopyField label={t("Lien d'invitation")} value={link} />
@@ -168,7 +205,7 @@ export function MembersDialog({ open, onOpenChange }: { open: boolean; onOpenCha
                       <li key={invite.token} className="flex items-center gap-1 py-1">
                         <div className="min-w-0 flex-1">
                           <div className="truncate">
-                            {roleLabels[invite.role]}
+                            {invite.email ?? roleLabels[invite.role]}
                             {invite.pageId && <span className="text-muted"> · {invite.pageTitle || t("Sans titre")}</span>}
                           </div>
                           <div className="truncate text-xs text-muted">

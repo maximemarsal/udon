@@ -167,7 +167,10 @@ function sameToken(given: string | undefined, expected: string): boolean {
 }
 
 /** What the `udon` command asks of a running server. A wrong or missing token is told nothing exists here. */
-export function registerLocalRoutes(app: Hono, deps: { db: Db; files: FileStore; token: () => string | null; spoolDir?: string }): void {
+export function registerLocalRoutes(
+  app: Hono,
+  deps: { db: Db; files: FileStore; token: () => string | null; spoolDir?: string; resetToken?: (email: string) => Promise<string | null> },
+): void {
   app.use("/api/local/*", async (c, next) => {
     const token = deps.token();
     if (!token || !sameToken(c.req.header("authorization"), token)) throw new ApiError(404, "Introuvable.");
@@ -175,6 +178,13 @@ export function registerLocalRoutes(app: Hono, deps: { db: Db; files: FileStore;
   });
 
   app.get("/api/local/ping", (c) => c.body(null, 204));
+
+  // A link to choose a new password, for `udon reset-password`: the operator, who can read the data folder, hands it over.
+  app.post("/api/local/reset-password", async (c) => {
+    const body = (await c.req.json().catch(() => null)) as { email?: unknown } | null;
+    if (typeof body?.email !== "string" || !deps.resetToken) throw new ApiError(400, "Requête invalide.");
+    return c.json({ token: await deps.resetToken(body.email) });
+  });
 
   app.get("/api/local/backup", (c) => {
     const out = new PassThrough();

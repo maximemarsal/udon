@@ -11,17 +11,20 @@ import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
 import { setCookie } from "hono/cookie";
 import { z } from "zod";
-import { CLIENT_IP_HEADER, getSessionUser, isTrustedOrigin, type Auth } from "./auth";
+import { CLIENT_IP_HEADER, getSessionUser, isTrustedOrigin, passwordResetToken, type Auth } from "./auth";
 import type { Collab } from "./collab";
 import type { Config } from "./config";
 import type { Db, DbTx } from "./db";
-import { apiKeys, invites, members, pages, webhooks, workspaces } from "./db/schema";
+import { apiKeys, invites, members, pages, userSettings, webhooks, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
 import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
 import { registerLocalRoutes } from "./local";
+import { MAIL_ADDRESS } from "./mail/smtp";
+import { languageOf, type Mailer } from "./mail/outbox";
+import { invitationMail, testMail } from "./mail/templates";
 import type { Webhooks } from "./webhooks";
 import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
 import {
@@ -50,6 +53,8 @@ export interface Deps {
   localToken?: () => string | null;
   /** Sends the journal to the workspaces' webhooks. */
   webhooks: Webhooks;
+  /** Sends mails, when the instance is set up for it. */
+  mailer: Mailer;
 }
 
 const uuid = z.uuid();
@@ -147,7 +152,7 @@ export function createApp(deps: Deps): Hono {
 
   app.get("/api/health", (c) => c.json({ ok: true }));
 
-  app.get("/api/instance", async (c) => c.json({ name: APP_NAME, setupRequired: !(await hasWorkspace(db)) }));
+  app.get("/api/instance", async (c) => c.json({ name: APP_NAME, setupRequired: !(await hasWorkspace(db)), mail: deps.mailer.enabled }));
 
   // Once the instance has a workspace, creating an account requires an invitation. A single-use
   // one is claimed by the account it creates: the same link cannot create a second account.
@@ -179,10 +184,43 @@ export function createApp(deps: Deps): Hono {
       .from(members)
       .innerJoin(workspaces, eq(workspaces.id, members.workspaceId))
       .where(eq(members.userId, user.id));
+    const [settings] = await db.select().from(userSettings).where(eq(userSettings.userId, user.id)).limit(1);
     return c.json({
       user: { id: user.id, name: user.name, email: user.email, image: user.image ?? null },
       workspaces: rows.map((row) => ({ ...row, role: row.role as Role })),
+      settings: { language: settings?.language ?? null, emailNotifications: settings?.emailNotifications ?? true },
     });
+  });
+
+  // What someone chooses for themselves. The interface sends its language when it starts: mails follow it.
+  app.post("/api/me/settings", async (c) => {
+    const user = await requireUser(deps, c);
+    const input = await jsonBody(c, z.object({ language: z.enum(["fr", "en"]).optional(), emailNotifications: z.boolean().optional() }));
+    const values = { ...input, updatedAt: new Date() };
+    await db.insert(userSettings).values({ userId: user.id, ...values }).onConflictDoUpdate({ target: userSettings.userId, set: values });
+    return c.json({ ok: true });
+  });
+
+  // Sends a mail to whoever asks, at once: the answer of the mail server comes back as it is, for an
+  // administrator setting the instance up. Anyone else learns nothing from it.
+  let lastTest = 0;
+  app.post("/api/mail/test", async (c) => {
+    const user = await requireUser(deps, c);
+    const [admin] = await db
+      .select({ role: members.role })
+      .from(members)
+      .where(and(eq(members.userId, user.id), sql`${members.role} in ('owner', 'admin')`))
+      .limit(1);
+    if (!admin) throw new ApiError(403, "Seuls les administrateurs peuvent envoyer un e-mail d'essai.");
+    if (!deps.mailer.enabled || !deps.config.appUrl) throw new ApiError(409, "Aucun serveur d'envoi d'e-mails n'est configuré.");
+    if (Date.now() - lastTest < 5_000) throw new ApiError(429, "Patientez quelques secondes avant un nouvel essai.");
+    lastTest = Date.now();
+    try {
+      await deps.mailer.sendNow({ to: user.email, ...testMail(await languageOf(db, user.id), deps.config.appUrl) });
+      return c.json({ ok: true, to: user.email });
+    } catch (error) {
+      return c.json({ ok: false, detail: error instanceof Error ? error.message : String(error) });
+    }
   });
 
   // First run: the first account creates the workspace and owns it.
@@ -238,22 +276,43 @@ export function createApp(deps: Deps): Hono {
         role: z.enum(["member", "guest"]).default("member"),
         pageId: uuid.nullable().default(null),
         singleUse: z.boolean().default(false),
+        /** Sends the invitation to this address; it then works once. */
+        email: z.string().trim().toLowerCase().max(254).regex(MAIL_ADDRESS).nullable().default(null),
       }),
       {},
     );
     if (input.role === "guest" && !input.pageId) throw new ApiError(400, "Une invitation d'invité doit désigner une page.");
+    let pageTitle: string | null = null;
     if (input.pageId) {
       const [page] = await db
-        .select({ databaseId: pages.databaseId })
+        .select({ databaseId: pages.databaseId, title: pages.title })
         .from(pages)
         .where(and(eq(pages.id, input.pageId), eq(pages.workspaceId, workspaceId)))
         .limit(1);
       if (!page) throw new ApiError(404, "Page introuvable.");
       if (page.databaseId) throw new ApiError(400, "Une ligne se partage par sa base de données.");
+      pageTitle = page.title;
     }
+    const appUrl = deps.config.appUrl;
+    if (input.email && (!deps.mailer.enabled || !appUrl)) throw new ApiError(409, "Aucun serveur d'envoi d'e-mails n'est configuré.");
     const token = randomBytes(24).toString("base64url");
     const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
-    await db.insert(invites).values({ token, workspaceId, role: input.role, pageId: input.pageId, singleUse: input.singleUse, createdBy: user.id, expiresAt });
+    // A link sent to one address is for that person only.
+    const singleUse = input.singleUse || input.email !== null;
+    await db.insert(invites).values({ token, workspaceId, role: input.role, pageId: input.pageId, singleUse, email: input.email, createdBy: user.id, expiresAt });
+    if (input.email && appUrl) {
+      const [workspace] = await db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
+      // Written in the inviter's language: nothing is known yet of the person invited.
+      const language = await languageOf(db, user.id);
+      const mail = invitationMail(language, {
+        inviter: user.name,
+        workspace: workspace?.name ?? "",
+        link: `${appUrl}/invite/${token}`,
+        pageTitle: input.role === "guest" ? pageTitle || (language === "fr" ? "Sans titre" : "Untitled") : null,
+        expiresAt,
+      });
+      await deps.mailer.queue({ to: input.email, ...mail, expiresAt });
+    }
     return c.json({ token, expiresAt: expiresAt.toISOString() });
   });
 
@@ -267,6 +326,7 @@ export function createApp(deps: Deps): Hono {
         pageId: invites.pageId,
         pageTitle: pages.title,
         singleUse: invites.singleUse,
+        email: invites.email,
         createdAt: invites.createdAt,
         expiresAt: invites.expiresAt,
       })
@@ -455,7 +515,13 @@ export function createApp(deps: Deps): Hono {
   });
 
   registerFeatures(app, deps);
-  registerLocalRoutes(app, { db, files: deps.files, token: deps.localToken ?? (() => null), spoolDir: deps.config.dataDir ?? undefined });
+  registerLocalRoutes(app, {
+    db,
+    files: deps.files,
+    token: deps.localToken ?? (() => null),
+    spoolDir: deps.config.dataDir ?? undefined,
+    resetToken: (email) => passwordResetToken(auth, email),
+  });
 
   app.all("/api/*", () => {
     throw new ApiError(404, "Introuvable.");

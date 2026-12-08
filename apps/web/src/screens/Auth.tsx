@@ -131,10 +131,97 @@ function SignInForm({ after, submitLabel = t("Se connecter") }: { after: () => P
   );
 }
 
+function TextLink({ onClick, children }: { onClick(): void; children: ReactNode }) {
+  return (
+    <button type="button" className="mt-4 w-full text-center text-[13px] text-muted hover:text-ink" onClick={onClick}>
+      {children}
+    </button>
+  );
+}
+
 export function Login() {
+  const [forgot, setForgot] = useState(false);
+  if (forgot) return <ForgotPassword onBack={() => setForgot(false)} />;
   return (
     <Frame title={t("Connexion")} subtitle={t("Pour créer un compte, demandez un lien d'invitation à un administrateur.")}>
       <SignInForm after={boot} />
+      <TextLink onClick={() => setForgot(true)}>{t("Mot de passe oublié ?")}</TextLink>
+    </Frame>
+  );
+}
+
+/**
+ * Asks for a link to choose a new password, sent by mail. The answer is the same whether an account has
+ * the address or not: nobody learns from it who has one. Without mails, the operator gives the link.
+ */
+function ForgotPassword({ onBack }: { onBack(): void }) {
+  const mail = useStore((state) => state.instance.mail);
+  const [email, setEmail] = useState("");
+  const [sent, setSent] = useState(false);
+  const { busy, error, onSubmit } = useSubmit(async () => {
+    await api("POST", "/api/auth/request-password-reset", { email });
+    setSent(true);
+  });
+  const back = <TextLink onClick={onBack}>{t("Retour à la connexion")}</TextLink>;
+  if (!mail) {
+    return (
+      <Frame title={t("Mot de passe oublié")} subtitle={t("Ce serveur n'envoie pas d'e-mails. Demandez à la personne qui l'administre un lien pour choisir un nouveau mot de passe : elle l'obtient avec la commande « udon reset-password ».")}>
+        {back}
+      </Frame>
+    );
+  }
+  if (sent) {
+    return (
+      <Frame title={t("Vérifiez vos e-mails")} subtitle={t("Si un compte existe avec l'adresse {email}, il vient de recevoir un lien pour choisir un nouveau mot de passe, valable une heure.", { email })}>
+        {back}
+      </Frame>
+    );
+  }
+  return (
+    <Frame title={t("Mot de passe oublié")} subtitle={t("Indiquez l'adresse de votre compte : vous recevrez un lien pour choisir un nouveau mot de passe.")}>
+      <form onSubmit={onSubmit} className="space-y-3.5">
+        <Field label={t("Adresse e-mail")} type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="email" required autoFocus />
+        <FormError message={error} />
+        <Submit busy={busy}>{t("Recevoir un lien")}</Submit>
+      </form>
+      {back}
+    </Frame>
+  );
+}
+
+/** Landing page of a link to reset a password: a new one, twice. Every session of the account is closed then. */
+export function ResetPasswordScreen() {
+  const { token } = useParams({ strict: false }) as { token: string };
+  const navigate = useNavigate();
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [done, setDone] = useState(false);
+  const { busy, error, onSubmit } = useSubmit(async () => {
+    if (password !== confirmation) throw new Error(t("Les deux mots de passe ne sont pas identiques."));
+    await api("POST", "/api/auth/reset-password", { newPassword: password, token });
+    setDone(true);
+  });
+  const signIn = async () => {
+    await boot();
+    await navigate({ to: "/" });
+  };
+  if (done) {
+    return (
+      <Frame title={t("Mot de passe changé")} subtitle={t("Connectez-vous avec votre nouveau mot de passe. Les sessions ouvertes avec l'ancien ont été fermées.")}>
+        <Button variant="primary" className="h-9 w-full" onClick={() => void signIn()}>
+          {t("Se connecter")}
+        </Button>
+      </Frame>
+    );
+  }
+  return (
+    <Frame title={t("Nouveau mot de passe")} subtitle={t("Choisissez le mot de passe de votre compte : 8 caractères au moins.")}>
+      <form onSubmit={onSubmit} className="space-y-3.5">
+        <Field label={t("Nouveau mot de passe")} type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="new-password" minLength={8} required autoFocus />
+        <Field label={t("Confirmez le mot de passe")} type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)} autoComplete="new-password" minLength={8} required />
+        <FormError message={error} />
+        <Submit busy={busy}>{t("Changer le mot de passe")}</Submit>
+      </form>
     </Frame>
   );
 }

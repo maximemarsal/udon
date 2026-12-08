@@ -27,9 +27,11 @@ import {
   Languages,
   Link2,
   LogOut,
+  Mail,
   MoreHorizontal,
   Plus,
   RotateCcw,
+  Send,
   Table2,
   Trash2,
   UserPlus,
@@ -45,7 +47,8 @@ import { PageIcon } from "../collab/PageIcon";
 import { dropOn, moveOp, placeIn, type Drop } from "../collab/treeMove";
 import { language, languageNames, setLanguage, t, type Language } from "../i18n";
 import { currentTree, ROOT, useCanEdit, useChildPages, usePage, useTrashed } from "../lib/hooks";
-import { loadTrash, mutate, notify, signOut, useStore } from "../lib/store";
+import { api } from "../lib/api";
+import { loadTrash, mutate, notify, signOut, updateSettings, useStore } from "../lib/store";
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
 import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
@@ -56,6 +59,16 @@ import { NotionImportDialog } from "./NotionImportDialog";
 import { SearchButton, SearchDialog, trackVisit } from "./SearchDialog";
 
 export { PageIcon };
+
+/** Sends a mail to the administrator at once: what the mail server answers is shown as it is. */
+async function sendTestMail(): Promise<void> {
+  try {
+    const result = await api<{ ok: boolean; to?: string; detail?: string }>("POST", "/api/mail/test", {});
+    notify(result.ok ? t("E-mail d'essai envoyé à {email}.", { email: result.to ?? "" }) : t("L'envoi a échoué : {detail}", { detail: result.detail ?? "" }));
+  } catch (error) {
+    notify(error instanceof Error ? error.message : t("L'envoi a échoué."));
+  }
+}
 
 /** Creates a page or a database at the end of its siblings and opens it. */
 export function createPage(parentId: ID | null, kind: "page" | "database", siblings: Page[]): void {
@@ -139,6 +152,8 @@ function showMarker(marker: Drop["marker"] | null): void {
 function Sidebar() {
   const workspace = useStore((state) => state.workspace)!;
   const user = useStore((state) => state.user)!;
+  const mail = useStore((state) => state.instance.mail);
+  const settings = useStore((state) => state.settings);
   // The sidebar follows the tree, not every page: a row edited in a database must not draw it again.
   const roots = useChildPages(ROOT);
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
@@ -272,6 +287,23 @@ function Sidebar() {
                   </DropdownMenu.SubContent>
                 </DropdownMenu.Portal>
               </DropdownMenu.Sub>
+              {mail && (
+                <DropdownMenu.CheckboxItem
+                  className={menuItem}
+                  checked={settings.emailNotifications}
+                  onCheckedChange={(checked) =>
+                    updateSettings({ emailNotifications: checked }).catch(() => notify(t("Impossible d'enregistrer ce réglage.")))
+                  }
+                >
+                  <Mail className="size-4 text-muted" /> <span className="flex-1">{t("Notifications par e-mail")}</span>
+                  {settings.emailNotifications && <Check className="size-4 text-muted" />}
+                </DropdownMenu.CheckboxItem>
+              )}
+              {mail && (workspace.role === "owner" || workspace.role === "admin") && (
+                <DropdownMenu.Item className={menuItem} onSelect={() => void sendTestMail()}>
+                  <Send className="size-4 text-muted" /> {t("Envoyer un e-mail d'essai")}
+                </DropdownMenu.Item>
+              )}
               <DropdownMenu.Item className={menuItem} onSelect={() => void signOut()}>
                 <LogOut className="size-4 text-muted" /> {t("Se déconnecter")}
               </DropdownMenu.Item>

@@ -21,6 +21,8 @@ services:
       S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-}
       S3_PREFIX: ${S3_PREFIX:-files}
       WEBHOOK_PRIVATE_NETWORKS: ${WEBHOOK_PRIVATE_NETWORKS:-}
+      SMTP_URL: ${SMTP_URL:-}
+      SMTP_FROM: ${SMTP_FROM:-}
     volumes:
       - app-data:/data
     depends_on:

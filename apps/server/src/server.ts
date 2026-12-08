@@ -9,7 +9,7 @@ import { WebSocketServer } from "ws";
 import { createApp } from "./app";
 import { createAuth, getSessionUser, isTrustedOrigin } from "./auth";
 import { createCollab } from "./collab";
-import type { Config } from "./config";
+import type { Config, MailSettings } from "./config";
 import { writeBackup } from "./backup";
 import { openDatabase } from "./db";
 import { FILE_PURGE_EVERY_MS, purgeFiles } from "./features/files";
@@ -17,6 +17,8 @@ import { removeImportLeftovers } from "./features/imports";
 import { purgeNotifications } from "./features/notifications";
 import { Hub } from "./hub";
 import { takeLock } from "./local";
+import { passwordResetSender } from "./mail/flows";
+import { createMailer } from "./mail/outbox";
 import { diskStore, s3Store, type S3Settings } from "./storage";
 import { JOURNAL_RETENTION_MS, purgeJournal } from "./store";
 import { attachSync } from "./sync";
@@ -31,6 +33,8 @@ export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "se
   s3?: S3Settings | null;
   /** Whether webhooks may call addresses of private networks. Off by default. */
   webhookPrivateNetworks?: boolean;
+  /** How mails are sent; none by default. Needs `appUrl`. */
+  mail?: MailSettings | null;
 };
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -89,12 +93,16 @@ export async function startServer(options: ServerOptions) {
     throw error;
   }
   const { db } = database;
-  const auth = createAuth(db, options);
+  const mailer = createMailer({ db, settings: options.mail ?? null, appUrl: options.appUrl });
+  const auth = createAuth(db, {
+    ...options,
+    sendPasswordReset: mailer.enabled && options.appUrl ? passwordResetSender(db, mailer, options.appUrl) : undefined,
+  });
   const hub = new Hub();
   const collab = createCollab({ db, auth, hub });
   const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "udon-files"), "files"));
   const webhooks = createWebhooks({ db, hub, privateNetworks: options.webhookPrivateNetworks ?? false });
-  const app = createApp({ db, auth, hub, collab, files, webhooks, config: options, localToken: () => lock?.token ?? null });
+  const app = createApp({ db, auth, hub, collab, files, webhooks, mailer, config: options, localToken: () => lock?.token ?? null });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -179,6 +187,7 @@ export async function startServer(options: ServerOptions) {
     /** Where uploaded files are kept. */
     files,
     webhooks,
+    mailer,
     async close() {
       clearTimeout(firstPurge);
       clearInterval(purges);
@@ -195,6 +204,7 @@ export async function startServer(options: ServerOptions) {
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));
       await webhooks.close();
+      await mailer.close();
       await database.close();
       lock?.release();
     },

@@ -4,7 +4,7 @@ import { ROOT, useTree } from "./lib/hooks";
 import { useStore } from "./lib/store";
 import { PageScreen } from "./page/PageScreen";
 import { PublicPage } from "./public/PublicPage";
-import { BootError, FirstRun, FullPageSpinner, InviteScreen, Login, NoWorkspace, Setup } from "./screens/Auth";
+import { BootError, FirstRun, FullPageSpinner, InviteScreen, Login, NoWorkspace, ResetPasswordScreen, Setup } from "./screens/Auth";
 import { createPage, Shell } from "./shell/Shell";
 import { Button, Toasts } from "./ui";
 
@@ -52,12 +52,14 @@ const appRoute = createRoute({ getParentRoute: () => rootRoute, id: "app", compo
 const homeRoute = createRoute({ getParentRoute: () => appRoute, path: "/", component: Home });
 export const pageRoute = createRoute({ getParentRoute: () => appRoute, path: "/p/$pageId", component: PageScreen });
 const inviteRoute = createRoute({ getParentRoute: () => rootRoute, path: "/invite/$token", component: InviteScreen });
+/** The link of a mail, or of `udon reset-password`, to choose a new password. */
+const resetRoute = createRoute({ getParentRoute: () => rootRoute, path: "/reset/$token", component: ResetPasswordScreen });
 
 /** A page read through its public link: no account, no workspace around it. */
 export const publicRoute = createRoute({ getParentRoute: () => rootRoute, path: "/public/$token", component: PublicPage });
 
 export const router = createRouter({
-  routeTree: rootRoute.addChildren([appRoute.addChildren([homeRoute, pageRoute]), inviteRoute, publicRoute]),
+  routeTree: rootRoute.addChildren([appRoute.addChildren([homeRoute, pageRoute]), inviteRoute, resetRoute, publicRoute]),
   defaultPreload: false,
 });
 

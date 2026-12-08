@@ -6,10 +6,10 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { createDatabaseOps, newId, positionBetween, treeChannel, type FileRef, type Op } from "@app/shared";
 import { sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { BackupError, restoreBackup, writeBackup } from "../src/backup";
 import { appliedMigration, holdsData, knownMigrations, migrateTo, NewerDatabaseError, openDatabase, schema, type Db } from "../src/db";
-import { backupCommand, restoreCommand } from "../src/cli";
+import { backupCommand, CommandError, resetPasswordCommand, restoreCommand } from "../src/cli";
 import { loadConfig } from "../src/config";
 import { DataDirInUseError, lockHolderRunning, readLock, takeLock, type LockHandle } from "../src/local";
 import { startServer } from "../src/server";
@@ -401,6 +401,41 @@ describe("the udon command", () => {
     expect((await restored.db.select().from(schema.user)).map((row) => row.email)).toEqual([email]);
     await restored.close();
     expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
+  }, 60_000);
+
+  it("prints a link to choose a new password, through the running server or with the database closed", async () => {
+    const dataDir = path.join(scratch, "reset");
+    mkdirSync(dataDir);
+    const config = configOf(dataDir);
+    const printed = async (address: string) => {
+      const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      try {
+        await resetPasswordCommand(config, address);
+        return String(write.mock.calls.at(-1)?.[0] ?? "").trim();
+      } finally {
+        write.mockRestore();
+      }
+    };
+    const running = await startServer({ ...config, port: 0, databaseUrl: null });
+    const base = `http://localhost:${running.port}`;
+    const post = (url: string, body: unknown) =>
+      fetch(base + url, { method: "POST", headers: { origin: base, "content-type": "application/json" }, body: JSON.stringify(body) });
+    try {
+      expect((await post("/api/auth/sign-up/email", { name: "Léa", email: "lea@example.test", password: "ancien mot de passe" })).status).toBe(200);
+      // The server holds the folder: it makes the link, on the port it listens on.
+      const link = await printed("LEA@example.test");
+      expect(link).toMatch(new RegExp(`^http://localhost:${running.port}/reset/`));
+      const token = decodeURIComponent(link.split("/reset/")[1]!);
+      expect((await post("/api/auth/reset-password", { token, newPassword: "nouveau mot de passe" })).status).toBe(200);
+      expect((await post("/api/auth/sign-in/email", { email: "lea@example.test", password: "nouveau mot de passe" })).status).toBe(200);
+    } finally {
+      await running.close();
+    }
+    // Stopped: the command opens the database itself, and lets go of the folder.
+    expect(await printed("lea@example.test")).toMatch(/\/reset\/\S+$/);
+    expect(existsSync(path.join(dataDir, "udon.lock"))).toBe(false);
+    await expect(resetPasswordCommand(config, "personne@example.test")).rejects.toBeInstanceOf(CommandError);
+    await expect(resetPasswordCommand(config, undefined)).rejects.toThrow(/adresse e-mail/);
   }, 60_000);
 
   it("replaces an embedded database that no longer opens", async () => {

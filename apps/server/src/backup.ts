@@ -62,6 +62,12 @@ interface TableShape {
   columns: Set<string>;
 }
 
+/**
+ * Tables a backup leaves out. The outbox holds mails waiting to leave, links to reset a password among
+ * them: restored elsewhere or later, they would be sent stale, from an instance that never wrote them.
+ */
+const NOT_SAVED = new Set(["outbox"]);
+
 /** The tables of the database as it is, each after those it points to, as its own catalog describes them. */
 async function tablesInOrder(trx: DbTx): Promise<TableShape[]> {
   const { rows: columnRows } = await trx.execute<{ table: string; name: string }>(sql`
@@ -79,6 +85,7 @@ async function tablesInOrder(trx: DbTx): Promise<TableShape[]> {
     where n.nspname = 'public' and c.contype in ('p', 'f')`);
   const shapes = new Map<string, TableShape & { targets: Set<string> }>();
   for (const { table, name } of columnRows) {
+    if (NOT_SAVED.has(table)) continue;
     const shape = shapes.get(table) ?? { name: table, primary: [], selfReferences: [], columns: new Set(), targets: new Set() };
     shape.columns.add(name);
     shapes.set(table, shape);

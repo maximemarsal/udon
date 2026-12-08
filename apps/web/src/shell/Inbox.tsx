@@ -17,11 +17,18 @@ const sentences: Record<Notification["kind"], (parts: Parts) => ReactNode> = {
   reply: (parts) => rich("{actor} a répondu dans {page}", parts),
 };
 
+/** Whether the app was opened from the link of a notification mail (`/?inbox=1`): the inbox opens once, by itself. */
+let openedFromMail = new URLSearchParams(window.location.search).has("inbox");
+
 /** The "Boîte de réception" entry of the sidebar: mentions and replies addressed to the person. */
 export function InboxButton() {
   const { items, unread } = useNotifications();
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => {
+    const fromMail = openedFromMail;
+    openedFromMail = false;
+    return fromMail;
+  });
 
   const follow = (item: Notification) => {
     if (item.readAt === null) markNotificationRead(item.id);

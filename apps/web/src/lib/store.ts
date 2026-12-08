@@ -28,7 +28,7 @@ import {
   type WorkspaceSnapshot,
 } from "@app/shared";
 import { create } from "zustand";
-import { t } from "../i18n";
+import { language, t } from "../i18n";
 import { api, ApiError } from "./api";
 import { closeCollab } from "./collab-state";
 import { createHistory, runKey, type Direction } from "./history";
@@ -54,13 +54,21 @@ interface PendingTx {
   ctx: OpContext;
 }
 
+export interface UserSettings {
+  language: "fr" | "en" | null;
+  emailNotifications: boolean;
+}
+
 export type BootStatus = "loading" | "anonymous" | "setup" | "no-workspace" | "ready" | "error";
 export type LoadStatus = "loading" | "ready" | "missing";
 
 interface State {
   boot: BootStatus;
-  instance: { name: string; setupRequired: boolean };
+  /** `mail`: whether the instance sends mails (forgotten passwords, invitations, notifications). */
+  instance: { name: string; setupRequired: boolean; mail: boolean };
   user: User | null;
+  /** What the person chose for themselves. */
+  settings: UserSettings;
   workspace: WorkspaceInfo | null;
   members: Record<ID, Member>;
   /** Records as last confirmed by the server. */
@@ -80,8 +88,9 @@ interface State {
 
 const initial: State = {
   boot: "loading",
-  instance: { name: APP_NAME, setupRequired: false },
+  instance: { name: APP_NAME, setupRequired: false, mail: false },
   user: null,
+  settings: { language: null, emailNotifications: true },
   workspace: null,
   members: {},
   base: emptyRecords(),
@@ -595,13 +604,16 @@ export async function boot(): Promise<void> {
     // Asked together: who the person is does not depend on what the instance is called.
     const [instance, me] = await Promise.all([
       api<State["instance"]>("GET", "/api/instance"),
-      api<{ user: User; workspaces: WorkspaceInfo[] }>("GET", "/api/me").catch((error) => {
+      api<{ user: User; workspaces: WorkspaceInfo[]; settings: UserSettings }>("GET", "/api/me").catch((error) => {
         if (error instanceof ApiError && error.status === 401) return null;
         throw error;
       }),
     ]);
     set({ instance });
     if (!me) return resetSession("anonymous");
+    set({ settings: me.settings });
+    // Mails are written in the language the interface was last used in.
+    if (me.settings.language !== language) updateSettings({ language }).catch(() => {});
     const workspace = me.workspaces[0];
     if (!workspace) {
       set({ user: me.user, workspace: null, boot: instance.setupRequired ? "setup" : "no-workspace" });
@@ -626,6 +638,18 @@ export function readAsVisitor(): void {
 
 /** The id of the stand-in for someone reading a public page without an account. */
 export const VISITOR_ID = "visitor";
+
+/** Saves a choice of the person: shown at once, put back if the server refuses it. */
+export async function updateSettings(change: Partial<UserSettings>): Promise<void> {
+  const before = get().settings;
+  set({ settings: { ...before, ...change } });
+  try {
+    await api("POST", "/api/me/settings", change);
+  } catch (error) {
+    set({ settings: before });
+    throw error;
+  }
+}
 
 export async function signOut(): Promise<void> {
   await api("POST", "/api/auth/sign-out", {}).catch(() => {});

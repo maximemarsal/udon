@@ -2,6 +2,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSender, type Sender } from "./mail/message";
+import { parseSmtpUrl, type SmtpSettings } from "./mail/smtp";
 import type { S3Settings } from "./storage";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -29,6 +31,28 @@ export interface Config {
   s3: S3Settings | null;
   /** Whether webhooks may call addresses of private networks (a receiver next to the server). */
   webhookPrivateNetworks: boolean;
+  /** How mails leave, or null when none is sent: links are then copied by hand. */
+  mail: MailSettings | null;
+}
+
+export interface MailSettings {
+  /** The server mails go through, or `log` to write them to the console instead (development). */
+  transport: SmtpSettings | "log";
+  from: Sender;
+}
+
+/**
+ * The mail server described by `SMTP_URL` and `SMTP_FROM`. Links in mails need the public address of
+ * the instance: it is never taken from a request, whose Host header anyone may write.
+ */
+function mailSettings(env: NodeJS.ProcessEnv, appUrl: string | null): MailSettings | null {
+  const url = env.SMTP_URL?.trim();
+  if (!url) return null;
+  if (!appUrl) throw new Error("SMTP_URL est défini : APP_URL est nécessaire aussi, pour écrire les liens des e-mails.");
+  const from = env.SMTP_FROM?.trim();
+  if (url === "log") return { transport: "log", from: parseSender(from || `Udon <udon@${new URL(appUrl).hostname || "localhost"}>`) };
+  if (!from) throw new Error("SMTP_URL est défini : SMTP_FROM est nécessaire aussi (exemple : Udon <udon@monentreprise.fr>).");
+  return { transport: parseSmtpUrl(url), from: parseSender(from) };
 }
 
 /** The bucket described by the `S3_*` variables, when `S3_BUCKET` is set. */
@@ -77,17 +101,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   ].filter(Boolean));
   if (!migrationsDir) throw new Error("Migrations folder not found");
 
+  const appUrl = env.APP_URL?.replace(/\/$/, "") || null;
   return {
     // `--port` wins over PORT so that, in development, the API never takes the port a tool reserved for the front end.
     port: Number(argument("--port") ?? env.PORT ?? 3000),
     dataDir,
     databaseUrl: env.DATABASE_URL || null,
-    appUrl: env.APP_URL?.replace(/\/$/, "") || null,
+    appUrl,
     secret,
     migrationsDir,
     webDist: firstExisting([env.WEB_DIST ?? "", path.resolve(here, "../../web/dist"), path.resolve(here, "public")].filter(Boolean)),
     trustProxy: /^(1|true|yes)$/i.test(env.TRUST_PROXY ?? ""),
     s3: s3Settings(env),
     webhookPrivateNetworks: /^(1|true|yes)$/i.test(env.WEBHOOK_PRIVATE_NETWORKS ?? ""),
+    mail: mailSettings(env, appUrl),
   };
 }

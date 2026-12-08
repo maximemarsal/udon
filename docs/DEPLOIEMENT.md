@@ -128,6 +128,54 @@ pnpm install && pnpm build && pnpm start
 
 Faites tourner `pnpm start` par systemd (ou un équivalent) et placez Caddy devant, comme sur un VPS.
 
+## Envoyer des e-mails
+
+Udon n'envoie aucun e-mail tant que `SMTP_URL` n'est pas défini : les invitations se font par lien,
+et un mot de passe oublié se remplace avec `udon reset-password` (plus bas). Pour envoyer les liens
+de mot de passe oublié, les invitations à une adresse et les notifications restées non lues
+(regroupées, au plus une fois chacune, dix minutes après leur arrivée), donnez-lui le serveur SMTP
+de votre messagerie ou d'un service d'envoi, dans le `.env` :
+
+```bash
+APP_URL=https://docs.monentreprise.fr
+SMTP_URL=smtps://identifiant:motdepasse@smtp.exemple.fr:465
+SMTP_FROM=Udon <udon@monentreprise.fr>
+```
+
+`smtps://` chiffre la connexion d'emblée (port 465) ; `smtp://` la chiffre par STARTTLS (port 587),
+et refuse d'envoyer les identifiants à un serveur qui ne le propose pas. Dans l'identifiant et le mot
+de passe, encodez les caractères spéciaux comme dans une URL : `@` devient `%40`, `:` devient `%3A`.
+`APP_URL` est obligatoire : les liens des e-mails ne sont jamais déduits d'une requête, dont
+n'importe qui peut écrire l'en-tête `Host`.
+
+| Service | `SMTP_URL` | Remarques |
+| --- | --- | --- |
+| Brevo | `smtp://identifiant:cle-smtp@smtp-relay.brevo.com:587` | Gratuit jusqu'à 300 e-mails par jour ; clé SMTP dans « SMTP & API ». |
+| Google Workspace, Gmail | `smtps://vous%40domaine.fr:mot-de-passe-application@smtp.gmail.com:465` | Mot de passe d'application (validation en deux étapes activée). |
+| Microsoft 365 | `smtp://vous%40domaine.fr:motdepasse@smtp.office365.com:587` | L'envoi SMTP authentifié doit être autorisé pour la boîte. |
+| OVH (e-mail Pro, MX Plan) | `smtps://vous%40domaine.fr:motdepasse@ssl0.ovh.net:465` | |
+
+Les autres services (Scaleway, Mailjet, Amazon SES, Postmark…) donnent leur adresse SMTP dans leur
+console. `SMTP_FROM` doit être une adresse que le service vous autorise à utiliser ; déclarez aussi
+les enregistrements SPF et DKIM qu'il indique pour votre domaine, sans quoi les e-mails finissent
+dans les indésirables. Après un redémarrage, le menu de l'espace propose à un administrateur
+« Envoyer un e-mail d'essai » : il part aussitôt, et la réponse du serveur SMTP s'affiche telle
+quelle en cas d'échec.
+
+Les e-mails partent en arrière-plan : un serveur SMTP lent ou indisponible ne ralentit rien, et un
+e-mail refusé temporairement est renvoyé (pendant environ une journée). Chaque personne peut
+couper les notifications par e-mail dans le menu de l'espace ; elles sont écrites dans la langue
+où elle utilise Udon.
+
+### Mot de passe oublié, sans e-mail
+
+```bash
+docker compose exec app udon reset-password lea@monentreprise.fr
+```
+
+affiche un lien, valable une heure et une seule fois, à transmettre à la personne (sans Docker :
+`pnpm udon reset-password …`). Les sessions ouvertes avec l'ancien mot de passe sont fermées.
+
 ## Sauvegarder
 
 ```bash

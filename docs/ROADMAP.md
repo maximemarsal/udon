@@ -123,6 +123,21 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 - [x] Tests de bout en bout à deux navigateurs dans l'intégration continue (`e2e/`, `.github/workflows/ci.yml`)
 - [ ] Webhooks : un événement quand le texte d'une page change (il vit dans le document Yjs, hors du journal)
 
+## Phase 5 — Ce qui manque encore face à Notion
+
+- [x] E-mails par le serveur SMTP de l'opérateur : mot de passe oublié, invitations à une adresse,
+      notifications non lues regroupées, e-mail d'essai ; `udon reset-password` sans e-mails
+- [ ] Connexion avec Google, double authentification
+- [ ] Favoris, pages récentes, rétroliens
+- [ ] Export d'une page (Markdown, HTML, PDF) et impression
+- [ ] Modèles de pages et galerie de modèles
+- [ ] Réglages de page : pleine largeur, petit texte, police, verrouillage
+- [ ] Rappels sur les dates
+- [ ] Plusieurs espaces par instance, espaces d'équipe
+- [ ] Vues galerie, liste, timeline, graphiques, formulaires
+- [ ] Sous-éléments et dépendances entre lignes
+- [ ] Automatisations de base
+
 ## Plus tard
 
 Hors-ligne, SSO, applications mobiles et bureau, automatisations, vues supplémentaires

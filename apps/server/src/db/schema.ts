@@ -66,6 +66,17 @@ export const account = pgTable("account", {
   updatedAt: timestamptz("updated_at").notNull().defaultNow(),
 });
 
+/** What someone chose for themselves: the language of the mails they receive, and whether they want notifications by mail. */
+export const userSettings = pgTable("user_settings", {
+  userId: text("user_id")
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  /** The language of the interface they last opened it in: `fr` or `en`. */
+  language: text("language"),
+  emailNotifications: boolean("email_notifications").notNull().default(true),
+  updatedAt: timestamptz("updated_at").notNull().defaultNow(),
+});
+
 export const verification = pgTable("verification", {
   id: text("id").primaryKey(),
   identifier: text("identifier").notNull(),
@@ -122,6 +133,8 @@ export const invites = pgTable("invites", {
   usedAt: timestamptz("used_at"),
   /** For a single-use invitation, the account created with it: nobody else may use it then. */
   claimedBy: text("claimed_by"),
+  /** The address it was sent to, when it was sent by mail. */
+  email: text("email"),
   revokedAt: timestamptz("revoked_at"),
 });
 
@@ -302,9 +315,13 @@ export const notifications = pgTable(
     excerpt: text("excerpt").notNull().default(""),
     createdAt: timestamptz("created_at").notNull().defaultNow(),
     readAt: timestamptz("read_at"),
+    /** When it was sent by mail, or found not to be sent (read meanwhile, mails turned off): it is never looked at again. */
+    emailedAt: timestamptz("emailed_at"),
   },
   (table) => [
     index("notifications_user_idx").on(table.userId, table.createdAt),
+    // The notifications not yet considered for a mail: few, whatever the size of the inboxes.
+    index("notifications_unmailed_idx").on(table.createdAt).where(sql`${table.emailedAt} is null`),
     index("notifications_comment_idx").on(table.commentId),
     index("notifications_page_idx").on(table.pageId),
   ],
@@ -396,4 +413,29 @@ export const webhooks = pgTable(
     disabledAt: timestamptz("disabled_at"),
   },
   (table) => [index("webhooks_workspace_idx").on(table.workspaceId)],
+);
+
+// --- Mail -----------------------------------------------------------------------
+
+/**
+ * Mails waiting to be sent. Each is written here first, then sent by `mail/outbox.ts`, again later
+ * when the server refuses it for a while: a mail server down for an hour loses nothing, a request
+ * never waits for one. A mail sent is deleted, with the link it may carry. Left out of backups.
+ */
+export const outbox = pgTable(
+  "outbox",
+  {
+    id: uuid("id").primaryKey(),
+    recipient: text("recipient").notNull(),
+    subject: text("subject").notNull(),
+    text: text("text").notNull(),
+    html: text("html").notNull(),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+    /** Past this, it is not sent: a link to reset a password works one hour. */
+    expiresAt: timestamptz("expires_at").notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamptz("next_attempt_at").notNull().defaultNow(),
+    lastError: text("last_error"),
+  },
+  (table) => [index("outbox_next_attempt_idx").on(table.nextAttemptAt)],
 );

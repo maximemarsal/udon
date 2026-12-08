@@ -23,7 +23,10 @@ pas de fonctions verrouillées.
 - **À plusieurs, en direct** : texte et cellules synchronisés, curseurs nommés, commentaires avec mentions,
   notifications
 - **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
-- **Comptes** : e-mail + mot de passe, création de l'espace au premier lancement, invitations par lien
+- **Comptes** : e-mail + mot de passe, mot de passe oublié, création de l'espace au premier lancement,
+  invitations par lien ou par e-mail
+- **E-mails** (optionnels, par le serveur SMTP de votre choix) : mot de passe oublié, invitations,
+  notifications restées non lues regroupées en un message
 - **Import depuis Notion** : l'export « Markdown & CSV » d'un espace ou d'une page, en une fois ; pages,
   bases avec le type de chaque colonne (sélections, dates, nombres, cases, relations, fichiers…), images,
   pièces jointes et liens entre pages
@@ -95,6 +98,8 @@ Tous sont optionnels.
 | `TRUST_PROXY`  | `true` derrière un proxy qui renseigne `X-Forwarded-For`.         | désactivé             |
 | `S3_BUCKET`    | Bucket S3 (AWS, Scaleway, OVH, MinIO, R2…) pour les fichiers envoyés. | disque (`DATA_DIR`)   |
 | `WEBHOOK_PRIVATE_NETWORKS` | `true` pour autoriser les webhooks vers le réseau local (n8n sur la même machine…). | refusé |
+| `SMTP_URL`     | Serveur d'envoi des e-mails, par exemple `smtps://identifiant:motdepasse@smtp.exemple.fr:465`. | aucun e-mail |
+| `SMTP_FROM`    | Expéditeur des e-mails, par exemple `Udon <udon@monentreprise.fr>`. | — |
 
 Avec `S3_BUCKET`, renseignez aussi `S3_ACCESS_KEY_ID` et `S3_SECRET_ACCESS_KEY`, et selon le service
 `S3_REGION` (`us-east-1` par défaut), `S3_ENDPOINT` (hors AWS, par exemple `https://s3.fr-par.scw.cloud`),
@@ -103,6 +108,12 @@ par le serveur, qui vérifie les droits. La clé a besoin de `s3:GetObject`, `s3
 `s3:DeleteObject` et `s3:ListBucket` (sans ce dernier, S3 répond « refusé » au lieu de « absent » pour un
 fichier qui manque). Les fichiers déjà envoyés sur le disque ne sont pas déplacés :
 copiez le dossier `DATA_DIR/files` dans le bucket, sous le préfixe, avant de basculer.
+
+Avec `SMTP_URL`, Udon envoie les liens de mot de passe oublié, les invitations à une adresse et
+les notifications restées non lues ; `APP_URL` est alors nécessaire. Sans lui, rien ne change : les
+invitations se font par lien, et `udon reset-password <e-mail>` donne un lien pour choisir un
+nouveau mot de passe. Les réglages des services courants sont dans
+[docs/DEPLOIEMENT.md](docs/DEPLOIEMENT.md#envoyer-des-e-mails).
 
 Derrière un proxy (Caddy, Nginx, Traefik), laissez passer les WebSockets sur `/api/sync`
 et `/api/collab`.

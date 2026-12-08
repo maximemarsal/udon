@@ -383,6 +383,31 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 - Le texte tapé dans l'éditeur ne passe pas par le journal (il vit dans le document Yjs) : il ne produit pas
   d'événement de webhook.
 
+## E-mails
+
+- Optionnels (`SMTP_URL`, `SMTP_FROM`, et `APP_URL` obligatoire : un lien n'est jamais écrit d'après
+  l'en-tête `Host` d'une requête, que n'importe qui choisit). Le client SMTP est écrit à la main
+  (`mail/smtp.ts`, deux cents lignes) plutôt qu'avec une dépendance, comme la signature S3 : TLS d'emblée
+  (`smtps://`) ou STARTTLS, identification PLAIN ou LOGIN, jamais d'identifiants sur une connexion
+  restée en clair, rien de ce qui a été lu avant le chiffrement n'est gardé. Les adresses sont vérifiées
+  avant d'entrer dans une commande ; le message (`mail/message.ts`) est en base64, en-têtes encodés
+  selon la RFC 2047, en texte et en HTML.
+- Une requête n'envoie rien elle-même : elle écrit l'e-mail dans `outbox`, que `mail/outbox.ts` vide
+  en arrière-plan, un à la fois. Un refus temporaire (4xx, réseau) est retenté après 1, 2, 4… minutes,
+  quatre heures au plus, douze fois ; un refus définitif (5xx) et un e-mail passé sa date (un lien de
+  mot de passe vaut une heure) sont abandonnés. Un e-mail envoyé est effacé, avec le lien qu'il porte.
+  `outbox` n'entre pas dans les sauvegardes : restaurés ailleurs, ces e-mails partiraient périmés.
+- Mot de passe oublié : le jeton est celui de Better Auth (`/api/auth/request-password-reset`, une
+  heure, un usage, sessions fermées ensuite) ; trois e-mails par heure et par compte au plus, en plus
+  de la limite par adresse IP de Better Auth, et la même réponse qu'un compte existe ou non. Sans
+  e-mails, `udon reset-password` crée le même jeton (par le serveur en marche, comme `udon backup`).
+- Notifications : une notification encore non lue dix minutes après son arrivée part par e-mail,
+  regroupée avec les autres de la même personne et du même espace, si elle n'a pas coupé ces e-mails
+  et peut encore lire la page. Chaque notification n'est examinée qu'une fois (`emailed_at`, avec un
+  index partiel sur celles qui ne le sont pas), envoyée ou non ; au-delà de trois jours, elle ne part
+  plus. Les e-mails sont écrits dans la langue de l'interface de leur destinataire, que le client
+  enregistre à chaque démarrage (`user_settings`) ; une invitation, dans celle de qui invite.
+
 ## Import depuis Notion
 
 - L'export « Markdown & CSV » arrive comme corps de la requête, écrit sur disque au fil de l'eau (1 Go au

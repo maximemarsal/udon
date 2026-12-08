@@ -25,6 +25,8 @@ const authMessages: Record<string, string> = {
   USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL: t("Un compte existe déjà avec cette adresse e-mail."),
   PASSWORD_TOO_SHORT: t("Le mot de passe doit contenir au moins 8 caractères."),
   INVALID_EMAIL: t("Cette adresse e-mail n'est pas valide."),
+  INVALID_TOKEN: t("Ce lien a expiré ou a déjà servi. Demandez-en un nouveau."),
+  PASSWORD_TOO_LONG: t("Ce mot de passe est trop long."),
 };
 
 export async function api<T>(
@@ -56,7 +58,12 @@ export async function api<T>(
   if (!response.ok) {
     const payload = (data ?? {}) as { error?: string; message?: string; code?: string };
     const message =
-      (payload.code && authMessages[payload.code]) || (payload.error && translateRemote(payload.error)) || payload.message || t("Erreur {status}", { status: response.status });
+      (payload.code && authMessages[payload.code]) ||
+      (payload.error && translateRemote(payload.error)) ||
+      // The sign-in limits answer in English, without a code.
+      (response.status === 429 ? t("Trop de tentatives. Réessayez dans une minute.") : null) ||
+      payload.message ||
+      t("Erreur {status}", { status: response.status });
     throw new ApiError(response.status, message, payload.code);
   }
   return data as T;
