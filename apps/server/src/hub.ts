@@ -46,6 +46,12 @@ export class Hub {
   private editing = new Map<string, Map<Subscriber, EditedCell>>();
   /** Channels whose list of edits is waiting to go out. */
   private focusDue = new Set<string>();
+  private publishListeners: ((workspaceIds: ReadonlySet<ID>) => void)[] = [];
+
+  /** Called after each publication with the workspaces it touched: webhooks follow the journal from there. */
+  onPublish(listener: (workspaceIds: ReadonlySet<ID>) => void): void {
+    this.publishListeners.push(listener);
+  }
 
   subscribe(channel: string, subscriber: Subscriber, workspaceId: ID): void {
     let set = this.channels.get(channel);
@@ -126,6 +132,10 @@ export class Hub {
   }
 
   publish(changes: Change[], visible?: Visibility): void {
+    if (changes.length > 0) {
+      const workspaceIds = new Set(changes.map((change) => change.workspaceId));
+      for (const listener of this.publishListeners) listener(workspaceIds);
+    }
     const byChannel = new Map<string, Change[]>();
     for (const change of changes) {
       const list = byChannel.get(change.channel);

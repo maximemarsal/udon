@@ -22,6 +22,7 @@ import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
 import type { Hub } from "./hub";
 import { registerLocalRoutes } from "./local";
+import type { Webhooks } from "./webhooks";
 import { canRead, findPublicPage, isAdmin, memberRole, pageAccess } from "./permissions";
 import {
   databaseRows,
@@ -47,6 +48,8 @@ export interface Deps {
   files: FileStore;
   /** The token of the running server's lock, for the `udon` command; `null` when it takes none. */
   localToken?: () => string | null;
+  /** Sends the journal to the workspaces' webhooks. */
+  webhooks: Webhooks;
 }
 
 const uuid = z.uuid();
@@ -116,7 +119,7 @@ export function createApp(deps: Deps): Hono {
   const app = new Hono();
 
   app.onError((error, c) => {
-    if (error instanceof ApiError) return c.json({ error: error.message }, error.status);
+    if (error instanceof ApiError) return c.json({ error: error.message, ...("field" in error ? { field: error.field } : {}) }, error.status);
     console.error(error);
     return c.json({ error: "Erreur interne." }, 500);
   });

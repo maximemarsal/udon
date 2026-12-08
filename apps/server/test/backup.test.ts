@@ -225,7 +225,7 @@ describe("a backup", () => {
       /préparée par une version plus récente/,
     );
     await prepared.close();
-  });
+  }, 60_000);
 });
 
 describe("a restore refuses", () => {

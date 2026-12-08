@@ -1,15 +1,20 @@
 import type { Hono } from "hono";
 import type { Deps } from "../app";
+import { registerApiRoutes } from "./api";
 import { registerCommentRoutes } from "./comments";
 import { registerDuplicateRoutes } from "./duplicate";
 import { registerFileRoutes } from "./files";
 import { registerHistoryRoutes } from "./history";
+import { registerIntegrationRoutes } from "./integrations";
 import { registerNotificationRoutes } from "./notifications";
 import { registerPreviewRoutes } from "./preview";
 import { registerSearchRoutes } from "./search";
 import { registerSyncedRoutes } from "./synced";
 
-/** Routes of the features built on top of the core: files, search, comments, notifications, history, copies, link previews, synced blocks. */
+/**
+ * Routes of the features built on top of the core: files, search, comments, notifications, history,
+ * copies, link previews, synced blocks, and for other programs the REST API, its keys and webhooks.
+ */
 export function registerFeatures(app: Hono, deps: Deps): void {
   registerFileRoutes(app, deps);
   registerSearchRoutes(app, deps);
@@ -19,4 +24,6 @@ export function registerFeatures(app: Hono, deps: Deps): void {
   registerDuplicateRoutes(app, deps);
   registerPreviewRoutes(app, deps);
   registerSyncedRoutes(app, deps);
+  registerIntegrationRoutes(app, deps);
+  registerApiRoutes(app, deps);
 }

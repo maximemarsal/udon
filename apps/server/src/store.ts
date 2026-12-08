@@ -503,6 +503,7 @@ async function commit(
   opsOf: (trx: DbTx) => Promise<Op[]>,
   system: boolean,
   unseenBy?: ID,
+  finish?: (trx: DbTx, after: Records) => Promise<void>,
 ): Promise<{ seq: number; changes: Change[] }> {
   const { workspaceId, txId } = target;
   const ctx: OpContext = { workspaceId, userId, now: new Date().toISOString() };
@@ -545,6 +546,7 @@ async function commit(
     // live is past the mark and is not made to load everything again when it reconnects.
     if (scope || system) await markAccessChanged(trx, workspaceId);
     const changes = await persistDiff(trx, before, after, { workspaceId, txId, actorId: userId });
+    await finish?.(trx, after);
 
     const readable = visibleTo((id) => after.pages[id] ?? chains.get(id));
     const visible: Visibility = (change, subscriber) => subscriber.userId !== unseenBy && readable(change, subscriber);
@@ -560,9 +562,18 @@ async function commit(
   return { seq: published.changes.at(-1)?.seq ?? 0, changes: published.changes };
 }
 
-/** Applies a client transaction, provided its author may write everything it touches. */
-export function executeTx(db: Db, hub: Hub, userId: ID, tx: Tx): Promise<{ seq: number; changes: Change[] }> {
-  return commit(db, hub, userId, tx, async () => tx.ops, false);
+/**
+ * Applies a client transaction, provided its author may write everything it touches. `finish` runs
+ * in the same transaction once the records are stored, for what hangs off them (the body of a new page).
+ */
+export function executeTx(
+  db: Db,
+  hub: Hub,
+  userId: ID,
+  tx: Tx,
+  finish?: (trx: DbTx, after: Records) => Promise<void>,
+): Promise<{ seq: number; changes: Change[] }> {
+  return commit(db, hub, userId, tx, async () => tx.ops, false, undefined, finish);
 }
 
 /** Records the server builds by itself, as the records it read and what they become. */
@@ -694,7 +705,7 @@ export async function accessChangedSince(db: Db, workspaceIds: ID[], since: numb
  * Where the journal of a workspace stands: its last entry, the last one purged if none is left, or
  * the last change of access if more recent: a tab that loads its data now is past all of them.
  */
-async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
+export async function currentSeq(db: Db, workspaceId: ID): Promise<number> {
   const [row] = await db
     .select({
       seq: sql<number>`greatest(${workspaces.journalFloor}, ${workspaces.accessSeq}, coalesce((select max(${changes.seq}) from ${changes} where ${changes.workspaceId} = ${workspaceId}), 0))`.mapWith(Number),
@@ -884,6 +895,17 @@ function toChange(row: typeof changes.$inferSelect): Change {
   // The journal holds what `persistDiff` wrote: an entity name, and a record of that entity or nothing.
   const entry = { channel: row.channel, id: row.entityId, entity: row.entity, op: row.op, record: row.record } as Entry;
   return numbered(entry, row.seq, row);
+}
+
+/** Entries of the journal of a workspace after `since`, oldest first, at most `limit`. */
+export async function journalAfter(db: Db, workspaceId: ID, since: number, limit: number): Promise<Change[]> {
+  const rows = await db
+    .select()
+    .from(changes)
+    .where(and(eq(changes.workspaceId, workspaceId), gt(changes.seq, since)))
+    .orderBy(asc(changes.seq))
+    .limit(limit);
+  return rows.map(toChange);
 }
 
 async function journalOfTx(trx: DbTx, workspaceId: ID, txId: string): Promise<Change[]> {

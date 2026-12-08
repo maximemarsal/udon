@@ -27,6 +27,8 @@ export interface Config {
   trustProxy: boolean;
   /** An S3-compatible bucket for uploaded files, or null to keep them in `DATA_DIR/files`. */
   s3: S3Settings | null;
+  /** Whether webhooks may call addresses of private networks (a receiver next to the server). */
+  webhookPrivateNetworks: boolean;
 }
 
 /** The bucket described by the `S3_*` variables, when `S3_BUCKET` is set. */
@@ -86,5 +88,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webDist: firstExisting([env.WEB_DIST ?? "", path.resolve(here, "../../web/dist"), path.resolve(here, "public")].filter(Boolean)),
     trustProxy: /^(1|true|yes)$/i.test(env.TRUST_PROXY ?? ""),
     s3: s3Settings(env),
+    webhookPrivateNetworks: /^(1|true|yes)$/i.test(env.WEBHOOK_PRIVATE_NETWORKS ?? ""),
   };
 }

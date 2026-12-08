@@ -331,6 +331,30 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   l'original.
   Avec `{ as: "row" }`, un modèle de ligne devient une ligne : même titre, placée en fin de base, numérotée.
 
+## API et webhooks
+
+- API REST sous `/api/v1` (`features/api.ts`), une sous-application Hono à part : elle n'accepte qu'une clé
+  dans `Authorization: Bearer`, jamais le cookie de session, et n'a donc pas besoin de la protection contre
+  les requêtes d'autres sites. Une clé (`udon_` + 32 octets aléatoires) n'est gardée que par son empreinte
+  SHA-256. Elle agit au nom de son créateur, avec son rôle et ses accès du moment, relus à chaque requête.
+  600 requêtes par minute et par clé, comptées en mémoire.
+- Les écritures passent par les mêmes opérations que l'interface (`executeTx`) : mêmes contrôles de droits,
+  même journal, mêmes notifications aux onglets ouverts. Le contenu donné en Markdown est converti en blocs
+  (`@app/shared/markdown`, avec le lexer de `marked`) puis en document Yjs selon la convention de
+  y-prosemirror (`@app/shared/ydoc`) ; à la création, il est écrit dans la même transaction que la page.
+  Remplacer le contenu d'une page passe par une connexion directe au document collaboratif, pour que ceux
+  qui l'ont ouverte le voient, après avoir gardé l'ancien contenu comme version.
+- Webhooks (`webhooks.ts`) : chacun avance un curseur dans le journal des changements (`delivered_seq`),
+  donc rien n'est perdu ni envoyé dans le désordre, même après un redémarrage. Une publication du hub
+  réveille les webhooks de l'espace ; un balayage toutes les 30 s reprend ceux qui attendent un réessai.
+  Un webhook n'a qu'un envoi en cours à la fois. Les changements envoyés sont filtrés comme ceux qu'un
+  onglet de son créateur recevrait. Délai entre deux essais : 30 s doublées à chaque échec, 6 h au plus ;
+  arrêt après 18 échecs (environ deux jours). Envoi par `postJson` (`features/outbound.ts`) : adresses
+  privées refusées sauf `WEBHOOK_PRIVATE_NETWORKS`, adresse résolue une fois puis utilisée telle quelle
+  (pas de changement d'adresse entre la vérification et l'envoi), redirections non suivies, 10 s au plus.
+- Le texte tapé dans l'éditeur ne passe pas par le journal (il vit dans le document Yjs) : il ne produit pas
+  d'événement de webhook.
+
 ## Base de données et déploiement
 
 - Sans `DATABASE_URL` : Postgres embarqué (PGlite) dans `./data`. Pour le développement et les essais.

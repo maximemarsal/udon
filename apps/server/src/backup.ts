@@ -134,13 +134,18 @@ export async function writeBackup(db: Db, files: FileStore | null, out: Writable
         }
       }
 
+      // The database may be behind this code: backed up before an upgrade, it has not met the newest
+      // migrations yet. Only what it holds is written, and read back at its own migration.
+      const present = await existingColumns(trx as unknown as DbTx);
       for (const { name, table, selfReferences } of tablesInOrder()) {
+        const columns = present.get(name);
+        if (!columns) continue;
         await writer.write({ table: name });
         // A row pointing at another of its table comes after those that point nowhere else: replies
         // after the comment that opens their thread, which points at itself. Threads are one level deep.
         const keys = getTableConfig(table).primaryKeys.flatMap((key) => key.columns.map((column) => column.name));
-        const primary = keys.length > 0 ? keys : Object.values(getTableColumns(table)).filter((column) => column.primary).map((column) => column.name);
-        const parentsFirst = selfReferences.map((column) =>
+        const primary = (keys.length > 0 ? keys : Object.values(getTableColumns(table)).filter((column) => column.primary).map((column) => column.name)).filter((column) => columns.has(column));
+        const parentsFirst = selfReferences.filter((column) => columns.has(column)).map((column) =>
           primary.length === 1 ? sql`coalesce(${quoted(column)} <> ${quoted(primary[0]!)}, false)` : sql`${quoted(column)} is not null`,
         );
         const order = [...parentsFirst, ...primary.map((column) => sql`${quoted(column)}`)];
@@ -306,6 +311,15 @@ function sqlState(error: unknown): string | undefined {
     if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
   }
   return undefined;
+}
+
+/** The tables of the database as it is, with their columns. */
+async function existingColumns(trx: DbTx): Promise<Map<string, Set<string>>> {
+  const { rows } = await trx.execute<{ table: string; name: string }>(sql`
+    select table_name as table, column_name as name from information_schema.columns where table_schema = 'public'`);
+  const tables = new Map<string, Set<string>>();
+  for (const { table, name } of rows) tables.set(table, (tables.get(table) ?? new Set()).add(name));
+  return tables;
 }
 
 /** The columns of a table a row can be given: a computed column is computed again. */

@@ -32,6 +32,7 @@ import {
   Table2,
   Trash2,
   UserPlus,
+  Webhook,
   X,
 } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
@@ -48,6 +49,7 @@ import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
 import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
 import { InboxButton } from "./Inbox";
+import { IntegrationsDialog } from "./IntegrationsDialog";
 import { MembersDialog } from "./MembersDialog";
 import { SearchButton, SearchDialog, trackVisit } from "./SearchDialog";
 
@@ -139,6 +141,7 @@ function Sidebar() {
   const roots = useChildPages(ROOT);
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
   const [membersOpen, setMembersOpen] = useState(false);
+  const [integrationsOpen, setIntegrationsOpen] = useState(false);
   const [movingId, setMovingId] = useState<ID | null>(null);
   const [draggedId, setDraggedId] = useState<ID | null>(null);
   // Pages at the top level are the members' to create; what happens to a page depends on that page.
@@ -240,6 +243,11 @@ function Sidebar() {
               <DropdownMenu.Item className={menuItem} onSelect={() => setMembersOpen(true)}>
                 <UserPlus className="size-4 text-muted" /> {t("Membres et invitations")}
               </DropdownMenu.Item>
+              {(workspace.role === "owner" || workspace.role === "admin") && (
+                <DropdownMenu.Item className={menuItem} onSelect={() => setIntegrationsOpen(true)}>
+                  <Webhook className="size-4 text-muted" /> {t("API et webhooks")}
+                </DropdownMenu.Item>
+              )}
               <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger className={cx(menuItem, "data-[state=open]:bg-hover")}>
                   <Languages className="size-4 text-muted" /> <span className="flex-1">{t("Langue")}</span>
@@ -327,6 +335,7 @@ function Sidebar() {
         </div>
       </nav>
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
+      {(workspace.role === "owner" || workspace.role === "admin") && <IntegrationsDialog open={integrationsOpen} onOpenChange={setIntegrationsOpen} />}
       {moving && (
         <MoveDialog
           page={moving}

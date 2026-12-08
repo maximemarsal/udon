@@ -331,3 +331,64 @@ export const changes = pgTable(
     index("changes_tx_idx").on(table.txId),
   ],
 );
+
+// --- Integrations -------------------------------------------------------------
+
+/**
+ * Keys of the REST API (`/api/v1`). A key acts as the person who created it, in one workspace, with
+ * the access that person has there at the time of each request. Only its hash is kept: the key
+ * itself is shown once, when it is created.
+ */
+export const apiKeys = pgTable(
+  "api_keys",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    /** The start of the key, to recognise it in a list. */
+    prefix: text("prefix").notNull(),
+    /** SHA-256 of the key, in hexadecimal. */
+    hash: text("hash").notNull().unique(),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+    lastUsedAt: timestamptz("last_used_at"),
+  },
+  (table) => [index("api_keys_workspace_idx").on(table.workspaceId)],
+);
+
+/**
+ * Addresses told of every change of a workspace that their creator may see. Each follows the
+ * journal with its own cursor (`deliveredSeq`): what was not delivered is sent again, in order,
+ * after a failure or a restart.
+ */
+export const webhooks = pgTable(
+  "webhooks",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    createdBy: text("created_by")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    url: text("url").notNull(),
+    /** Signs each delivery (HMAC-SHA256), so the receiver knows it comes from here. */
+    secret: text("secret").notNull(),
+    createdAt: timestamptz("created_at").notNull().defaultNow(),
+    /** The last journal entry delivered, or skipped as not visible to the creator. */
+    deliveredSeq: bigint("delivered_seq", { mode: "number" }).notNull(),
+    /** Failed attempts in a row since the last success. */
+    failures: integer("failures").notNull().default(0),
+    nextAttemptAt: timestamptz("next_attempt_at"),
+    lastAttemptAt: timestamptz("last_attempt_at"),
+    lastStatus: integer("last_status"),
+    lastError: text("last_error"),
+    /** Set after too many failures, or by hand: nothing is sent until it is enabled again. */
+    disabledAt: timestamptz("disabled_at"),
+  },
+  (table) => [index("webhooks_workspace_idx").on(table.workspaceId)],
+);

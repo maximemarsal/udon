@@ -18,6 +18,7 @@ import { assertDataDirFree, writeLock } from "./local";
 import { diskStore, s3Store, type S3Settings } from "./storage";
 import { JOURNAL_RETENTION_MS, purgeJournal } from "./store";
 import { attachSync } from "./sync";
+import { createWebhooks } from "./webhooks";
 
 export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "secret" | "migrationsDir" | "webDist"> & {
   /** `null` keeps the embedded database in memory. */
@@ -26,6 +27,8 @@ export type ServerOptions = Pick<Config, "port" | "databaseUrl" | "appUrl" | "se
   trustProxy?: boolean;
   /** A bucket for uploaded files; by default they go to `dataDir/files` (a temporary folder without one). */
   s3?: S3Settings | null;
+  /** Whether webhooks may call addresses of private networks. Off by default. */
+  webhookPrivateNetworks?: boolean;
 };
 
 function toHeaders(request: IncomingMessage): Headers {
@@ -70,8 +73,9 @@ export async function startServer(options: ServerOptions) {
   const hub = new Hub();
   const collab = createCollab({ db, auth, hub });
   const files = options.s3 ? s3Store(options.s3) : diskStore(path.join(options.dataDir ?? path.join(os.tmpdir(), "udon-files"), "files"));
+  const webhooks = createWebhooks({ db, hub, privateNetworks: options.webhookPrivateNetworks ?? false });
   let lock: ReturnType<typeof writeLock> | null = null;
-  const app = createApp({ db, auth, hub, collab, files, config: options, localToken: () => lock?.token ?? null });
+  const app = createApp({ db, auth, hub, collab, files, webhooks, config: options, localToken: () => lock?.token ?? null });
 
   const syncWss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
   const collabWss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -137,6 +141,7 @@ export async function startServer(options: ServerOptions) {
     databaseKind: database.kind,
     /** Where uploaded files are kept. */
     files,
+    webhooks,
     async close() {
       clearTimeout(firstPurge);
       clearInterval(purges);
@@ -150,6 +155,7 @@ export async function startServer(options: ServerOptions) {
       for (const ws of syncWss.clients) ws.terminate();
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));
+      await webhooks.close();
       await database.close();
       lock?.release();
     },

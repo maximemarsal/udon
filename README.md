@@ -24,6 +24,8 @@ pas de fonctions verrouillées.
   notifications
 - **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
 - **Comptes** : e-mail + mot de passe, création de l'espace au premier lancement, invitations par lien
+- **API et webhooks** : API REST avec clés, valeurs des bases lues et écrites par nom, contenu en Markdown ;
+  webhooks signés, dans l'ordre, retentés sans perte (voir [docs/API.md](docs/API.md))
 - **Langues** : interface en français et en anglais, dates et nombres au format de la langue
 
 ## Lancer en local
@@ -89,6 +91,7 @@ Tous sont optionnels.
 | `APP_SECRET`   | Secret de session. Sans lui, il est généré dans `DATA_DIR/secret`. | généré                |
 | `TRUST_PROXY`  | `true` derrière un proxy qui renseigne `X-Forwarded-For`.         | désactivé             |
 | `S3_BUCKET`    | Bucket S3 (AWS, Scaleway, OVH, MinIO, R2…) pour les fichiers envoyés. | disque (`DATA_DIR`)   |
+| `WEBHOOK_PRIVATE_NETWORKS` | `true` pour autoriser les webhooks vers le réseau local (n8n sur la même machine…). | refusé |
 
 Avec `S3_BUCKET`, renseignez aussi `S3_ACCESS_KEY_ID` et `S3_SECRET_ACCESS_KEY`, et selon le service
 `S3_REGION` (`us-east-1` par défaut), `S3_ENDPOINT` (hors AWS, par exemple `https://s3.fr-par.scw.cloud`),

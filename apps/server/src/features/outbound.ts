@@ -150,3 +150,79 @@ export function fetchPublic(address: string, options: FetchOptions, redirects = 
     request.on("error", () => resolve(null));
   });
 }
+
+export interface Posted {
+  status: number;
+}
+
+/** Why a delivery got no answer. Kept as a word the interface translates. */
+export type PostFailure = "invalid" | "private" | "timeout" | "dns" | "refused" | "network";
+
+export class PostError extends Error {
+  constructor(readonly reason: PostFailure) {
+    super(reason);
+  }
+}
+
+/**
+ * Sends a JSON body to an address and reports the status of the answer, whose body is read and
+ * dropped. Redirects are not followed: the receiver answers where it was told to be. Only the public
+ * internet is reached, unless `privateNetworks` is set by the operator (a receiver on the same network).
+ * Rejects with a `PostError` saying why nothing came back.
+ */
+export function postJson(
+  address: string,
+  body: string,
+  options: { headers: Record<string, string>; timeoutMs: number; privateNetworks: boolean },
+): Promise<Posted> {
+  return new Promise<Posted>((resolve, reject) => {
+    let url: URL;
+    try {
+      url = new URL(address);
+    } catch {
+      return reject(new PostError("invalid"));
+    }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) return reject(new PostError("invalid"));
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    if (!options.privateNetworks && isIP(host) && !isPublicAddress(host)) return reject(new PostError("private"));
+    const client = url.protocol === "https:" ? https : http;
+    let settled = false;
+    const finish = (error: PostError | null, status = 0) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (error) reject(error);
+      else resolve({ status });
+    };
+    const request = client.request(
+      url,
+      {
+        method: "POST",
+        ...(options.privateNetworks ? {} : { lookup: publicLookup }),
+        timeout: options.timeoutMs,
+        headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(body)), ...options.headers },
+      },
+      (response) => {
+        const status = response.statusCode ?? 0;
+        // What the receiver says is not kept: only whether it took the delivery.
+        response.resume();
+        response.on("end", () => finish(null, status));
+        response.on("error", () => finish(null, status));
+      },
+    );
+    const deadline = setTimeout(() => {
+      request.destroy();
+      finish(new PostError("timeout"));
+    }, options.timeoutMs);
+    request.on("timeout", () => {
+      finish(new PostError("timeout"));
+      request.destroy();
+    });
+    request.on("error", (error: NodeJS.ErrnoException) => {
+      const reason: PostFailure =
+        error.code === "EPRIVATE" ? "private" : error.code === "ENOTFOUND" || error.code === "EAI_AGAIN" ? "dns" : error.code === "ECONNREFUSED" ? "refused" : "network";
+      finish(new PostError(reason));
+    });
+    request.end(body);
+  });
+}
