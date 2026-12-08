@@ -126,4 +126,5 @@ deux utilisateurs. Pour les jouer sur un Postgres réel, définissez `TEST_DATAB
 
 ## Licence
 
-AGPL-3.0. Tout le code est sous cette licence, sans exception ni édition « entreprise ».
+[AGPL-3.0](LICENSE). Tout le code est sous cette licence, sans exception ni édition « entreprise ». Si vous
+proposez Udon modifié à d'autres personnes sur un réseau, vous leur devez aussi le code de vos modifications.

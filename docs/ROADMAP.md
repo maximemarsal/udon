@@ -111,12 +111,17 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 
 ## Phase 4 — Déploiement et ouverture
 
-- [ ] Image Docker testée, modèle Railway, guide Coolify et VPS
-- [ ] Sauvegarde et restauration en une commande, mises à jour sans perte
-- [ ] Import de l'export Notion (ZIP Markdown + CSV)
-- [ ] API REST, clés d'API, webhooks
-- [ ] Nom définitif, licence AGPL-3.0, guide de contribution
-- [ ] Tests de bout en bout à deux navigateurs dans l'intégration continue
+- [ ] Image Docker testée, modèle Railway, guide Coolify et VPS — guides VPS (Caddy, Nginx), Coolify et
+      Railway écrits, `railway.json` prêt ; reste à construire l'image sur une machine qui a Docker et à
+      publier le modèle depuis un compte Railway
+- [x] Sauvegarde et restauration en une commande (`udon backup`, `udon restore`), copie automatique avant
+      chaque mise à jour du schéma, refus de démarrer sur une base plus récente
+- [x] Import de l'export Notion (ZIP Markdown + CSV) : pages, bases avec types déduits, relations, images
+      et pièces jointes, liens entre pages, archives en plusieurs parties
+- [x] API REST, clés d'API, webhooks signés et retentés sans perte ([docs/API.md](API.md))
+- [x] Nom définitif (Udon), licence AGPL-3.0 (`LICENSE`), guide de contribution
+- [x] Tests de bout en bout à deux navigateurs dans l'intégration continue (`e2e/`, `.github/workflows/ci.yml`)
+- [ ] Webhooks : un événement quand le texte d'une page change (il vit dans le document Yjs, hors du journal)
 
 ## Plus tard
 

@@ -5,3 +5,8 @@ data
 *.log
 .DS_Store
 .claude/
+
+# End-to-end runs
+e2e/.data
+e2e/test-results
+e2e/playwright-report

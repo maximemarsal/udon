@@ -288,7 +288,7 @@ function Sidebar() {
         <InboxButton />
       </div>
 
-      <nav className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+      <nav aria-label={t("Pages")} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
           <span className="text-xs font-medium text-faint">{t("Pages")}</span>
           {canCreate && (

@@ -375,6 +375,17 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   webhooks) : pages, propriétés et lignes d'abord, relations ensuite, puis les corps des pages et les
   fichiers. Un échec n'en laisse rien, fichiers déjà stockés compris.
 
+## Tests
+
+- Paquet partagé et client : Vitest, sans navigateur (le schéma réel de l'éditeur est construit avec
+  `getSchema`). Serveur : Vitest contre un vrai serveur démarré sur un port libre, sur la base embarquée,
+  ou sur Postgres avec `TEST_DATABASE_URL` (une base vide par fichier).
+- De bout en bout (`e2e/`, Playwright) : l'application construite, servie comme en production sur une base
+  vierge, et deux personnes dans deux contextes de navigateur (deux sessions) : texte écrit à deux,
+  lignes de base, corbeille, import Notion. Les tests se suivent dans un même espace.
+- Intégration continue (`.github/workflows/ci.yml`) : types, tests sur la base embarquée, tests du serveur
+  sur Postgres 16, puis les tests de bout en bout avec Chromium.
+
 ## Base de données et déploiement
 
 - Sans `DATABASE_URL` : Postgres embarqué (PGlite) dans `./data`. Pour le développement et les essais.

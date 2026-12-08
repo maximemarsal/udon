@@ -13,7 +13,8 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
-RUN pnpm install --frozen-lockfile
+COPY e2e/package.json e2e/
+RUN pnpm install --frozen-lockfile --filter "!@app/e2e"
 COPY packages packages
 COPY apps apps
 RUN pnpm build
@@ -25,10 +26,13 @@ COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
+COPY e2e/package.json e2e/
 RUN pnpm install --frozen-lockfile --prod --filter @app/server... && pnpm store prune
 COPY --from=build /repo/apps/server/dist apps/server/dist
 COPY --from=build /repo/apps/server/drizzle apps/server/drizzle
 COPY --from=build /repo/apps/web/dist apps/web/dist
+COPY LICENSE ./
+LABEL org.opencontainers.image.title="Udon" org.opencontainers.image.licenses="AGPL-3.0-only"
 # `udon backup`, `udon restore`: the same program, from `docker exec` or `docker run`.
 RUN printf '#!/bin/sh\nexec node /app/apps/server/dist/index.js "$@"\n' > /usr/local/bin/udon && chmod +x /usr/local/bin/udon \
   && mkdir -p /data && chown node:node /data

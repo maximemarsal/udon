@@ -34,8 +34,10 @@ pnpm test:e2e
 
 - Les tests du serveur tournent sur la base embarquée. Pour les jouer sur un vrai Postgres, définissez
   `TEST_DATABASE_URL` (une base vide par fichier de test).
-- Les tests de bout en bout ouvrent deux navigateurs sur un serveur construit : `pnpm build` d'abord, et
-  `pnpm exec playwright install chromium` la première fois.
+- Les tests de bout en bout (`e2e/`) construisent l'application, la lancent sur une base vierge et y
+  font travailler deux personnes dans deux fenêtres. La première fois,
+  `pnpm --filter @app/e2e exec playwright install chromium` ; ou, sans rien télécharger, avec le Chrome
+  de la machine : `E2E_CHANNEL=chrome pnpm test:e2e`.
 - Une correction vient avec le test qui l'aurait détectée. Pour une règle de sécurité, vérifiez que le test
   échoue quand la règle est retirée.
 
