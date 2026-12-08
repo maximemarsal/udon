@@ -1,5 +1,5 @@
 import { covers, newId, type FileRef, type ID } from "@app/shared";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { getCookie } from "hono/cookie";
@@ -7,9 +7,10 @@ import { z } from "zod";
 import { PUBLIC_COOKIE, type Deps } from "../app";
 import { getSessionUser } from "../auth";
 import type { Db } from "../db";
-import { files, pages } from "../db/schema";
+import { files, pageDocs, pages, pageVersions } from "../db/schema";
 import { ApiError } from "../errors";
 import { findPublicPage, memberRole } from "../permissions";
+import type { FileStore } from "../storage";
 import { idParam, requireUser } from "./http";
 import { fetchPublic } from "./outbound";
 
@@ -177,4 +178,148 @@ export function registerFileRoutes(app: Hono, deps: Deps): void {
     const stream = await deps.files.read(row.id).catch(missing);
     return c.body(stream, 200, { ...headers, "content-length": String(size) });
   });
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long a file nothing refers to is kept: from its upload, since a file is sent before the body
+ * that shows it is saved, and again from the purge that first finds it unused, since a reference may
+ * move from a row not yet read to one already read while the purge reads them (a block cut from one
+ * page and pasted into another). A file goes only once two purges this far apart found it unused.
+ */
+export const FILE_GRACE_MS = DAY_MS;
+const ANY_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+/** Rows of pages read at a time; bodies are larger, and read fewer at a time. */
+const PAGE_BATCH = 500;
+const BODY_BATCH = 50;
+/** Files marked, unmarked or removed at a time. */
+const FILE_BATCH = 200;
+
+/**
+ * The text of a body in which ids are looked for. A Yjs state keeps every string it holds in one
+ * piece, as UTF-8: the attributes of a block (`src` of an image or a file) and those of text (`href`
+ * of a link) alike. Read byte for byte, the bytes of an id read as the id.
+ */
+const bytesAsText = (state: Uint8Array) => Buffer.from(state.buffer, state.byteOffset, state.byteLength).toString("latin1");
+
+/** Reads a table in the order of its key, a batch at a time, until `done` says there is nothing left to look for. */
+async function readAll<T>(read: (last: string | null) => Promise<T[]>, key: (row: T) => string, visit: (row: T) => void, done: () => boolean): Promise<void> {
+  let last: string | null = null;
+  while (!done()) {
+    const rows = await read(last);
+    if (rows.length === 0) return;
+    rows.forEach(visit);
+    last = key(rows.at(-1)!);
+  }
+}
+
+function* chunks<T>(items: T[], size: number): Generator<T[]> {
+  for (let index = 0; index < items.length; index += size) yield items.slice(index, index + size);
+}
+
+/**
+ * Removes the uploaded files nothing refers to any more, content and record, and returns how many.
+ * A file is referred to by its id, in the address it is served at: from the body of a page, a value
+ * of a row, a cover, or a version of a body kept by the history, since restoring it brings the file
+ * back. Pages in the trash count, as they may come back; a page deleted for good takes its body and
+ * versions with it, and so lets go of its files. Any id found counts, whatever holds it: a file is
+ * kept when in doubt. Runs with the purge of the journal.
+ */
+export async function purgeFiles(db: Db, store: FileStore, now = Date.now()): Promise<number> {
+  const cutoff = new Date(now - FILE_GRACE_MS);
+
+  // Files old enough to go, with when they were first found unused.
+  const candidates = new Map<ID, Date | null>();
+  await readAll(
+    (last) =>
+      db
+        .select({ id: files.id, unusedSince: files.unusedSince })
+        .from(files)
+        .where(and(lt(files.createdAt, cutoff), last ? gt(files.id, last) : undefined))
+        .orderBy(asc(files.id))
+        .limit(5_000),
+    (row) => row.id,
+    (row) => candidates.set(row.id, row.unusedSince),
+    () => false,
+  );
+  if (candidates.size === 0) return 0;
+
+  // Every place a file may be named, across workspaces: a page pasted from one workspace into another keeps its addresses.
+  const unused = new Set(candidates.keys());
+  const see = (text: string | null) => {
+    if (text) for (const [id] of text.matchAll(ANY_ID)) unused.delete(id.toLowerCase());
+  };
+  const done = () => unused.size === 0;
+  await readAll(
+    (last) =>
+      db
+        .select({ id: pages.id, text: sql<string | null>`concat_ws(' ', ${pages.cover}, ${pages.icon}, ${pages.props}::text)` })
+        .from(pages)
+        .where(last ? gt(pages.id, last) : undefined)
+        .orderBy(asc(pages.id))
+        .limit(PAGE_BATCH),
+    (row) => row.id,
+    (row) => see(row.text),
+    done,
+  );
+  await readAll(
+    (last) =>
+      db
+        .select({ id: pageDocs.pageId, state: pageDocs.state })
+        .from(pageDocs)
+        .where(last ? gt(pageDocs.pageId, last) : undefined)
+        .orderBy(asc(pageDocs.pageId))
+        .limit(BODY_BATCH),
+    (row) => row.id,
+    (row) => see(bytesAsText(row.state)),
+    done,
+  );
+  await readAll(
+    (last) =>
+      db
+        .select({ id: pageVersions.id, state: pageVersions.state })
+        .from(pageVersions)
+        .where(last ? gt(pageVersions.id, last) : undefined)
+        .orderBy(asc(pageVersions.id))
+        .limit(BODY_BATCH),
+    (row) => row.id,
+    (row) => see(bytesAsText(row.state)),
+    done,
+  );
+
+  const usedAgain = [...candidates].filter(([id, since]) => since !== null && !unused.has(id)).map(([id]) => id);
+  const newlyUnused = [...unused].filter((id) => candidates.get(id) === null);
+  const due = [...unused].filter((id) => {
+    const since = candidates.get(id);
+    return since != null && since < cutoff;
+  });
+
+  for (const batch of chunks(usedAgain, FILE_BATCH)) {
+    await db.update(files).set({ unusedSince: null }).where(inArray(files.id, batch));
+  }
+  for (const batch of chunks(newlyUnused, FILE_BATCH)) {
+    await db
+      .update(files)
+      .set({ unusedSince: new Date(now) })
+      .where(and(inArray(files.id, batch), isNull(files.unusedSince)));
+  }
+
+  // The content goes first: a record whose content could not be removed stays, and is tried again next time.
+  let removed = 0;
+  let failures = 0;
+  for (const batch of chunks(due, FILE_BATCH)) {
+    const results = await Promise.allSettled(batch.map((id) => store.remove(id)));
+    const gone = batch.filter((_, index) => results[index]!.status === "fulfilled");
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed && failures === 0) console.error("file purge: content could not be removed", failed.reason);
+    failures += batch.length - gone.length;
+    if (gone.length === 0) continue;
+    const deleted = await db
+      .delete(files)
+      .where(and(inArray(files.id, gone), isNotNull(files.unusedSince)))
+      .returning({ id: files.id });
+    removed += deleted.length;
+  }
+  if (failures > 0) console.error(`file purge: ${failures} file(s) kept for the next purge`);
+  return removed;
 }
