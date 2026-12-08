@@ -376,6 +376,19 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   verrouillée garde son titre, son icône, sa couverture et son corps ; une base verrouillée garde ses
   propriétés et ses vues, mais ses lignes restent modifiables. Une page faite à partir d'un modèle naît
   déverrouillée. Le lien public montre la mise en page, pas le verrou.
+- `reminder-sync.ts`, `reminders.ts` : rappels sur les dates (`packages/shared/src/reminders.ts`). Un rappel
+  tient dans la date qu'il concerne : la valeur d'une propriété date (`DateValue.reminder`) ou une mention de
+  date dans le texte (attributs `remind`, `remindZone`, `remindBy`). Il vaut pour la personne qui l'a mis :
+  pour une ligne, le réducteur l'inscrit d'après l'auteur de l'opération, jamais d'après ce qu'elle envoie, et
+  la garde quand quelqu'un d'autre déplace seulement la date ; pour un corps, un rappel nouveau n'est retenu que
+  s'il nomme quelqu'un qui a écrit dans cet enregistrement. Une date sans heure est rappelée à 9 h dans le
+  fuseau de cette personne, heure d'été comprise. La table `reminders` suit ces sources : chaque transaction
+  y écrit les rappels des lignes qu'elle change (`persistDiff`), chaque enregistrement d'un corps ceux de ses
+  mentions. Toutes les 30 secondes, le serveur prend ce qui est dû (en le marquant envoyé avant d'envoyer :
+  deux serveurs n'envoient pas deux fois), vérifie que la page est lisible et hors corbeille, et dépose une
+  notification « reminder » ; l'e-mail suit par le récapitulatif des notifications non lues. Un rappel déjà
+  passé quand on le pose n'est jamais envoyé ; un rappel dû depuis plus d'un jour (serveur arrêté) non plus.
+  Une copie (duplication, modèle) rappelle celui qui l'a faite.
 - `templates.ts` : modèles de pages. La galerie offre deux sortes de modèles. Les modèles proposés par
   l'application (`apps/web/src/shell/builtin-templates.ts`, écrits dans chaque langue) sont décrits par le client :
   un titre, une icône, un corps en Markdown et, s'il y a lieu, une base et ses propriétés ; le serveur les valide,

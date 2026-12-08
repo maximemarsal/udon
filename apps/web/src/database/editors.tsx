@@ -3,6 +3,7 @@ import {
   newId,
   OPTION_COLORS,
   optionsOf,
+  remindersFor,
   STATUS_GROUPS,
   toJsDate,
   type DateValue,
@@ -20,6 +21,7 @@ import { ArrowDown, ArrowUp, Check, ChevronLeft, FileText, MoreHorizontal, Paper
 import { useEffect, useRef, useState } from "react";
 import { locale, t } from "../i18n";
 import { formatBytes, isImage, uploadFile } from "../lib/files";
+import { localTimeZone, ReminderPicker } from "../lib/reminders";
 import { mutate, notify, useStore } from "../lib/store";
 import { Avatar, cx, IconButton, menuItem, menuLabel, Spinner, TextInput } from "../ui";
 import { newRowOp, parseTypedDay, statusGroupLabels, writeValue } from "./meta";
@@ -339,7 +341,16 @@ export function DateEditor({ value, onChange, onClose }: { value: DateValue | nu
     const result: DateValue = { start: compose(from, time ? fromTime : null) };
     if (to) result.end = compose(to, time ? toTime || fromTime : null);
     if (time) result.includeTime = true;
+    // The reminder stays with the date, if it is still one offered once the time is added or taken away.
+    const reminder = value?.reminder;
+    if (reminder && remindersFor(result.includeTime).includes(reminder.before)) result.reminder = { before: reminder.before, timeZone: reminder.timeZone };
     onChange(result);
+  };
+
+  const remind = (before: number | null) => {
+    if (!value) return;
+    const { reminder: _previous, ...date } = value;
+    onChange(before === null ? date : { ...date, reminder: { before, timeZone: localTimeZone() } });
   };
 
   const pick = (day: string) => {
@@ -377,6 +388,10 @@ export function DateEditor({ value, onChange, onClose }: { value: DateValue | nu
           {t("Inclure l'heure")}
           <Switch label={t("Inclure l'heure")} checked={withTime} disabled={!start} onChange={(checked) => save({ start, end, time: checked })} />
         </label>
+        <div className="flex h-7 items-center justify-between gap-2 pl-2 text-sm">
+          {t("Rappel")}
+          <ReminderPicker before={value?.reminder?.before ?? null} includeTime={withTime} disabled={!start} onChange={remind} />
+        </div>
         <button
           type="button"
           className={cx(menuItem, "text-muted")}

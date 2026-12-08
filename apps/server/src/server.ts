@@ -16,6 +16,7 @@ import { FILE_PURGE_EVERY_MS, purgeFiles } from "./features/files";
 import { removeImportLeftovers } from "./features/imports";
 import { indexLinks } from "./features/navigation";
 import { purgeNotifications } from "./features/notifications";
+import { startReminders } from "./features/reminders";
 import { Hub } from "./hub";
 import { accountGate } from "./invites";
 import { takeLock } from "./local";
@@ -136,6 +137,7 @@ export async function startServer(options: ServerOptions) {
       .then(() => removeImportLeftovers(options.dataDir))
       .catch((error: unknown) => console.error("import leftovers removal failed", error));
   };
+  const remindersSweep = startReminders({ db, hub });
   const firstPurge = setTimeout(purge, 60_000);
   const purges = setInterval(purge, 6 * 60 * 60 * 1000);
   firstPurge.unref();
@@ -216,6 +218,7 @@ export async function startServer(options: ServerOptions) {
       stopping.abort();
       await purging;
       await indexing;
+      await remindersSweep.close();
       for (const ws of syncWss.clients) ws.terminate();
       syncWss.close();
       await new Promise<void>((resolve) => http.close(() => resolve()));

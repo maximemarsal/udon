@@ -31,6 +31,7 @@ import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db, DbTx } from "./db";
 import { changes, members, pages, properties, user, views, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
+import { syncRowReminders } from "./features/reminder-sync";
 import type { AccessScope, Hub, Visibility } from "./hub";
 import { fromPage, toPage, toProperty, toView } from "./mapping";
 import {
@@ -287,6 +288,8 @@ async function persistDiff(trx: DbTx, before: Records, after: Records, ctx: Jour
 
   const { workspaceId } = ctx;
   await writeRecords(trx, pages, workspaceId, written.pages.map((page) => ({ values: fromPage(page, seq("page", page.id)), loaded: page.id in before.pages })));
+  // Reminders follow the date values that carry them, in the same transaction.
+  await syncRowReminders(trx, workspaceId, written.pages.map((page) => ({ before: before.pages[page.id], after: page })));
   await writeRecords(trx, properties, workspaceId, written.properties.map((item) => ({ values: { ...item, seq: seq("property", item.id) }, loaded: item.id in before.properties })));
   await writeRecords(trx, views, workspaceId, written.views.map((item) => ({ values: { ...item, seq: seq("view", item.id) }, loaded: item.id in before.views })));
 

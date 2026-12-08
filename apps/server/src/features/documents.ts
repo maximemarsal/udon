@@ -4,6 +4,7 @@ import type * as Y from "yjs";
 import type { Db } from "../db";
 import { pageDocs } from "../db/schema";
 import { saveVersion } from "./history";
+import { syncBodyReminders } from "./reminder-sync";
 import { bodyIndex } from "./text";
 
 /**
@@ -54,7 +55,7 @@ function writersPresent(document: Y.Doc): ID[] {
 
 /**
  * Called each time the body of a page is saved. The place for what derives from it: the text kept
- * for search, and the version kept for history. `previous` is the state this save replaced, when a
+ * for search, the reminders of the days it mentions, and the version kept for history. `previous` is the state this save replaced, when a
  * version of it is due; `wrote` are the people whose changes this save stores.
  */
 export async function onDocumentStored(
@@ -63,6 +64,7 @@ export async function onDocumentStored(
 ): Promise<void> {
   const { pageId } = saved;
   await db.update(pageDocs).set(bodyIndex(saved.document)).where(eq(pageDocs.pageId, pageId));
+  await syncBodyReminders(db, saved);
   if (saved.previous) {
     const authors = take(unversioned, pageId);
     await saveVersion(db, {

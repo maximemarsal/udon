@@ -4,11 +4,12 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { PluginKey } from "@tiptap/pm/state";
 import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from "@tiptap/react";
 import Suggestion from "@tiptap/suggestion";
-import { CalendarDays } from "lucide-react";
+import { AlarmClock, CalendarDays } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useState } from "react";
 import { t } from "../../../i18n";
 import { notifyMention } from "../../../lib/notifications";
+import { localTimeZone, reminderLabel, ReminderPicker } from "../../../lib/reminders";
 import { useStore } from "../../../lib/store";
 import { PageIcon } from "../../../shell/Shell";
 import { Avatar, cx, panel } from "../../../ui";
@@ -50,6 +51,10 @@ export const Mention = Node.create({
       ref: dataAttr("ref"),
       /** The name at the time of writing, shown when the person or the page is not known here. */
       label: dataAttr("label", { fallback: "" }),
+      /** A reminder on a day: minutes before 9:00 that day, in the time zone of the person it is for. */
+      remind: dataAttr("remind", { numeric: true }),
+      remindZone: dataAttr("remindZone"),
+      remindBy: dataAttr("remindBy"),
     };
   },
 
@@ -173,10 +178,15 @@ function DateMention({ node, editor, updateAttributes }: ReactNodeViewProps) {
   const day = textOf(node.attrs.ref);
   const [open, setOpen] = useState(useJustInserted(node));
   const editable = useEditable(editor);
+  const me = useStore((state) => state.user?.id);
+  const before = typeof node.attrs.remind === "number" ? node.attrs.remind : null;
+  // A reminder is for the person who set it: someone else sees that there is one, not when it comes.
+  const mine = before !== null && node.attrs.remindBy === me;
   const label = (
     <>
       <span className="mention-at">@</span>
       {formatDay(day)}
+      {before !== null && <AlarmClock className="ml-1 inline-block size-[0.85em] align-[-1px] text-muted" aria-label={mine ? reminderLabel(before, false) : t("Rappel")} />}
     </>
   );
   if (!editable) return label;
@@ -197,6 +207,16 @@ function DateMention({ node, editor, updateAttributes }: ReactNodeViewProps) {
               editor.commands.focus();
             }}
           />
+          <div className="flex h-8 items-center justify-between gap-2 border-t border-line pl-2 text-sm">
+            {t("Rappel")}
+            <ReminderPicker
+              before={before}
+              includeTime={false}
+              onChange={(next) =>
+                updateAttributes(next === null ? { remind: null, remindZone: null, remindBy: null } : { remind: next, remindZone: localTimeZone(), remindBy: me ?? null })
+              }
+            />
+          </div>
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>

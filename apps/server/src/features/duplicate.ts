@@ -1,6 +1,7 @@
 import {
   applyFormat,
   emptyRecords,
+  isDateValue,
   newId,
   positionBetween,
   treeChannel,
@@ -319,7 +320,8 @@ export function createCopier(deps: Deps) {
         // for, even of a page they could only read: they decide about it, without anyone else gaining.
         // A page made from a template is shared as a new page of the top level is.
         access: page.databaseId || (isRoot && atTop) ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
-        props: repoint(page.props, ids),
+        // The reminders of a copy are for whoever made it, not for whoever set them on the original.
+        props: ownReminders(repoint(page.props, ids), userId),
         position: !isRoot
           ? page.position
           : asRow
@@ -410,4 +412,14 @@ export function registerDuplicateRoutes(app: Hono, deps: Deps): void {
     const { pageId, changes } = await copy(user.id, idParam(c, "pageId"), asRow ? "row" : "beside");
     return c.json({ pageId, changes });
   });
+}
+
+function ownReminders(props: Page["props"], userId: ID): Page["props"] {
+  let owned: Page["props"] | null = null;
+  for (const [key, value] of Object.entries(props)) {
+    if (!isDateValue(value) || !value.reminder) continue;
+    owned ??= { ...props };
+    owned[key] = { ...value, reminder: { ...value.reminder, by: userId } };
+  }
+  return owned ?? props;
 }

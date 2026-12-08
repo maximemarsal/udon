@@ -18,12 +18,13 @@ import {
   type ValueContext,
 } from "@app/shared";
 import { Link } from "@tanstack/react-router";
-import { ArrowUpRight, FileText, Paperclip, TriangleAlert } from "lucide-react";
+import { AlarmClock, ArrowUpRight, FileText, Paperclip, TriangleAlert } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { locale, t, translateRemote } from "../i18n";
 import { isImage } from "../lib/files";
 import { colorOf } from "../lib/collab-state";
 import { useCellEditors } from "../lib/presence";
+import { reminderLabel } from "../lib/reminders";
 import { announceEditing, mutate, notify, useStore } from "../lib/store";
 import { Avatar, cx } from "../ui";
 import { DateEditor, FilesEditor, PersonEditor, RelationEditor, SelectEditor, Tag } from "./editors";
@@ -165,7 +166,12 @@ export function ValueDisplay({ page, property, values, wrap, readOnly }: { page:
       return chosen.length ? chosen.map((option) => <Tag key={option.id} option={option} dot={property.type === "status"} />) : null;
     }
     case "date":
-      return isDateValue(value) ? <span className="truncate">{formatDate(value)}</span> : null;
+      return isDateValue(value) ? (
+        <span className="flex min-w-0 items-center gap-1">
+          <span className="truncate">{formatDate(value)}</span>
+          {value.reminder && <AlarmClock className="size-3.5 flex-none text-faint" aria-label={reminderLabel(value.reminder.before, value.includeTime)} />}
+        </span>
+      ) : null;
     case "person": {
       const people = isIdList(value) ? value.filter((id) => values.members?.[id]) : [];
       return people.length ? people.map((id) => <Person key={id} id={id} values={values} />) : null;

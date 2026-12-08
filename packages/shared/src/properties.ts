@@ -1,4 +1,5 @@
 import { compareText, evaluateFormula, formulaText, FormulaError, isPageRef, newFormulaBudget, toJsDate, type FormulaBudget, type FormulaScope, type FormulaValue } from "./formula";
+import { readReminder } from "./reminders";
 import type {
   DateValue,
   FileRef,
@@ -472,6 +473,9 @@ const defs: PropertyTypeDef[] = [
       const result: DateValue = { start: value.start };
       if (end !== null) result.end = end;
       if (value.includeTime === true) result.includeTime = true;
+      const reminder = readReminder(value.reminder, result.includeTime);
+      if (typeof reminder === "string") fail(reminder);
+      if (reminder) result.reminder = reminder;
       return result;
     },
     ...keyed(dateStart),

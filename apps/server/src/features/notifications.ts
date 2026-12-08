@@ -18,16 +18,25 @@ export const EXCERPT_LENGTH = 200;
 const MENTION_WINDOW_MS = 10 * 60 * 1000;
 
 /**
- * Notifies people about something that happened on a page. The actor is never notified,
- * and neither is anyone who could not open the page.
+ * Notifies people about something that happened on a page. The actor is not notified, unless the
+ * notification is for them, and nobody who could not open the page is.
  */
 export async function notifyUsers(
-  deps: Deps,
-  event: { workspaceId: ID; pageId: ID; actorId: ID; kind: NotificationKind; commentId?: ID | null; excerpt?: string },
+  deps: Pick<Deps, "db" | "hub">,
+  event: {
+    workspaceId: ID;
+    pageId: ID;
+    actorId: ID;
+    kind: NotificationKind;
+    commentId?: ID | null;
+    excerpt?: string;
+    /** A reminder is addressed to whoever set it. */
+    toActor?: boolean;
+  },
   recipients: Iterable<ID>,
 ): Promise<void> {
   const page = { workspaceId: event.workspaceId, id: event.pageId };
-  const reached = await readersAmong(deps.db, page, [...recipients].filter((userId) => userId !== event.actorId));
+  const reached = await readersAmong(deps.db, page, [...recipients].filter((userId) => event.toActor || userId !== event.actorId));
   if (reached.size === 0) return;
   await deps.db.insert(notifications).values(
     [...reached].map((userId) => ({

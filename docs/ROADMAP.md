@@ -134,7 +134,8 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 - [x] Modèles de pages : six modèles proposés (avec leurs bases) et pages de l'espace proposées comme modèles
 - [x] Réglages de page : pleine largeur, petit texte, police (par défaut, serif, mono), verrouillage
       (une base verrouillée garde ses lignes modifiables)
-- [ ] Rappels sur les dates
+- [x] Rappels sur les dates : propriétés date des lignes et dates mentionnées dans le texte, dans la boîte
+      de réception (et par e-mail s'ils restent non lus)
 - [ ] Plusieurs espaces par instance, espaces d'équipe
 - [ ] Vues galerie, liste, timeline, graphiques, formulaires
 - [ ] Sous-éléments et dépendances entre lignes

@@ -5,6 +5,7 @@ import {
   foldText,
   newId,
   positionBetween,
+  reminderAt,
   syncedFragment,
   treeChannel,
   type Comment,
@@ -22,7 +23,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import * as Y from "yjs";
-import { comments as commentsTable, favorites as favoritesTable, members, notifications as notificationsTable, pageDocs, pageVersions, pageVisits } from "../src/db/schema";
+import { comments as commentsTable, favorites as favoritesTable, members, notifications as notificationsTable, pageDocs, pageVersions, pageVisits, reminders as remindersTable } from "../src/db/schema";
+import { sendDueReminders } from "../src/features/reminders";
 import { indexLinks, MAX_FAVORITES } from "../src/features/navigation";
 import { linkedPages } from "../src/features/text";
 import { purgeNotifications } from "../src/features/notifications";
@@ -994,5 +996,85 @@ describe("page templates", () => {
 
     expect((await use(bob, { page: { title: "x", icon: null, markdown: "", database: { title: "", titleName: "Nom", viewName: "T", properties: [{ name: "a", type: "formula" }] } } })).status).toBe(400);
     expect((await use(mallory, { page: { title: "x", icon: null, markdown: "" } })).status).toBe(404);
+  });
+});
+
+describe("reminders", () => {
+  const inbox = async (client: Client) =>
+    (await client.request<{ notifications: Notification[] }>("GET", `/api/workspaces/${workspaceId}/notifications`)).data.notifications.filter((item) => item.kind === "reminder");
+  const sweep = (now: Date) => sendDueReminders({ db: server.db, hub: { emit: () => {} } as never }, now.getTime());
+  const stored = (pageId: string) => server.db.select().from(remindersTable).where(eq(remindersTable.pageId, pageId));
+  const paris = "Europe/Paris";
+
+  it("reminds whoever set it, once, when the date of a row comes", { timeout: 15_000 }, async () => {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Relances", titlePropertyName: "Nom", viewName: "Table" });
+    const due = newId();
+    const row = newId();
+    const made = await alice.tx(workspaceId, [
+      ...created.ops,
+      { type: "property.create", id: due, databaseId: created.databaseId, name: "Prochaine relance", propertyType: "date", position: positionBetween("a5", null) },
+      { type: "page.create", id: row, parentId: created.databaseId, kind: "page", title: "Boulangerie Martin", position: positionBetween(null, null) },
+    ]);
+    expect(made.data).toMatchObject({ seq: expect.any(Number) });
+    // The day after tomorrow, reminded the day before at 9:00 in Paris; the operation names someone else, in vain.
+    const day = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+    const set = await bob.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [due]: { start: day, reminder: { before: 1440, timeZone: paris, by: alice.userId } } } }]);
+    expect(set).toMatchObject({ status: 200 });
+    const [reminder] = await stored(row);
+    expect(reminder).toMatchObject({ key: `prop:${due}`, userId: bob.userId, timeZone: paris, sentAt: null });
+    const at = reminder!.remindAt;
+    expect(at.toISOString()).toBe(reminderAt({ start: day }, { before: 1440, timeZone: paris })!.toISOString());
+
+    expect(await sweep(new Date(at.getTime() - 1000))).toBe(0);
+    expect(await sweep(new Date(at.getTime() + 1000))).toBe(1);
+    expect(await sweep(new Date(at.getTime() + 60_000))).toBe(0);
+    const [notification] = await inbox(bob);
+    expect(notification).toMatchObject({ pageId: row, actorId: bob.userId });
+    expect(notification!.excerpt).toMatch(/^Prochaine relance : .+ \d{4}$/);
+    expect(await inbox(alice)).toEqual([]);
+
+    // Moved later, it is due again; set in the past, it is never sent.
+    const later = new Date(Date.now() + 9 * 86_400_000).toISOString().slice(0, 10);
+    await bob.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [due]: { start: later, reminder: { before: 0, timeZone: paris } } } }]);
+    expect((await stored(row))[0]!.sentAt).toBeNull();
+    await bob.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [due]: { start: "2020-01-01", reminder: { before: 0, timeZone: paris } } } }]);
+    expect((await stored(row))[0]!.sentAt).not.toBeNull();
+    // Without its reminder, or in the trash, the row reminds nobody.
+    await bob.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [due]: { start: later, reminder: { before: 0, timeZone: paris } } } }]);
+    await bob.tx(workspaceId, [{ type: "page.trash", id: row }]);
+    expect(await sweep(new Date(Date.now() + 10 * 86_400_000))).toBe(0);
+    await bob.tx(workspaceId, [{ type: "page.restore", id: row }]);
+    await bob.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [due]: { start: later } } }]);
+    expect(await stored(row)).toEqual([]);
+  });
+
+  it("reminds of a day mentioned in a body only the person who wrote it", { timeout: 15_000 }, async () => {
+    const meeting = newId();
+    await alice.tx(workspaceId, [page(meeting, "Réunion fournisseurs")]);
+    const editor = alice.collab(meeting);
+    await editor.synced;
+    const day = new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10);
+    const mention = (by: string) => {
+      const node = new Y.XmlElement("mention");
+      node.setAttribute("kind", "date");
+      node.setAttribute("ref", day);
+      node.setAttribute("remind", 0 as never);
+      node.setAttribute("remindZone", paris);
+      node.setAttribute("remindBy", by);
+      return node;
+    };
+    const paragraph = new Y.XmlElement("paragraph");
+    paragraph.insert(0, [new Y.XmlText("Livraison le "), mention(alice.userId), new Y.XmlText(", rappel pour "), mention(bob.userId)]);
+    editor.document.getXmlFragment("default").insert(0, [paragraph]);
+    const found = await until(() => stored(meeting), (rows) => rows.length > 0);
+    // Bob wrote nothing here: no reminder is set for him by someone else.
+    expect(found.map((row) => row.userId)).toEqual([alice.userId]);
+    expect(await sweep(new Date(found[0]!.remindAt.getTime() + 1000))).toBe(1);
+    expect((await inbox(alice)).find((item) => item.pageId === meeting)!.excerpt).toMatch(/\d{4}$/);
+
+    // Taken out of the text, it is forgotten at the next save.
+    paragraph.delete(1, 1);
+    await until(() => stored(meeting), (rows) => rows.length === 0);
+    editor.close();
   });
 });

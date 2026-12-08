@@ -46,7 +46,7 @@ export function validMentions(body: string, mentions: CommentMention[]): Comment
   return kept;
 }
 
-export type NotificationKind = "mention" | "comment" | "reply";
+export type NotificationKind = "mention" | "comment" | "reply" | "reminder";
 
 export interface Notification {
   id: ID;

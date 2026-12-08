@@ -1,7 +1,8 @@
 import { convertColumn } from "./convert";
 import { MAX_OPTIONS } from "./limits";
 import type { Op } from "./ops";
-import { InvalidValueError, isIdList, isMirror, requirePropertyDef } from "./properties";
+import { InvalidValueError, isDateValue, isIdList, isMirror, requirePropertyDef } from "./properties";
+import { ownReminder } from "./reminders";
 import { applyFormat, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View } from "./types";
 
 export interface OpContext {
@@ -113,6 +114,7 @@ function normalizeProps(
   databaseId: ID,
   input: Record<ID, PropValue>,
   ctx: OpContext,
+  previous: Record<ID, PropValue> = {},
 ): Record<ID, PropValue> {
   const result: Record<ID, PropValue> = {};
   for (const [propertyId, raw] of Object.entries(input)) {
@@ -124,7 +126,9 @@ function normalizeProps(
       const def = requirePropertyDef(property.type);
       if (def.computed) throw new OpError("invalid", `property "${property.name}" cannot be written`);
       if (isMirror(property)) throw new OpError("invalid", `property "${property.name}" mirrors a relation: change it from the other side`);
-      result[propertyId] = def.normalize(raw, property.config);
+      const value = def.normalize(raw, property.config);
+      // A reminder is for whoever sets it, whatever the operation says.
+      result[propertyId] = isDateValue(value) ? ownReminder(value, asDate(previous[propertyId]), ctx.userId) : value;
     } catch (error) {
       if (error instanceof InvalidValueError) throw new OpError("invalid", error.message);
       throw error;
@@ -132,6 +136,8 @@ function normalizeProps(
   }
   return result;
 }
+
+const asDate = (value: PropValue | undefined) => (isDateValue(value) ? value : null);
 
 /** A configuration with a change applied: `null` takes a setting away. */
 function mergeConfig<T extends Record<string, unknown>>(current: T, patch: Record<string, unknown> | undefined): T {
@@ -278,7 +284,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
     case "page.setProps": {
       const page = getPage(records, op.id, ctx);
       if (!page.databaseId) throw new OpError("invalid", `page ${op.id} is not a database row`);
-      const patch = normalizeProps(records, page.databaseId, op.props, ctx);
+      const patch = normalizeProps(records, page.databaseId, op.props, ctx, page.props);
       return putPage(records, { ...touch(page, ctx), props: mergeProps(page.props, patch) });
     }
 

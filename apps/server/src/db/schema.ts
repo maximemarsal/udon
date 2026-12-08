@@ -351,6 +351,43 @@ export const pageTemplates = pgTable(
   (table) => [index("page_templates_workspace_idx").on(table.workspaceId, table.createdAt)],
 );
 
+// --- Reminders ------------------------------------------------------------------
+
+/**
+ * The reminders set on dates, read from where they are written: the date values of rows, and the
+ * dates mentioned in bodies. Kept in step with them as they are saved, so that what is due is found
+ * without reading every page. One per date: `key` names it in its page.
+ */
+export const reminders = pgTable(
+  "reminders",
+  {
+    id: uuid("id").primaryKey(),
+    workspaceId: uuid("workspace_id")
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    pageId: uuid("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    /** `prop:<property id>` for the value of a row, `body:<day>:<moment>:<person>` for a mention in the body. */
+    key: text("key").notNull(),
+    /** Who is reminded: whoever set it. */
+    userId: text("user_id")
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    remindAt: timestamptz("remind_at").notNull(),
+    /** The date reminded of, without its reminder, and the time zone it is told in. */
+    date: jsonb("date").$type<{ start: string; includeTime?: boolean }>().notNull(),
+    timeZone: text("time_zone").notNull(),
+    /** When the notification went, or the reminder was found past or no longer valid: it is never looked at again. */
+    sentAt: timestamptz("sent_at"),
+  },
+  (table) => [
+    uniqueIndex("reminders_page_key_idx").on(table.pageId, table.key),
+    // What is due: few rows, whatever the number of reminders already sent.
+    index("reminders_due_idx").on(table.remindAt).where(sql`${table.sentAt} is null`),
+  ],
+);
+
 // --- Navigation -----------------------------------------------------------------
 
 /** The pages someone keeps at hand at the top of the sidebar, in the order they were added. */

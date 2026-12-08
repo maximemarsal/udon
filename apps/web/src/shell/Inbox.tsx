@@ -1,6 +1,6 @@
 import type { Notification } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
-import { CheckCheck, Inbox } from "lucide-react";
+import { AlarmClock, CheckCheck, Inbox } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useState, type ReactNode } from "react";
 import { timeAgo } from "../collab/time";
@@ -15,12 +15,13 @@ const sentences: Record<Notification["kind"], (parts: Parts) => ReactNode> = {
   mention: (parts) => rich("{actor} vous a mentionné dans {page}", parts),
   comment: (parts) => rich("{actor} a commenté {page}", parts),
   reply: (parts) => rich("{actor} a répondu dans {page}", parts),
+  reminder: (parts) => rich("Rappel : {page}", parts),
 };
 
 /** Whether the app was opened from the link of a notification mail (`/?inbox=1`): the inbox opens once, by itself. */
 let openedFromMail = new URLSearchParams(window.location.search).has("inbox");
 
-/** The "Boîte de réception" entry of the sidebar: mentions and replies addressed to the person. */
+/** The "Boîte de réception" entry of the sidebar: mentions, replies and reminders addressed to the person. */
 export function InboxButton() {
   const { items, unread } = useNotifications();
   const navigate = useNavigate();
@@ -70,13 +71,19 @@ export function InboxButton() {
             )}
           </div>
           {items.length === 0 ? (
-            <p className="px-6 py-10 text-center text-muted">{t("Rien pour l'instant. Les mentions et les réponses qui vous sont adressées arrivent ici.")}</p>
+            <p className="px-6 py-10 text-center text-muted">{t("Rien pour l'instant. Les mentions, les réponses et les rappels qui vous sont adressés arrivent ici.")}</p>
           ) : (
             <ul className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {items.map((item) => (
                   <li key={item.id}>
                     <button type="button" className="flex w-full gap-2.5 rounded-md px-2 py-2 text-left hover:bg-hover" onClick={() => follow(item)}>
-                      <Avatar id={item.actorId} name={personName(item.actorName)} size={26} />
+                      {item.kind === "reminder" ? (
+                        <span className="flex size-[26px] flex-none items-center justify-center rounded-full bg-accent-soft text-accent">
+                          <AlarmClock className="size-3.5" strokeWidth={2} />
+                        </span>
+                      ) : (
+                        <Avatar id={item.actorId} name={personName(item.actorName)} size={26} />
+                      )}
                       <span className="min-w-0 flex-1">
                         <span className="block text-sm">
                           {sentences[item.kind]({

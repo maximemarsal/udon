@@ -37,6 +37,8 @@ const propValue = z.union([
     start: z.string().max(40),
     end: z.string().max(40).nullable().optional(),
     includeTime: z.boolean().optional(),
+    // Checked against the offered reminders by the property; who is reminded is decided by the reducer.
+    reminder: z.object({ before: z.number().int().min(0), timeZone: z.string().max(64), by: z.string().max(200).optional() }).optional(),
   }),
   z.array(fileRef).max(50),
 ]);

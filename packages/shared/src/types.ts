@@ -1,3 +1,5 @@
+import type { Reminder } from "./reminders";
+
 export type ID = string;
 
 export const APP_NAME = "Udon";
@@ -9,6 +11,8 @@ export interface DateValue {
   start: string;
   end?: string | null;
   includeTime?: boolean;
+  /** A notification before the date, to whoever set it. */
+  reminder?: Reminder;
 }
 
 /** A file stored by the server: an upload in a page, or a value of a `files` property. */

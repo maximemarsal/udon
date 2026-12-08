@@ -117,11 +117,13 @@ const what: Record<MailLanguage, Record<NotificationKind, (actor: string, page: 
     mention: (actor, page) => `${actor} vous a mentionné dans « ${page} »`,
     comment: (actor, page) => `${actor} a commenté « ${page} »`,
     reply: (actor, page) => `${actor} a répondu dans « ${page} »`,
+    reminder: (_actor, page) => `Rappel : « ${page} »`,
   },
   en: {
     mention: (actor, page) => `${actor} mentioned you in “${page}”`,
     comment: (actor, page) => `${actor} commented on “${page}”`,
     reply: (actor, page) => `${actor} replied in “${page}”`,
+    reminder: (_actor, page) => `Reminder: “${page}”`,
   },
 };
 
