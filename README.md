@@ -24,6 +24,9 @@ pas de fonctions verrouillées.
   notifications
 - **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
 - **Comptes** : e-mail + mot de passe, création de l'espace au premier lancement, invitations par lien
+- **Import depuis Notion** : l'export « Markdown & CSV » d'un espace ou d'une page, en une fois ; pages,
+  bases avec le type de chaque colonne (sélections, dates, nombres, cases, relations, fichiers…), images,
+  pièces jointes et liens entre pages
 - **API et webhooks** : API REST avec clés, valeurs des bases lues et écrites par nom, contenu en Markdown ;
   webhooks signés, dans l'ordre, retentés sans perte (voir [docs/API.md](docs/API.md))
 - **Langues** : interface en français et en anglais, dates et nombres au format de la langue

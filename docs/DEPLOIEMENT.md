@@ -52,7 +52,20 @@ sudo systemctl reload caddy
 
 Avec Nginx, laissez passer les WebSockets sur `/api/sync` et `/api/collab`
 (`proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`) et relevez
-`client_max_body_size` à `51m` (les fichiers envoyés vont jusqu'à 50 Mo).
+`client_max_body_size` à `51m` (les fichiers envoyés vont jusqu'à 50 Mo). Pour importer un
+export Notion, qui peut atteindre 1 Go, ajoutez un bloc pour cette seule adresse :
+
+```nginx
+location ~ ^/api/workspaces/[^/]+/import/notion$ {
+	client_max_body_size 1025m;
+	proxy_request_buffering off;
+	proxy_read_timeout 600s;
+	proxy_pass http://127.0.0.1:3000;
+}
+```
+
+Caddy n'impose pas de limite. Derrière Cloudflare (offre gratuite), une requête ne dépasse pas
+100 Mo : importez un export plus gros en le découpant (une exportation par page principale).
 
 Ouvrez l'adresse : la première personne qui s'inscrit crée l'espace de travail et en devient
 administratrice.

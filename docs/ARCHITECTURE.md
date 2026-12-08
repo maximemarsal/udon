@@ -355,6 +355,26 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
 - Le texte tapé dans l'éditeur ne passe pas par le journal (il vit dans le document Yjs) : il ne produit pas
   d'événement de webhook.
 
+## Import depuis Notion
+
+- L'export « Markdown & CSV » arrive comme corps de la requête, écrit sur disque au fil de l'eau (1 Go au
+  plus), puis lu par un lecteur ZIP maison (`zip.ts`) : le répertoire central d'abord, puis chaque
+  fichier à sa place, à la demande. ZIP64 compris ; un export découpé en parties (une archive
+  d'archives) est déplié sur disque. Une entrée qui se décompresse au-delà de la taille qu'elle annonce,
+  ou dont la somme de contrôle ne correspond pas, est refusée : pas de bombe de décompression.
+- La conversion (`notion.ts`) reconstruit l'arbre à partir des chemins : `Titre <id>.md` est une page,
+  le dossier `Titre <id>/` son contenu ; `Titre <id>.csv` (ou `_all.csv`, toutes les lignes) une base,
+  les `.md` de son dossier ses lignes, rapprochées des lignes du CSV par leur titre. Les liens relatifs
+  et les adresses `notion.so` mènent aux pages importées (par le chemin, sinon par l'identifiant Notion) ;
+  images et pièces jointes deviennent des fichiers de l'espace. Une ligne qui n'est qu'un lien vers une
+  sous-page devient le bloc de cette sous-page, et une sous-page jamais citée est ajoutée à la fin.
+- Le CSV ne donne pas de types : chaque colonne reçoit celui que toutes ses valeurs permettent, du plus
+  précis au plus général (relation, fichiers, case, nombre avec euro ou pourcentage, date en anglais,
+  en français ou en chiffres, URL, e-mail, sélection multiple, sélection), et du texte sinon.
+- Tout entre en une transaction, par les mêmes opérations que l'interface (droits vérifiés, journal,
+  webhooks) : pages, propriétés et lignes d'abord, relations ensuite, puis les corps des pages et les
+  fichiers. Un échec n'en laisse rien, fichiers déjà stockés compris.
+
 ## Base de données et déploiement
 
 - Sans `DATABASE_URL` : Postgres embarqué (PGlite) dans `./data`. Pour le développement et les essais.

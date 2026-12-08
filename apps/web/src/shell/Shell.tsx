@@ -23,6 +23,7 @@ import {
   ChevronsLeft,
   Copy,
   CornerUpRight,
+  FileInput,
   Languages,
   Link2,
   LogOut,
@@ -51,6 +52,7 @@ import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
 import { InboxButton } from "./Inbox";
 import { IntegrationsDialog } from "./IntegrationsDialog";
 import { MembersDialog } from "./MembersDialog";
+import { NotionImportDialog } from "./NotionImportDialog";
 import { SearchButton, SearchDialog, trackVisit } from "./SearchDialog";
 
 export { PageIcon };
@@ -142,6 +144,7 @@ function Sidebar() {
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
   const [membersOpen, setMembersOpen] = useState(false);
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [movingId, setMovingId] = useState<ID | null>(null);
   const [draggedId, setDraggedId] = useState<ID | null>(null);
   // Pages at the top level are the members' to create; what happens to a page depends on that page.
@@ -248,6 +251,11 @@ function Sidebar() {
                   <Webhook className="size-4 text-muted" /> {t("API et webhooks")}
                 </DropdownMenu.Item>
               )}
+              {canCreate && (
+                <DropdownMenu.Item className={menuItem} onSelect={() => setImportOpen(true)}>
+                  <FileInput className="size-4 text-muted" /> {t("Importer depuis Notion")}
+                </DropdownMenu.Item>
+              )}
               <DropdownMenu.Sub>
                 <DropdownMenu.SubTrigger className={cx(menuItem, "data-[state=open]:bg-hover")}>
                   <Languages className="size-4 text-muted" /> <span className="flex-1">{t("Langue")}</span>
@@ -336,6 +344,7 @@ function Sidebar() {
       </nav>
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
       {(workspace.role === "owner" || workspace.role === "admin") && <IntegrationsDialog open={integrationsOpen} onOpenChange={setIntegrationsOpen} />}
+      {canCreate && <NotionImportDialog open={importOpen} onOpenChange={setImportOpen} />}
       {moving && (
         <MoveDialog
           page={moving}

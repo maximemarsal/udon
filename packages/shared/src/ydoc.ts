@@ -39,7 +39,8 @@ function write(blocks: Block[], into: Y.XmlFragment | Y.XmlElement): void {
   }
   flush();
   // Built apart, then put in at once: Yjs keeps what is written into a node until it joins the document.
-  into.insert(into.length, nodes);
+  // The node is always new and empty; its length is not read, since that warns before it joins.
+  into.insert(0, nodes);
 }
 
 /** A new page document whose body is `blocks`, encoded as stored. */

@@ -1,4 +1,4 @@
-/** CSV as text, apart from the database: nothing here reads the store or the page. */
+/** CSV as text, apart from any database: what the browser's import and export and the server's imports share. */
 
 /**
  * A spreadsheet runs a cell that starts with one of these as a formula, which can fetch a URL
@@ -25,14 +25,14 @@ export function csvRow(cells: string[], separator: string): string {
   return cells.map((text) => (/["\n\r;,\t]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text)).join(separator);
 }
 
-/** Reads CSV text into lines of cells. The separator is whichever of `;`, `,` or tab the first line uses most. */
-/** The separator of a CSV text: the one its first line uses most. */
+/** The separator of a CSV text: whichever of `;`, `,` or tab its first line uses most. */
 export function separatorOf(input: string): string {
   const text = input.replace(/^﻿/, "");
   const firstLine = text.slice(0, text.search(/\r?\n/) === -1 ? text.length : text.search(/\r?\n/));
   return [";", ",", "\t"].map((char) => ({ char, count: firstLine.split(char).length })).sort((a, b) => b.count - a.count)[0]!.char;
 }
 
+/** Reads CSV text into lines of cells, quoted cells included; blank lines are left out. */
 export function parseCsv(input: string): string[][] {
   const text = input.replace(/^﻿/, "");
   const separator = separatorOf(text);

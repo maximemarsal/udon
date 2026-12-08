@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 // The web app has no test runner of its own: its CSV text handling is pure, and tested here.
-import { csvRow, parseCsv, protectCell, unprotectCell } from "../../../apps/web/src/database/csv-text";
+import { csvRow, parseCsv, protectCell, unprotectCell } from "../src/csv";
 import {
   applyOps,
   calculate,

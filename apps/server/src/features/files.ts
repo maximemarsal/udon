@@ -23,7 +23,7 @@ export function fileUrl(id: ID, name: string): string {
   return `/api/files/${id}/${encodeURIComponent(name)}`;
 }
 
-function cleanName(name: string): string {
+export function cleanName(name: string): string {
   const base = name.replace(/[\\/\u0000-\u001f]/g, "_").trim().slice(0, 200);
   return base || "fichier";
 }

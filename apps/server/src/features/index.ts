@@ -5,6 +5,7 @@ import { registerCommentRoutes } from "./comments";
 import { registerDuplicateRoutes } from "./duplicate";
 import { registerFileRoutes } from "./files";
 import { registerHistoryRoutes } from "./history";
+import { registerImportRoutes } from "./imports";
 import { registerIntegrationRoutes } from "./integrations";
 import { registerNotificationRoutes } from "./notifications";
 import { registerPreviewRoutes } from "./preview";
@@ -13,7 +14,8 @@ import { registerSyncedRoutes } from "./synced";
 
 /**
  * Routes of the features built on top of the core: files, search, comments, notifications, history,
- * copies, link previews, synced blocks, and for other programs the REST API, its keys and webhooks.
+ * copies, link previews, synced blocks, imports from Notion, and for other programs the REST API, its
+ * keys and webhooks.
  */
 export function registerFeatures(app: Hono, deps: Deps): void {
   registerFileRoutes(app, deps);
@@ -24,6 +26,7 @@ export function registerFeatures(app: Hono, deps: Deps): void {
   registerDuplicateRoutes(app, deps);
   registerPreviewRoutes(app, deps);
   registerSyncedRoutes(app, deps);
+  registerImportRoutes(app, deps);
   registerIntegrationRoutes(app, deps);
   registerApiRoutes(app, deps);
 }

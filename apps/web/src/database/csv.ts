@@ -1,11 +1,16 @@
 import {
+  csvRow,
   isDerived,
   newId,
   OPTION_COLORS,
   optionsOf,
+  parseCsv,
   positionBetween,
   positionsAfter,
+  protectCell,
   readValue,
+  separatorOf,
+  unprotectCell,
   valueText,
   type ID,
   type Op,
@@ -17,7 +22,6 @@ import {
 } from "@app/shared";
 import { locale, plural, t } from "../i18n";
 import { databaseEnd, mutate, notify } from "../lib/store";
-import { csvRow, parseCsv, protectCell, separatorOf, unprotectCell } from "./csv-text";
 import { plain } from "./editors";
 import { parseNumber, parseTypedDay, uniqueName } from "./meta";
 

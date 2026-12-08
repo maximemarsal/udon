@@ -142,8 +142,8 @@ export function createApp(deps: Deps): Hono {
       throw new ApiError(413, "Requête trop volumineuse.");
     },
   });
-  // File uploads carry their own, larger limit.
-  app.use("/api/*", (c, next) => (/^\/api\/workspaces\/[^/]+\/files$/.test(c.req.path) ? next() : limitBody(c, next)));
+  // File uploads and imports carry their own, larger limits.
+  app.use("/api/*", (c, next) => (/^\/api\/workspaces\/[^/]+\/(files|import\/notion)$/.test(c.req.path) ? next() : limitBody(c, next)));
 
   app.get("/api/health", (c) => c.json({ ok: true }));
 
