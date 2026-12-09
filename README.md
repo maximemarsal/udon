@@ -21,6 +21,8 @@ pas de fonctions verrouillées.
 - **Bases de données** : dans une page ou en pleine page ; vues table, tableau kanban, calendrier,
   galerie, liste, chronologie, graphique et formulaire (avec un lien public pour répondre sans compte) ;
   22 types de propriétés dont relations, agrégations, formules, statut, personnes, fichiers, boutons ;
+  sous-éléments (lignes imbriquées dans la table) et dépendances (flèches sur la chronologie, tâches
+  décalées quand celle qu'elles attendent bouge) ;
   filtres, tris, groupement, calculs, import et export CSV ; vues liées (la même base affichée ailleurs
   avec d'autres réglages) ; table fluide sur plusieurs milliers de lignes ; chaque ligne est aussi une page
 - **À plusieurs, en direct** : texte et cellules synchronisés, curseurs nommés, commentaires avec mentions,

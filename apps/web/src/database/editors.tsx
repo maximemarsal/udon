@@ -471,7 +471,8 @@ export function PersonEditor({ page, property, selected }: { page: Page; propert
     .sort((a, b) => a.name.localeCompare(b.name));
   const keys = useListKeys(people.length, query);
   const toggle = (id: ID) => {
-    const next = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id];
+    // A relation of one row (a parent item) changes row rather than adding one.
+    const next = selected.includes(id) ? selected.filter((item) => item !== id) : property.config.limit === 1 ? [id] : [...selected, id];
     writeValue(page, property, next.length ? next : null);
     setQuery("");
   };
@@ -546,7 +547,7 @@ export function RelationEditor({ page, property, selected, values }: { page: Pag
     // On the mirror side the link is kept by the new row; otherwise by this one.
     const mirrorOf = property.config.reverseOf;
     const row = { ...newRowOp(targetId, others, mirrorOf ? { [mirrorOf]: [page.id] } : {}), title: query.trim() };
-    mutate(mirrorOf ? [row] : [row, { type: "page.setProps", id: page.id, props: { [property.id]: [...selected, row.id] } }]);
+    mutate(mirrorOf ? [row] : [row, { type: "page.setProps", id: page.id, props: { [property.id]: property.config.limit === 1 ? [row.id] : [...selected, row.id] } }]);
     setQuery("");
   };
 

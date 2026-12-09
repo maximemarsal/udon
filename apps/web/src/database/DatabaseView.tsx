@@ -7,6 +7,8 @@ import {
   newId,
   positionBetween,
   queryView,
+  relationRoleOps,
+  roleProperty,
   valueText,
   viewsOfLink,
   type FilterGroup,
@@ -15,6 +17,7 @@ import {
   type Page,
   type PropValue,
   type Property,
+  type RelationRole,
   type ValueContext,
   type View,
   type ViewConfig,
@@ -22,7 +25,7 @@ import {
   type ViewType,
 } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
-import { Download, MoreHorizontal, Plus, Search, Trash2, Upload, X } from "lucide-react";
+import { Check, Download, ListTree, MoreHorizontal, Plus, Search, Trash2, Upload, Workflow, X } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatCount, t } from "../i18n";
@@ -345,6 +348,13 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
                     <Upload className="size-4 text-muted" /> {t("Importer un fichier CSV")}
                   </DropdownMenu.Item>
                 )}
+                {canShape && (
+                  <>
+                    <DropdownMenu.Separator className="my-1 h-px bg-line" />
+                    <RoleToggle databaseId={database.id} properties={db.properties} role="parent" />
+                    <RoleToggle databaseId={database.id} properties={db.properties} role="blocked_by" />
+                  </>
+                )}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -379,6 +389,37 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
       <Layout key={view.id} {...props} />
       {peek && <RowPeek key={peek} rowId={peek} onClose={closePeek} />}
     </div>
+  );
+}
+
+const ROLES: Record<RelationRole, { label: string; icon: ReactNode; forward: string; mirror: string }> = {
+  parent: { label: t("Sous-éléments"), icon: <ListTree className="size-4 text-muted" />, forward: t("Élément parent"), mirror: t("Sous-éléments") },
+  blocked_by: { label: t("Dépendances"), icon: <Workflow className="size-4 text-muted" />, forward: t("Bloqué par"), mirror: t("Bloque") },
+};
+
+/**
+ * Turns sub-items or dependencies on or off for a database: a relation of the database to itself
+ * and its other side, which the table nests and the timeline links. Off, both go, with their values.
+ */
+function RoleToggle({ databaseId, properties, role }: { databaseId: ID; properties: Property[]; role: RelationRole }) {
+  const found = roleProperty(properties, role);
+  const meta = ROLES[role];
+  return (
+    <DropdownMenu.CheckboxItem
+      className={menuItem}
+      checked={found !== undefined}
+      onSelect={(event) => event.preventDefault()}
+      onCheckedChange={(on) => {
+        if (on) mutate(relationRoleOps(databaseId, properties, role, { forward: uniqueName(meta.forward, properties.map((item) => item.name)), mirror: uniqueName(meta.mirror, properties.map((item) => item.name)) }));
+        else if (found) mutate([{ type: "property.delete", id: found.id }, ...(found.config.pairedId ? [{ type: "property.delete" as const, id: found.config.pairedId }] : [])]);
+      }}
+    >
+      {meta.icon}
+      <span className="flex-1">{meta.label}</span>
+      <DropdownMenu.ItemIndicator>
+        <Check className="size-3.5 text-muted" />
+      </DropdownMenu.ItemIndicator>
+    </DropdownMenu.CheckboxItem>
   );
 }
 

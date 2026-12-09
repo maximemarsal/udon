@@ -1,4 +1,4 @@
-import { calculate, calculationsFor, canGroupBy, type Calculation, type ID, type Page, type Property, type PropertyConfig, type PropertyType, type RowGroup, type SortDirection, type ValueContext, type ViewPropertySetting } from "@app/shared";
+import { calculate, calculationsFor, canGroupBy, nestRows, roleProperty, type Calculation, type ID, type NestedRow, type Page, type Property, type PropertyConfig, type PropertyType, type RowGroup, type SortDirection, type ValueContext, type ViewPropertySetting } from "@app/shared";
 import {
   closestCenter,
   DndContext,
@@ -10,7 +10,7 @@ import {
   type DragMoveEvent,
   type Modifier,
 } from "@dnd-kit/core";
-import { ArrowDown, ArrowUp, ChevronRight, Copy, EyeOff, FileText, GripVertical, Maximize2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronRight, Copy, EyeOff, FileText, GripVertical, ListTree, Maximize2, MoreHorizontal, Plus, Trash2 } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { plural, t } from "../i18n";
@@ -54,6 +54,10 @@ interface RowItem {
   row: Page;
   group: RowGroup | null;
   index: number;
+  /** Sub-items: how deep the row sits, how many hang from it, and whether they show. */
+  depth: number;
+  children: number;
+  open: boolean;
 }
 interface GroupItem {
   kind: "group";
@@ -72,14 +76,24 @@ type Item = RowItem | GroupItem | AddItem;
 
 const heightOf = (item: Item) => (item.kind === "group" ? GROUP_HEIGHT : ROW_HEIGHT);
 
-/** Stacks the lines of the body: rows, then the line that adds one; or the same under the name of each group. */
-function layOut(rows: Page[], groups: RowGroup[] | null, collapsed: ReadonlySet<string>, canAdd: boolean): { items: Item[]; height: number } {
+/**
+ * Stacks the lines of the body: rows, then the line that adds one; or the same under the name of each
+ * group. With sub-items, `nest` puts each row under its parent.
+ */
+function layOut(
+  rows: Page[],
+  groups: RowGroup[] | null,
+  collapsed: ReadonlySet<string>,
+  canAdd: boolean,
+  nest: ((rows: Page[]) => NestedRow[]) | null,
+  expanded: ReadonlySet<ID>,
+): { items: Item[]; height: number } {
   const items: Item[] = [];
   let top = 0;
   let index = 0;
   const stack = (list: Page[], group: RowGroup | null, addable: boolean) => {
-    for (const row of list) {
-      items.push({ kind: "row", id: group ? `${row.id}|${group.key}` : row.id, top, row, group, index: index++ });
+    for (const { row, depth, children } of nest ? nest(list) : list.map((row) => ({ row, depth: 0, children: 0 }))) {
+      items.push({ kind: "row", id: group ? `${row.id}|${group.key}` : row.id, top, row, group, index: index++, depth, children, open: expanded.has(row.id) });
       top += ROW_HEIGHT;
     }
     if (!addable) return;
@@ -129,6 +143,9 @@ interface RowActions {
   tab(id: string, prop: ID, backwards: boolean): void;
   open(rowId: ID): void;
   trash(rowId: ID): void;
+  /** Sub-items: shows or hides those of a row, and adds one under it. */
+  toggle(rowId: ID): void;
+  addChild(rowId: ID): void;
 }
 
 export function TableView({ database, view, db, rows, columns: allColumns, values, canEdit, canShape, embedded, update, openRow, addRow, fresh, onFreshHandled, onFilter }: ViewProps) {
@@ -153,7 +170,12 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
   const groups = useMemo(() => (grouping ? shownGroups(view, grouping, namedGroups(rows, grouping, values)) : null), [view, grouping, rows, values]);
   // Folding a group is a way of reading, not a setting of the view: each person keeps their own.
   const [collapsed, setCollapsed] = useLocalStorage<string[]>(`collapsed.${view.id}`, []);
-  const { items, height } = useMemo(() => layOut(rows, groups, new Set(collapsed), canEdit), [rows, groups, collapsed, canEdit]);
+  // Sub-items sit under their parent, folded until opened: like groups, each person keeps their own.
+  const parent = roleProperty(db.properties, "parent");
+  const [expandedList, setExpanded] = useLocalStorage<string[]>(`expanded.${view.id}`, []);
+  const expanded = useMemo(() => new Set(expandedList), [expandedList]);
+  const nest = useMemo(() => (parent ? (list: Page[]) => nestRows(list, parent, expanded, values) : null), [parent, expanded, values]);
+  const { items, height } = useMemo(() => layOut(rows, groups, new Set(collapsed), canEdit, nest, expanded), [rows, groups, collapsed, canEdit, nest, expanded]);
   const lines = useMemo(() => items.filter((item) => item.kind === "row"), [items]);
   const byId = useMemo(() => new Map(items.map((item) => [item.id, item])), [items]);
 
@@ -209,9 +231,9 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
   };
 
   // What the lines call back into. Read through a ref, so the callbacks themselves never change.
-  const live = useRef({ lines, columns, openRow });
+  const live = useRef({ lines, columns, openRow, addRow, parent, expandedList, setExpanded });
   useLayoutEffect(() => {
-    live.current = { lines, columns, openRow };
+    live.current = { lines, columns, openRow, addRow, parent, expandedList, setExpanded };
   });
 
   const move = useCallback((from: CellRef, dRow: number, dCol: number, wrap = false) => {
@@ -237,6 +259,16 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
       tab: (id, prop, backwards) => move({ id, prop }, 0, backwards ? -1 : 1, true),
       open: (rowId) => live.current.openRow(rowId),
       trash: (rowId) => void mutate([{ type: "page.trash", id: rowId }]),
+      toggle(rowId) {
+        const { expandedList: current, setExpanded } = live.current;
+        setExpanded(current.includes(rowId) ? current.filter((id) => id !== rowId) : [...current, rowId]);
+      },
+      addChild(rowId) {
+        const { parent, addRow, expandedList: current, setExpanded } = live.current;
+        if (!parent) return;
+        if (!current.includes(rowId)) setExpanded([...current, rowId]);
+        addRow({ [parent.id]: [rowId] });
+      },
     }),
     [move],
   );
@@ -408,6 +440,7 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
                   editing={active?.id === item.id ? editing : null}
                   faded={dragging?.row.id === item.row.id}
                   actions={actions}
+                  nested={parent !== undefined}
                 />
               ) : item.kind === "group" ? (
                 <GroupHeader
@@ -509,6 +542,7 @@ const TableRow = memo(function TableRow({
   editing,
   faded,
   actions,
+  nested,
 }: {
   item: RowItem;
   columns: Column[];
@@ -525,6 +559,8 @@ const TableRow = memo(function TableRow({
   editing: { seed: string | null } | null;
   faded: boolean;
   actions: RowActions;
+  /** The database has sub-items: titles leave room for the arrow that opens them. */
+  nested: boolean;
 }) {
   const { row } = item;
   // Who else is editing a value of this row: drawn over the line, so a name can stand above its cell.
@@ -541,6 +577,8 @@ const TableRow = memo(function TableRow({
   // The menu of a line exists from the first time it is asked for: a table draws dozens of lines and opens few menus.
   const [menu, setMenu] = useState<boolean | null>(null);
   const wasOpen = useRef(false);
+  // A new sub-item is named where it appears: it is made once the menu is gone, which would otherwise take the focus back to its button.
+  const naming = useRef(false);
 
   // Keyboard focus follows the selected cell whenever no editor has it.
   useEffect(() => {
@@ -590,10 +628,30 @@ const TableRow = memo(function TableRow({
           <DropdownMenu.Root open={menu} onOpenChange={setMenu}>
             <DropdownMenu.Trigger asChild>{handle}</DropdownMenu.Trigger>
             <DropdownMenu.Portal>
-              <DropdownMenu.Content align="start" sideOffset={4} className={cx(panel, "w-52 p-1")}>
+              <DropdownMenu.Content
+                align="start"
+                sideOffset={4}
+                className={cx(panel, "w-52 p-1")}
+                onCloseAutoFocus={(event) => {
+                  if (!naming.current) return;
+                  naming.current = false;
+                  event.preventDefault();
+                  actions.addChild(row.id);
+                }}
+              >
                 <DropdownMenu.Item className={menuItem} onSelect={() => actions.open(row.id)}>
                   <Maximize2 className="size-4 text-muted" /> {t("Ouvrir la page")}
                 </DropdownMenu.Item>
+                {canEdit && nested && (
+                  <DropdownMenu.Item
+                    className={menuItem}
+                    onSelect={() => {
+                      naming.current = true;
+                    }}
+                  >
+                    <ListTree className="size-4 text-muted" /> {t("Ajouter un sous-élément")}
+                  </DropdownMenu.Item>
+                )}
                 {canEdit && (
                   <DropdownMenu.Item className={menuItem} onSelect={() => void duplicatePage(row)}>
                     <Copy className="size-4 text-muted" /> {t("Dupliquer")}
@@ -630,17 +688,53 @@ const TableRow = memo(function TableRow({
               if (!isEditing) actions.edit(item.id, column.id, canEdit && opensEditor(property));
             }}
           >
-            <PropertyValue
-              page={row}
-              property={property}
-              values={values}
-              variant="cell"
-              readOnly={!canEdit}
-              editing={isEditing}
-              seed={isEditing ? editing.seed : null}
-              onEditing={(next) => actions.edit(item.id, column.id, next)}
-              onTab={(backwards) => actions.tab(item.id, column.id, backwards)}
-            />
+            {nested && property.type === "title" ? (
+              <div className="flex h-full min-w-0">
+                <div className="flex flex-none items-center justify-end" style={{ width: 22 + item.depth * 20 }}>
+                  {item.children > 0 && (
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      aria-expanded={item.open}
+                      aria-label={item.open ? t("Masquer les sous-éléments") : t("Afficher les sous-éléments")}
+                      title={plural(item.children, "{count} sous-élément", "{count} sous-éléments")}
+                      className="flex size-5 items-center justify-center rounded text-muted hover:bg-hover hover:text-ink"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        actions.toggle(row.id);
+                      }}
+                    >
+                      <ChevronRight className={cx("size-3.5 transition-transform", item.open && "rotate-90")} />
+                    </button>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <PropertyValue
+                    page={row}
+                    property={property}
+                    values={values}
+                    variant="cell"
+                    readOnly={!canEdit}
+                    editing={isEditing}
+                    seed={isEditing ? editing.seed : null}
+                    onEditing={(next) => actions.edit(item.id, column.id, next)}
+                    onTab={(backwards) => actions.tab(item.id, column.id, backwards)}
+                  />
+                </div>
+              </div>
+            ) : (
+              <PropertyValue
+                page={row}
+                property={property}
+                values={values}
+                variant="cell"
+                readOnly={!canEdit}
+                editing={isEditing}
+                seed={isEditing ? editing.seed : null}
+                onEditing={(next) => actions.edit(item.id, column.id, next)}
+                onTab={(backwards) => actions.tab(item.id, column.id, backwards)}
+              />
+            )}
             {property.type === "title" && !isEditing && (
               <button
                 type="button"

@@ -222,6 +222,10 @@ export interface ButtonAction {
   value: PropValue;
 }
 
+/** What a relation of a database to itself may stand for: sub-items hang from a parent, a task waits for those blocking it. */
+export const RELATION_ROLES = ["parent", "blocked_by"] as const;
+export type RelationRole = (typeof RELATION_ROLES)[number];
+
 export interface PropertyConfig {
   /** select, multi_select, status */
   options?: SelectOption[];
@@ -233,6 +237,10 @@ export interface PropertyConfig {
   reverseOf?: ID;
   /** relation: the mirror property in the other database, when the relation shows on both sides */
   pairedId?: ID;
+  /** relation: how many rows it may hold, when fewer than usual (a parent item: one) */
+  limit?: 1;
+  /** relation of a database to itself: what it says of a row (its parent item, the rows it waits for) */
+  role?: RelationRole;
   /** rollup: the relation to follow, the property to read there, and how to combine the values */
   relationId?: ID;
   targetId?: ID;
@@ -342,8 +350,9 @@ export interface ViewConfig {
   /** Gallery: what the top of a card shows: nothing, the page's cover, or the first image of a files property. */
   cardCover?: "none" | "cover" | ID | null;
   cardSize?: "small" | "medium" | "large";
-  /** Timeline: how much time the screen spans. */
+  /** Timeline: how much time the screen spans, and whether moving a task pushes those waiting on it. */
   timelineScale?: "week" | "month" | "quarter";
+  shiftDependents?: boolean;
   /** Chart: its kind, grouped by `groupBy`, measuring a count of rows or a number property. */
   chartType?: "bar" | "horizontal" | "line" | "donut";
   chartMeasure?: "count" | "sum" | "average";

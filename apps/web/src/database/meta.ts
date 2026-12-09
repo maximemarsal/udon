@@ -322,7 +322,8 @@ export function writeValue(page: Page, property: Property, value: PropValue): vo
       const current = isIdList(stored) ? stored : [];
       const linked = current.includes(page.id);
       if (linked === wanted.has(row.id)) continue;
-      const next = linked ? current.filter((id) => id !== page.id) : [...current, page.id];
+      // A relation that holds one row at most (a parent item) is moved here rather than added to.
+      const next = linked ? current.filter((id) => id !== page.id) : forward.config.limit === 1 ? [page.id] : [...current, page.id];
       ops.push({ type: "page.setProps", id: row.id, props: { [forward.id]: next.length ? next : null } });
     }
     if (ops.length) mutate(ops);

@@ -378,11 +378,11 @@ function idList(type: PropertyType, max: number, text: PropertyTypeDef["toText"]
   return {
     type,
     defaultConfig: () => ({}),
-    normalize(value) {
+    normalize(value, config) {
       if (value === null || value === undefined) return null;
       if (!isIdList(value)) fail(`${type} expects a list of ids`);
       const unique = [...new Set(value)];
-      if (unique.length > max) fail(`${type} has too many entries`);
+      if (unique.length > (config?.limit ?? max)) fail(`${type} has too many entries`);
       return unique.length === 0 ? null : unique;
     },
     ...keyed(text),

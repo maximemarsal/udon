@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyOps, chartSeries, createDatabaseOps, emptyRecords, formQuestions, isAnswered, newId, positionBetween, rowSpan, type OpContext } from "../src";
+import { applyOps, chartSeries, createDatabaseOps, emptyRecords, formQuestions, isAnswered, nestRows, newId, positionBetween, readValue, relationRoleOps, roleProperty, rowSpan, shiftDependents, type OpContext } from "../src";
 
 const alice: OpContext = { workspaceId: newId(), userId: "alice", now: "2026-12-09T10:00:00.000Z" };
 const bob: OpContext = { ...alice, userId: "bob" };
@@ -108,5 +108,98 @@ describe("a form", () => {
     expect(renewed.views[view.id]!.config.formBy).toBe("bob");
     const closed = applyOps(renewed, [{ type: "view.update", id: view.id, patch: { config: { formToken: null } } }], bob);
     expect(closed.views[view.id]!.config).not.toHaveProperty("formBy");
+  });
+});
+
+describe("sub-items", () => {
+  function tree() {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Projet", titlePropertyName: "Tâche", viewName: "Table" });
+    let records = applyOps(emptyRecords(), created.ops, alice);
+    const properties = () => Object.values(records.properties).filter((item) => item.databaseId === created.databaseId);
+    records = applyOps(records, relationRoleOps(created.databaseId, properties(), "parent", { forward: "Élément parent", mirror: "Sous-éléments" }), alice);
+    const parent = roleProperty(properties(), "parent")!;
+    const mirror = properties().find((item) => item.config.reverseOf === parent.id)!;
+    const [a, b, c, d] = [newId(), newId(), newId(), newId()];
+    records = applyOps(
+      records,
+      [
+        { type: "page.create", id: a, parentId: created.databaseId, kind: "page", title: "Cuisine", position: "a0" },
+        { type: "page.create", id: b, parentId: created.databaseId, kind: "page", title: "Démolition", position: "a1", props: { [parent.id]: [a] } },
+        { type: "page.create", id: c, parentId: created.databaseId, kind: "page", title: "Évacuer les gravats", position: "a2", props: { [parent.id]: [b] } },
+        { type: "page.create", id: d, parentId: created.databaseId, kind: "page", title: "Salle de bain", position: "a3" },
+      ],
+      alice,
+    );
+    return { records, created, parent, mirror, a, b, c, d };
+  }
+
+  it("hang from one parent, never from themselves", () => {
+    const { records, parent, mirror, a, b, d } = tree();
+    expect(parent.config).toMatchObject({ role: "parent", limit: 1, pairedId: mirror.id });
+    expect(readValue(records.pages[a]!, mirror, { records })).toEqual([b]);
+    expect(() => applyOps(records, [{ type: "page.setProps", id: b, props: { [parent.id]: [a, d] } }], alice)).toThrow(/too many/);
+    expect(() => applyOps(records, [{ type: "page.setProps", id: a, props: { [parent.id]: [a] } }], alice)).toThrow(/own parent/);
+    // A role belongs to a relation of the database to itself.
+    expect(() => applyOps(records, [{ type: "property.update", id: mirror.id, patch: { config: { role: "parent" } } }], alice)).toThrow(/role/);
+  });
+
+  it("are shown under their parent while it is open", () => {
+    const { records, parent, a, b, c, d } = tree();
+    const rows = [a, b, c, d].map((id) => records.pages[id]!);
+    const shape = (expanded: string[]) => nestRows(rows, parent, new Set(expanded)).map((item) => [item.row.title, item.depth, item.children]);
+    expect(shape([])).toEqual([
+      ["Cuisine", 0, 1],
+      ["Salle de bain", 0, 0],
+    ]);
+    expect(shape([a, b])).toEqual([
+      ["Cuisine", 0, 1],
+      ["Démolition", 1, 1],
+      ["Évacuer les gravats", 2, 0],
+      ["Salle de bain", 0, 0],
+    ]);
+    // A sub-item whose parent is filtered out stands at the top.
+    expect(nestRows([b, c, d].map((id) => records.pages[id]!), parent, new Set()).map((item) => item.row.title)).toEqual(["Démolition", "Salle de bain"]);
+    // Rows that are each other's parents still show.
+    const looped = applyOps(records, [{ type: "page.setProps", id: a, props: { [parent.id]: [c] } }], alice);
+    const shown = nestRows([a, b, c, d].map((id) => looped.pages[id]!), parent, new Set([a, b, c]));
+    expect(shown.map((item) => item.row.title).sort()).toEqual(["Cuisine", "Démolition", "Évacuer les gravats", "Salle de bain"].sort());
+  });
+});
+
+describe("dependencies", () => {
+  it("push the tasks waiting on one that ends later, keeping their length", () => {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween(null, null), title: "Chantier", titlePropertyName: "Tâche", viewName: "Table" });
+    let records = applyOps(emptyRecords(), created.ops, alice);
+    const properties = () => Object.values(records.properties).filter((item) => item.databaseId === created.databaseId);
+    const when = newId();
+    records = applyOps(records, [{ type: "property.create", id: when, databaseId: created.databaseId, name: "Dates", propertyType: "date", position: "a5" }], alice);
+    records = applyOps(records, relationRoleOps(created.databaseId, properties(), "blocked_by", { forward: "Bloqué par", mirror: "Bloque" }), alice);
+    const blockedBy = roleProperty(properties(), "blocked_by")!;
+    const [plumbing, tiles, paint, roof] = [newId(), newId(), newId(), newId()];
+    records = applyOps(
+      records,
+      [
+        { type: "page.create", id: plumbing, parentId: created.databaseId, kind: "page", title: "Plomberie", position: "a0", props: { [when]: { start: "2026-12-01", end: "2026-12-03" } } },
+        { type: "page.create", id: tiles, parentId: created.databaseId, kind: "page", title: "Carrelage", position: "a1", props: { [when]: { start: "2026-12-04", end: "2026-12-05" }, [blockedBy.id]: [plumbing] } },
+        { type: "page.create", id: paint, parentId: created.databaseId, kind: "page", title: "Peinture", position: "a2", props: { [when]: { start: "2026-12-06T09:00:00.000Z", includeTime: true }, [blockedBy.id]: [tiles] } },
+        { type: "page.create", id: roof, parentId: created.databaseId, kind: "page", title: "Toiture", position: "a3", props: { [when]: { start: "2026-12-20" }, [blockedBy.id]: [plumbing] } },
+      ],
+      alice,
+    );
+    const rows = [plumbing, tiles, paint, roof].map((id) => records.pages[id]!);
+    const date = records.properties[when]!;
+    // Plumbing takes two more days: tiling moves two days, painting after it; the roof had room.
+    const shifted = shiftDependents(rows, date, blockedBy, new Map([[plumbing, { start: "2026-12-01", end: "2026-12-05" }]]));
+    expect(Object.fromEntries(shifted)).toEqual({
+      [tiles]: { start: "2026-12-06", end: "2026-12-07" },
+      [paint]: { start: "2026-12-08T09:00:00.000Z", includeTime: true },
+    });
+    // Ending earlier pushes nothing.
+    expect(shiftDependents(rows, date, blockedBy, new Map([[plumbing, { start: "2026-12-01", end: "2026-12-02" }]])).size).toBe(0);
+    expect(() => applyOps(records, [{ type: "page.setProps", id: tiles, props: { [blockedBy.id]: [tiles] } }], alice)).toThrow(/own blocker/);
+    // Tasks waiting on each other are pushed a bounded number of times.
+    const looped = applyOps(records, [{ type: "page.setProps", id: plumbing, props: { [blockedBy.id]: [paint] } }], alice);
+    const again = shiftDependents([plumbing, tiles, paint, roof].map((id) => looped.pages[id]!), date, blockedBy, new Map([[plumbing, { start: "2026-12-01", end: "2026-12-05" }]]));
+    expect(again.has(tiles)).toBe(true);
   });
 });

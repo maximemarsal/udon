@@ -204,6 +204,21 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
   corbeille, que la vue change de type ou que le lien est fermé. Seuls le titre, la description et les
   questions sortent ; dix réponses par adresse et par dix minutes. Une copie de la base ne reprend pas le lien.
 
+## Sous-éléments et dépendances
+
+- Ce sont deux relations ordinaires de la base vers elle-même, avec leur miroir, marquées d'un rôle
+  (`config.role` : `parent` ou `blocked_by`, créées par `relationRoleOps`). Rien d'autre n'est stocké :
+  les désactiver supprime les deux propriétés. Le réducteur n'accepte un rôle que sur une relation directe
+  de la base vers elle-même et refuse qu'une ligne soit son propre parent ou se bloque elle-même.
+- L'élément parent est limité à une ligne (`config.limit: 1`), y compris quand on l'écrit depuis le
+  miroir « Sous-éléments ». La table imbrique les lignes (`nestRows`) : un parent filtré laisse ses
+  enfants à la racine et une boucle de parents ne fait pas disparaître de ligne. Les lignes dépliées
+  sont retenues par vue, sur l'appareil.
+- La chronologie trace une flèche de chaque tâche vers celles qui l'attendent, en rouge quand elles se
+  chevauchent. Déplacer une tâche repousse au lendemain de sa fin celles qui commençaient avant, en
+  gardant leur durée, de proche en proche (`shiftDependents`), dans une seule transaction : une seule
+  annulation revient en arrière. L'option se coupe par vue (`shiftDependents`).
+
 ## Vues liées et blocs synchronisés
 
 Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce contenu.

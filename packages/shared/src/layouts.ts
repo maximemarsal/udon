@@ -1,5 +1,8 @@
-import { isDateValue, readValue, type ValueContext } from "./properties";
-import type { Page, Property, PropValue, View } from "./types";
+import { newId, positionsAfter } from "./factories";
+import { dayString, toJsDate } from "./formula";
+import type { Op } from "./ops";
+import { isDateValue, isIdList, readValue, type ValueContext } from "./properties";
+import type { DateValue, ID, Page, Property, PropValue, RelationRole, View } from "./types";
 import { groupRows, viewColumns, type RowGroup } from "./views";
 
 // ------------------------------------------------------------------ forms
@@ -83,3 +86,133 @@ export function rowSpan(row: Page, property: Property, ctx: ValueContext = {}): 
   return null;
 }
 
+/** Moves a stored date by whole days, keeping its time of day. */
+export function shiftDay(value: string, days: number): string {
+  const date = toJsDate(value);
+  if (!date) return value;
+  date.setDate(date.getDate() + days);
+  return value.length > 10 ? date.toISOString() : dayString(date);
+}
+
+const dayOf = (text: string) => text.slice(0, 10);
+const daysFrom = (from: string, to: string) => Math.round((toJsDate(to)!.getTime() - toJsDate(from)!.getTime()) / 86_400_000);
+
+// ------------------------------------------------------------------ sub-items and dependencies
+
+/** The relation of a database to itself that holds a role: the parent of each row, or the rows it waits for. */
+export function roleProperty(properties: Property[], role: RelationRole): Property | undefined {
+  return properties.find((property) => property.type === "relation" && property.config.role === role && property.config.databaseId === property.databaseId && !property.config.reverseOf);
+}
+
+/**
+ * Turns on sub-items or dependencies: a relation of the database to itself, and its other side.
+ * A parent item is one row; a task may wait for several.
+ */
+export function relationRoleOps(databaseId: ID, properties: Property[], role: RelationRole, names: { forward: string; mirror: string }): Op[] {
+  const forward = newId();
+  const mirror = newId();
+  const last = [...properties].sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : 0)).at(-1)?.position;
+  const [first, second] = positionsAfter(last, 2) as [string, string];
+  return [
+    { type: "property.create", id: forward, databaseId, name: names.forward, propertyType: "relation", position: first, config: { databaseId, role, ...(role === "parent" ? { limit: 1 as const } : {}) } },
+    { type: "property.create", id: mirror, databaseId, name: names.mirror, propertyType: "relation", position: second, config: { databaseId, reverseOf: forward } },
+    { type: "property.update", id: forward, patch: { config: { pairedId: mirror } } },
+  ];
+}
+
+export interface NestedRow {
+  row: Page;
+  depth: number;
+  /** How many of the rows given hang directly from this one. */
+  children: number;
+}
+
+/**
+ * Rows as a tree of sub-items, in the order given at each level: a row whose parent is among the
+ * rows sits under it, shown while its parent is `expanded`; any other row is at the top. Rows that
+ * are each other's parents, which no edit should make but a merge could, stand at the top too.
+ */
+export function nestRows(rows: Page[], parent: Property, expanded: ReadonlySet<ID>, ctx: ValueContext = {}): NestedRow[] {
+  const present = new Set(rows.map((row) => row.id));
+  const parentOf = new Map<ID, ID>();
+  const children = new Map<ID, Page[]>();
+  for (const row of rows) {
+    const value = readValue(row, parent, ctx);
+    const id = isIdList(value) ? value.find((item) => item !== row.id && present.has(item)) : undefined;
+    if (!id) continue;
+    parentOf.set(row.id, id);
+    const list = children.get(id);
+    if (list) list.push(row);
+    else children.set(id, [row]);
+  }
+  // Rows reached from the top, whatever is folded: the others are caught in a loop of parents.
+  const reached = new Set<ID>();
+  const reach = (row: Page) => {
+    if (reached.has(row.id)) return;
+    reached.add(row.id);
+    for (const child of children.get(row.id) ?? []) reach(child);
+  };
+  for (const row of rows) if (!parentOf.has(row.id)) reach(row);
+
+  const out: NestedRow[] = [];
+  const placed = new Set<ID>();
+  const place = (row: Page, depth: number) => {
+    if (placed.has(row.id)) return;
+    placed.add(row.id);
+    const below = children.get(row.id) ?? [];
+    out.push({ row, depth, children: below.length });
+    if (expanded.has(row.id)) for (const child of below) place(child, depth + 1);
+  };
+  for (const row of rows) if (!parentOf.has(row.id) || !reached.has(row.id)) place(row, 0);
+  return out;
+}
+
+/**
+ * New dates for the tasks waiting on those whose dates changed (`moved`): a task that would start
+ * before the one it waits for is over is pushed to the day after, keeping its length, and so on
+ * down the chain. Tasks with room to spare stay where they are.
+ */
+export function shiftDependents(rows: Page[], date: Property, blockedBy: Property, moved: ReadonlyMap<ID, DateValue>, ctx: ValueContext = {}): Map<ID, DateValue> {
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const waiting = new Map<ID, ID[]>();
+  for (const row of rows) {
+    const blockers = readValue(row, blockedBy, ctx);
+    if (!isIdList(blockers)) continue;
+    for (const id of blockers) {
+      if (id === row.id) continue;
+      const list = waiting.get(id);
+      if (list) list.push(row.id);
+      else waiting.set(id, [row.id]);
+    }
+  }
+  const dates = new Map(moved);
+  const valueOf = (id: ID) => {
+    if (dates.has(id)) return dates.get(id)!;
+    const row = byId.get(id);
+    const value = row ? readValue(row, date, ctx) : null;
+    return isDateValue(value) ? value : null;
+  };
+  const shifted = new Map<ID, DateValue>();
+  // A loop of tasks waiting on one another would push them for ever: each moves a bounded number of times.
+  const moves = new Map<ID, number>();
+  const queue = [...moved.keys()];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    const blocker = valueOf(id);
+    if (!blocker) continue;
+    const end = dayOf(blocker.end ?? blocker.start);
+    for (const next of waiting.get(id) ?? []) {
+      const task = valueOf(next);
+      if (!task || dayOf(task.start) > end || moved.has(next)) continue;
+      const count = (moves.get(next) ?? 0) + 1;
+      if (count > rows.length) continue;
+      moves.set(next, count);
+      const days = daysFrom(dayOf(task.start), end) + 1;
+      const value: DateValue = { ...task, start: shiftDay(task.start, days), ...(task.end ? { end: shiftDay(task.end, days) } : {}) };
+      dates.set(next, value);
+      shifted.set(next, value);
+      queue.push(next);
+    }
+  }
+  return shifted;
+}

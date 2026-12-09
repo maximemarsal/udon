@@ -114,6 +114,7 @@ function normalizeProps(
   databaseId: ID,
   input: Record<ID, PropValue>,
   ctx: OpContext,
+  rowId: ID,
   previous: Record<ID, PropValue> = {},
 ): Record<ID, PropValue> {
   const result: Record<ID, PropValue> = {};
@@ -127,6 +128,7 @@ function normalizeProps(
       if (def.computed) throw new OpError("invalid", `property "${property.name}" cannot be written`);
       if (isMirror(property)) throw new OpError("invalid", `property "${property.name}" mirrors a relation: change it from the other side`);
       const value = def.normalize(raw, property.config);
+      if (property.config.role && isIdList(value) && value.includes(rowId)) throw new OpError("invalid", `a row cannot be its own ${property.config.role === "parent" ? "parent" : "blocker"}`);
       // A reminder is for whoever sets it, whatever the operation says.
       result[propertyId] = isDateValue(value) ? ownReminder(value, asDate(previous[propertyId]), ctx.userId) : value;
     } catch (error) {
@@ -135,6 +137,14 @@ function normalizeProps(
     }
   }
   return result;
+}
+
+/** Sub-items and dependencies are links between rows of one database, kept on the side that stores them. */
+function assertRole(property: Property): void {
+  if (!property.config.role) return;
+  if (property.type !== "relation" || property.config.databaseId !== property.databaseId || property.config.reverseOf) {
+    throw new OpError("invalid", "only a relation of a database to itself, on the side that stores it, has a role");
+  }
 }
 
 const asDate = (value: PropValue | undefined) => (isDateValue(value) ? value : null);
@@ -242,7 +252,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       }
       if (op.template && !databaseId) throw new OpError("invalid", "only a row of a database can be a template");
       if (op.teamspace && (op.parentId !== null || op.kind !== "page")) throw new OpError("invalid", "a teamspace is a page of the top level");
-      const props = databaseId && op.props ? mergeProps({}, normalizeProps(records, databaseId, op.props, ctx)) : {};
+      const props = databaseId && op.props ? mergeProps({}, normalizeProps(records, databaseId, op.props, ctx, op.id)) : {};
       const page: Page = {
         id: op.id,
         workspaceId: ctx.workspaceId,
@@ -286,7 +296,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
     case "page.setProps": {
       const page = getPage(records, op.id, ctx);
       if (!page.databaseId) throw new OpError("invalid", `page ${op.id} is not a database row`);
-      const patch = normalizeProps(records, page.databaseId, op.props, ctx, page.props);
+      const patch = normalizeProps(records, page.databaseId, op.props, ctx, page.id, page.props);
       return putPage(records, { ...touch(page, ctx), props: mergeProps(page.props, patch) });
     }
 
@@ -362,6 +372,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         position: op.position,
         seq: 0,
       };
+      assertRole(property);
       if (property.type !== "unique_id") return putProperty(records, property);
       // The rows that already exist are numbered now; later ones as they are created.
       const { config, values } = convertColumn(rowsOf(records, database.id, { templates: false }), property, "unique_id", property.config);
@@ -399,6 +410,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       } else if (op.patch.config !== undefined) {
         next.config = mergeConfig(next.config, op.patch.config);
       }
+      assertRole(next);
       let result = putProperty(records, next);
       for (const [rowId, value] of converted ?? []) {
         const row = result.pages[rowId]!;
