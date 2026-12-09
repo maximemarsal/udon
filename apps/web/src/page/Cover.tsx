@@ -21,10 +21,10 @@ const GRADIENTS: Record<string, { label: string; css: string }> = {
 };
 const GRADIENT_PREFIX = "gradient:";
 
-type CoverLook = { kind: "gradient"; css: string } | { kind: "image"; url: string };
+export type CoverLook = { kind: "gradient"; css: string } | { kind: "image"; url: string };
 
 /** What a stored cover value shows. Anything that is neither a known gradient nor an image address shows nothing. */
-function lookOf(cover: string | null): CoverLook | null {
+export function lookOf(cover: string | null): CoverLook | null {
   if (!cover) return null;
   if (cover.startsWith(GRADIENT_PREFIX)) {
     const gradient = GRADIENTS[cover.slice(GRADIENT_PREFIX.length)];

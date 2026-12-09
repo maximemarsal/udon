@@ -18,7 +18,8 @@ pas de fonctions verrouillées.
   équations, images et fichiers, signets, intégrations, sous-pages, table des matières, mentions,
   blocs synchronisés entre pages ; menu « / », poignée de bloc, sélection de plusieurs blocs,
   raccourcis Markdown et collage de Markdown
-- **Bases de données** : dans une page ou en pleine page ; vues table, tableau kanban et calendrier ;
+- **Bases de données** : dans une page ou en pleine page ; vues table, tableau kanban, calendrier,
+  galerie, liste, chronologie, graphique et formulaire (avec un lien public pour répondre sans compte) ;
   22 types de propriétés dont relations, agrégations, formules, statut, personnes, fichiers, boutons ;
   filtres, tris, groupement, calculs, import et export CSV ; vues liées (la même base affichée ailleurs
   avec d'autres réglages) ; table fluide sur plusieurs milliers de lignes ; chaque ligne est aussi une page

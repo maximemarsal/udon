@@ -189,6 +189,21 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
 - Le client indexe les lignes et les propriétés par base, et ne recalcule une vue que si sa base, ou une base
   que ses relations atteignent, a changé. Un tri lit chaque valeur une fois par ligne, pas à chaque comparaison.
 
+## Galerie, liste, chronologie, graphique, formulaire
+
+- Toutes les vues reçoivent les mêmes lignes, déjà filtrées et triées ; leurs réglages propres vivent dans
+  `views.config` (`cardCover`, `timelineScale`, `chartType`…). La chronologie lit la date choisie
+  (`dateBy`) du début à la fin ; le graphique groupe comme un tableau kanban (`groupBy`, `groupRows`) et
+  compte les lignes ou additionne un nombre (`chartSeries`). Il est dessiné à la main, sans bibliothèque.
+- Un formulaire pose les propriétés visibles que l'on peut remplir sans rien voir de l'espace (texte,
+  nombre, sélection, date, case, lien, e-mail, téléphone : `formQuestions`) ; chaque réponse est une ligne.
+- Son **lien public** (`formToken`, 256 bits) ouvre `/form/<jeton>` sans compte. L'ouvrir demande l'accès
+  complet à la base, comme publier une page. Le réducteur note qui l'a ouvert (`formBy`, jamais pris de
+  l'opération) : les réponses sont des transactions ordinaires en son nom, validées comme toute écriture,
+  et le lien cesse de répondre dès que cette personne perd le droit d'écrire, que la base part à la
+  corbeille, que la vue change de type ou que le lien est fermé. Seuls le titre, la description et les
+  questions sortent ; dix réponses par adresse et par dix minutes. Une copie de la base ne reprend pas le lien.
+
 ## Vues liées et blocs synchronisés
 
 Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce contenu.

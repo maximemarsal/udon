@@ -32,10 +32,14 @@ import {
 import {
   AtSign,
   Calendar,
+  ChartColumn,
+  ChartGantt,
+  ClipboardList,
   CircleChevronDown,
   Clock,
   Columns3,
   Hash,
+  LayoutGrid,
   Link2,
   List,
   ListOrdered,
@@ -96,6 +100,11 @@ export const viewMeta: Record<ViewType, { label: string; icon: LucideIcon }> = {
   table: { label: t("Table"), icon: Table2 },
   board: { label: tContext("vue", "Tableau"), icon: Columns3 },
   calendar: { label: t("Calendrier"), icon: Calendar },
+  gallery: { label: t("Galerie"), icon: LayoutGrid },
+  list: { label: t("Liste"), icon: List },
+  timeline: { label: t("Chronologie"), icon: ChartGantt },
+  chart: { label: t("Graphique"), icon: ChartColumn },
+  form: { label: t("Formulaire"), icon: ClipboardList },
 };
 
 export const statusGroupLabels: Record<StatusGroup, string> = { todo: t("À faire"), in_progress: t("En cours"), done: t("Terminé") };
@@ -364,7 +373,8 @@ export function newPropertyOp(databaseId: ID, existing: Property[], type: Proper
 export function shownColumns(view: View, properties: Property[]) {
   const chosen = new Set((view.config.properties ?? []).filter((setting) => setting.visible).map((setting) => setting.id));
   return viewColumns(view, properties).map((column) =>
-    view.type === "table" || column.property.type === "title" || chosen.has(column.id) ? column : { ...column, visible: false },
+    // A table and a form show every property until told otherwise; cards only those chosen.
+    view.type === "table" || view.type === "form" || column.property.type === "title" || chosen.has(column.id) ? column : { ...column, visible: false },
   );
 }
 

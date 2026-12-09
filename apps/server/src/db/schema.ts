@@ -243,7 +243,11 @@ export const views = pgTable(
     position: text("position").notNull(),
     seq: bigint("seq", { mode: "number" }).notNull().default(0),
   },
-  (table) => [index("views_database_idx").on(table.databaseId)],
+  (table) => [
+    index("views_database_idx").on(table.databaseId),
+    // The public link of a form is looked up by its secret.
+    index("views_form_token_idx").on(sql`(${table.config}->>'formToken')`),
+  ],
 );
 
 /** Collaborative body of a page: the encoded Yjs document. */

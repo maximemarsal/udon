@@ -1177,3 +1177,89 @@ describe("teamspaces", () => {
     expect(await alice.tx(workspaceId, [{ type: "page.trash", id: team }])).toMatchObject({ status: 200 });
   });
 });
+
+describe("forms", () => {
+  it("lets anyone with the link answer a form, each answer a row added in the publisher's name", async () => {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween("a6", null), title: "Demandes de devis", titlePropertyName: "Nom", viewName: "Table" });
+    const kind = newId();
+    const budget = newId();
+    const notes = newId();
+    const [kitchen, bathroom] = [newId(), newId()];
+    const form = newId();
+    const titleId = (created.ops.find((op) => op.type === "property.create") as { id: string }).id;
+    expect(
+      await alice.tx(workspaceId, [
+        ...created.ops,
+        {
+          type: "property.create",
+          id: kind,
+          databaseId: created.databaseId,
+          name: "Travaux",
+          propertyType: "select",
+          config: { options: [{ id: kitchen, name: "Cuisine", color: "blue" }, { id: bathroom, name: "Salle de bain", color: "green" }] },
+          position: "a1",
+        },
+        { type: "property.create", id: budget, databaseId: created.databaseId, name: "Budget", propertyType: "number", position: "a2" },
+        { type: "property.create", id: notes, databaseId: created.databaseId, name: "Notes internes", propertyType: "text", position: "a3" },
+        {
+          type: "view.create",
+          id: form,
+          databaseId: created.databaseId,
+          name: "Formulaire",
+          viewType: "form",
+          position: "a5",
+          config: {
+            properties: [
+              { id: titleId, visible: true },
+              { id: kind, visible: true },
+              { id: budget, visible: true },
+              { id: notes, visible: false },
+            ],
+            formRequired: [kind],
+            formTitle: "Votre projet",
+            formToken: "f".repeat(43),
+            // Claimed by the operation, overwritten by the reducer.
+            formBy: bob.userId,
+          },
+        },
+      ]),
+    ).toMatchObject({ status: 200 });
+
+    const visitor = (method: string, body?: unknown) =>
+      fetch(`${base}/api/forms/${"f".repeat(43)}`, { method, headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) }).then(async (response) => ({
+        status: response.status,
+        data: (await response.json()) as { title?: string; questions?: { id: string; name: string; required: boolean }[] },
+      }));
+    const read = await visitor("GET");
+    expect(read).toMatchObject({ status: 200, data: { title: "Votre projet" } });
+    // What the form does not ask stays out of sight.
+    expect(read.data.questions!.map((question) => [question.name, question.required])).toEqual([
+      ["Nom", false],
+      ["Travaux", true],
+      ["Budget", false],
+    ]);
+
+    expect(await visitor("POST", { answers: { [titleId]: "Mme Leroy" } })).toMatchObject({ status: 400 });
+    expect(await visitor("POST", { answers: { [titleId]: "Mme Leroy", [kind]: "pas une option" } })).toMatchObject({ status: 400 });
+    expect(await visitor("POST", { answers: { [titleId]: "Mme Leroy", [kind]: bathroom, [budget]: 8500, [notes]: "client prioritaire" } })).toMatchObject({ status: 201 });
+
+    const rows = await alice.request<{ rows: { title: string; createdBy: string; props: Record<string, unknown> }[] }>("GET", `/api/databases/${created.databaseId}/snapshot`);
+    expect(rows).toMatchObject({ status: 200 });
+    const answer = rows.data.rows.find((row) => row.title === "Mme Leroy")!;
+    expect(answer.createdBy).toBe(alice.userId);
+    expect(answer.props).toMatchObject({ [kind]: bathroom, [budget]: 8500 });
+    expect(answer.props[notes]).toBeUndefined();
+
+    // Someone who may only write in the database cannot open it to everyone.
+    expect(await alice.tx(workspaceId, [{ type: "page.setAccess", id: created.databaseId, access: { restricted: false, members: "write", grants: {} } }])).toMatchObject({ status: 200 });
+    expect(await bob.tx(workspaceId, [{ type: "view.update", id: form, patch: { config: { formToken: "g".repeat(43) } } }])).toMatchObject({ status: 403 });
+    expect(await bob.tx(workspaceId, [{ type: "view.update", id: form, patch: { config: { formTitle: "Votre chantier" } } }])).toMatchObject({ status: 200 });
+    expect(await visitor("GET")).toMatchObject({ status: 200, data: { title: "Votre chantier" } });
+
+    // Closed, the link answers as if it had never existed.
+    expect(await alice.tx(workspaceId, [{ type: "view.update", id: form, patch: { config: { formToken: null } } }])).toMatchObject({ status: 200 });
+    expect(await visitor("GET")).toMatchObject({ status: 404 });
+    expect(await visitor("POST", { answers: { [titleId]: "Encore" } })).toMatchObject({ status: 404 });
+    expect(await fetch(`${base}/api/forms/court`).then((response) => response.status)).toBe(404);
+  });
+});

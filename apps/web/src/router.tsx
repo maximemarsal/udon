@@ -3,6 +3,7 @@ import { t } from "./i18n";
 import { ROOT, useTree } from "./lib/hooks";
 import { setHomeNavigation, useStore } from "./lib/store";
 import { PageScreen } from "./page/PageScreen";
+import { PublicForm } from "./public/PublicForm";
 import { PublicPage } from "./public/PublicPage";
 import { BootError, FirstRun, FullPageSpinner, InviteScreen, Login, NoWorkspace, ResetPasswordScreen, Setup } from "./screens/Auth";
 import { createPage, Shell } from "./shell/Shell";
@@ -58,8 +59,11 @@ const resetRoute = createRoute({ getParentRoute: () => rootRoute, path: "/reset/
 /** A page read through its public link: no account, no workspace around it. */
 export const publicRoute = createRoute({ getParentRoute: () => rootRoute, path: "/public/$token", component: PublicPage });
 
+/** A form answered through its public link, without an account. */
+const formRoute = createRoute({ getParentRoute: () => rootRoute, path: "/form/$token", component: PublicForm });
+
 export const router = createRouter({
-  routeTree: rootRoute.addChildren([appRoute.addChildren([homeRoute, pageRoute]), inviteRoute, resetRoute, publicRoute]),
+  routeTree: rootRoute.addChildren([appRoute.addChildren([homeRoute, pageRoute]), inviteRoute, resetRoute, publicRoute, formRoute]),
   defaultPreload: false,
 });
 

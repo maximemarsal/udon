@@ -138,11 +138,11 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
       de réception (et par e-mail s'ils restent non lus)
 - [x] Plusieurs espaces par instance (créer, renommer, supprimer, passer de l'un à l'autre), espaces d'équipe
       ouverts ou fermés
-- [ ] Vues galerie, liste, timeline, graphiques, formulaires
+- [x] Vues galerie, liste, chronologie (barres à déplacer et étirer), graphiques (colonnes, barres, courbe,
+      anneau ; nombre, somme ou moyenne) et formulaires (réponses des membres, ou de tous par un lien public)
 - [ ] Sous-éléments et dépendances entre lignes
 - [ ] Automatisations de base
 
 ## Plus tard
 
-Hors-ligne, SSO, applications mobiles et bureau, automatisations, vues supplémentaires
-(timeline, galerie, liste, graphiques, formulaires), pages publiées avec domaine personnalisé.
+Hors-ligne, SSO, applications mobiles et bureau, pages publiées avec domaine personnalisé.

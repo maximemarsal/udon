@@ -3,7 +3,7 @@ import { MAX_OPTIONS } from "./limits";
 import type { Op } from "./ops";
 import { InvalidValueError, isDateValue, isIdList, isMirror, requirePropertyDef } from "./properties";
 import { ownReminder } from "./reminders";
-import { applyFormat, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View } from "./types";
+import { applyFormat, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View, type ViewConfig } from "./types";
 
 export interface OpContext {
   workspaceId: ID;
@@ -466,7 +466,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         linkId: op.linkId ?? null,
         name: op.name,
         type: op.viewType,
-        config: op.config ?? {},
+        config: publishedBy(op.config ?? {}, {}, ctx),
         position: op.position,
         seq: 0,
       };
@@ -479,7 +479,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       if (op.patch.name !== undefined) next.name = op.patch.name;
       if (op.patch.viewType !== undefined) next.type = op.patch.viewType;
       if (op.patch.position !== undefined) next.position = op.patch.position;
-      if (op.patch.config !== undefined) next.config = mergeConfig(view.config, op.patch.config);
+      if (op.patch.config !== undefined) next.config = publishedBy(mergeConfig(view.config, op.patch.config), view.config, ctx);
       return putView(records, next);
     }
 
@@ -623,4 +623,15 @@ export function referencedIds(op: Op): {
       break;
   }
   return refs;
+}
+
+/**
+ * A form's public link adds rows in the name of whoever published it: the reducer writes who that
+ * is from the author of the operation, never from what it carries, and keeps it while the link stays.
+ */
+function publishedBy(config: ViewConfig, previous: ViewConfig, ctx: OpContext): ViewConfig {
+  const { formBy: _claimed, ...rest } = config;
+  if (!rest.formToken) return rest;
+  const by = rest.formToken === previous.formToken && previous.formBy ? previous.formBy : ctx.userId;
+  return { ...rest, formBy: by };
 }

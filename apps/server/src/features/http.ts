@@ -1,4 +1,5 @@
 import type { ID } from "@app/shared";
+import type { HttpBindings } from "@hono/node-server";
 import type { Context } from "hono";
 import { z } from "zod";
 import type { Deps } from "../app";
@@ -42,4 +43,17 @@ export async function requireWorkspace(deps: Deps, c: Context, userId: ID): Prom
   const access = await workspaceAccess(deps.db, userId, workspaceId);
   if (!canRead(access)) throw new ApiError(404, "Espace introuvable.");
   return { workspaceId, access };
+}
+
+/**
+ * The address a request comes from, for rate limiting. Headers are written by whoever sends the
+ * request, so they count only when the operator says a reverse proxy stands in front, and then
+ * only the last entry of `X-Forwarded-For`: the one that proxy added itself.
+ */
+export function clientAddress(c: Context, trustProxy: boolean): string | null {
+  if (trustProxy) {
+    const forwarded = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim();
+    if (forwarded) return forwarded;
+  }
+  return (c.env as Partial<HttpBindings> | undefined)?.incoming?.socket.remoteAddress ?? null;
 }

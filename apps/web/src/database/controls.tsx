@@ -494,7 +494,7 @@ type Column = ViewPropertySetting & { property: Property };
 
 const setting = (column: Column, visible = column.visible): ViewPropertySetting => (column.width === undefined ? { id: column.id, visible } : { id: column.id, visible, width: column.width });
 
-export function PropertiesPanel({ columns, update, cards }: { columns: Column[]; update: UpdateView; cards: boolean }) {
+export function PropertiesPanel({ columns, update, heading }: { columns: Column[]; update: UpdateView; heading: string }) {
   const sensors = useHandleSensors(4);
   const movable = columns.filter((column) => column.property.type !== "title");
   const pinned = columns.filter((column) => column.property.type === "title");
@@ -510,7 +510,7 @@ export function PropertiesPanel({ columns, update, cards }: { columns: Column[];
   return (
     <div className="p-1">
       <div className="flex items-center">
-        <span className={cx(menuLabel, "flex-1")}>{cards ? t("Propriétés affichées sur les cartes") : t("Colonnes de cette vue")}</span>
+        <span className={cx(menuLabel, "flex-1")}>{heading}</span>
         <button type="button" className="h-6 rounded px-1.5 text-xs text-muted hover:bg-hover hover:text-ink" onClick={() => save(movable, (column) => column.property.type === "title" || !movable.every((item) => item.visible))}>
           {movable.every((column) => column.visible) ? t("Tout masquer") : t("Tout afficher")}
         </button>

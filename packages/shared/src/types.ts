@@ -259,7 +259,7 @@ export interface Property {
   seq: number;
 }
 
-export const VIEW_TYPES = ["table", "board", "calendar"] as const;
+export const VIEW_TYPES = ["table", "board", "calendar", "gallery", "list", "timeline", "chart", "form"] as const;
 export type ViewType = (typeof VIEW_TYPES)[number];
 
 export type SortDirection = "asc" | "desc";
@@ -339,6 +339,23 @@ export interface ViewConfig {
   hideEmptyGroups?: boolean;
   /** The template "New" makes rows from in this view; none for an empty row. */
   defaultTemplate?: ID | null;
+  /** Gallery: what the top of a card shows: nothing, the page's cover, or the first image of a files property. */
+  cardCover?: "none" | "cover" | ID | null;
+  cardSize?: "small" | "medium" | "large";
+  /** Timeline: how much time the screen spans. */
+  timelineScale?: "week" | "month" | "quarter";
+  /** Chart: its kind, grouped by `groupBy`, measuring a count of rows or a number property. */
+  chartType?: "bar" | "horizontal" | "line" | "donut";
+  chartMeasure?: "count" | "sum" | "average";
+  chartMeasureBy?: ID | null;
+  /** Form: its heading, the questions that need an answer, and its public link. */
+  formTitle?: string;
+  formDescription?: string;
+  formRequired?: ID[];
+  /** Secret of the public link of the form: anyone holding it may add a row. */
+  formToken?: string | null;
+  /** Who published the form: rows sent through the link are added in their name. Set by the reducer. */
+  formBy?: ID | null;
   [key: string]: unknown;
 }
 

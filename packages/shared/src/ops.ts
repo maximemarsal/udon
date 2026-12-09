@@ -118,6 +118,17 @@ const viewConfigShape = {
   hiddenGroups: z.array(z.string().max(200)).max(500).optional(),
   hideEmptyGroups: z.boolean().optional(),
   defaultTemplate: id.nullable().optional(),
+  cardCover: z.string().max(64).nullable().optional(),
+  cardSize: z.enum(["small", "medium", "large"]).optional(),
+  timelineScale: z.enum(["week", "month", "quarter"]).optional(),
+  chartType: z.enum(["bar", "horizontal", "line", "donut"]).optional(),
+  chartMeasure: z.enum(["count", "sum", "average"]).optional(),
+  chartMeasureBy: id.nullable().optional(),
+  formTitle: z.string().max(200).optional(),
+  formDescription: z.string().max(2_000).optional(),
+  formRequired: z.array(id).max(500).optional(),
+  formToken: z.string().regex(/^[A-Za-z0-9_-]{43}$/).nullable().optional(),
+  formBy: z.string().max(64).nullable().optional(),
 };
 const viewConfig = z.object(viewConfigShape).loose().refine(bounded, "configuration too large");
 const viewConfigPatch = patchOf(viewConfigShape);

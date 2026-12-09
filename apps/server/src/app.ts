@@ -21,7 +21,7 @@ import { apiKeys, invites, members, pages, userSettings, webhooks, workspaces } 
 import { ApiError } from "./errors";
 import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
-import { idParam, jsonBody, requireUser } from "./features/http";
+import { clientAddress, idParam, jsonBody, requireUser } from "./features/http";
 import { createWorkspace } from "./features/workspaces";
 import type { Hub } from "./hub";
 import { findValidInvite, hasWorkspace, usableInvites, INVITE_COOKIE, INVITE_COOKIE_MAX_AGE_S, INVITE_HEADER } from "./invites";
@@ -74,19 +74,6 @@ export const PUBLIC_COOKIE = "public_token";
 const PUBLIC_COOKIE_MAX_AGE = 24 * 60 * 60;
 /** Roles from least to most: an invitation may raise a role, never lower it. */
 const ROLE_RANK: Record<Role, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
-
-/**
- * The address a request comes from, for rate limiting. Headers are written by whoever sends the
- * request, so they count only when the operator says a reverse proxy stands in front, and then
- * only the last entry of `X-Forwarded-For`: the one that proxy added itself.
- */
-function clientAddress(c: Context, trustProxy: boolean): string | null {
-  if (trustProxy) {
-    const forwarded = c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim();
-    if (forwarded) return forwarded;
-  }
-  return (c.env as Partial<HttpBindings> | undefined)?.incoming?.socket.remoteAddress ?? null;
-}
 
 export function createApp(deps: Deps): Hono {
   const { db, auth, hub } = deps;

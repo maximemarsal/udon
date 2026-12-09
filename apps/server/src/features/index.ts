@@ -4,6 +4,7 @@ import { registerApiRoutes } from "./api";
 import { registerCommentRoutes } from "./comments";
 import { registerDuplicateRoutes } from "./duplicate";
 import { registerFileRoutes } from "./files";
+import { registerFormRoutes } from "./forms";
 import { registerHistoryRoutes } from "./history";
 import { registerImportRoutes } from "./imports";
 import { registerIntegrationRoutes } from "./integrations";
@@ -23,6 +24,7 @@ import { registerWorkspaceRoutes } from "./workspaces";
 export function registerFeatures(app: Hono, deps: Deps): void {
   registerWorkspaceRoutes(app, deps);
   registerFileRoutes(app, deps);
+  registerFormRoutes(app, deps);
   registerSearchRoutes(app, deps);
   registerNavigationRoutes(app, deps);
   registerTemplateRoutes(app, deps);

@@ -24,7 +24,7 @@ import {
 import { useNavigate } from "@tanstack/react-router";
 import { Download, MoreHorizontal, Plus, Search, Trash2, Upload, X } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
-import { useCallback, useDeferredValue, useMemo, useRef, useState } from "react";
+import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatCount, t } from "../i18n";
 import { useCanEdit, useDatabase, useLocalStorage, type LoadedDatabase } from "../lib/hooks";
 import { isLocked } from "../page/format";
@@ -32,6 +32,9 @@ import { mutate, notify, useStore } from "../lib/store";
 import { cx, IconButton, menuItem, menuLabel, panel, Spinner, TextInput } from "../ui";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
+import { GalleryView, ListView } from "./CardViews";
+import { ChartView } from "./ChartView";
+import { FormView } from "./FormView";
 import { defaultCondition, FilterPanel, GroupPanel, PropertiesPanel, SortPanel, ToolButton, toolIcons, type UpdateView } from "./controls";
 import { downloadCsv, importCsv, toCsv } from "./csv";
 import { plain } from "./editors";
@@ -39,6 +42,7 @@ import { newPropertyOp, newRowOp, propertyMeta, shownColumns, uniqueName, useRel
 import { Picker } from "./pickers";
 import { RowPeek } from "./RowPeek";
 import { TableView } from "./TableView";
+import { TimelineView } from "./TimelineView";
 import { NewRowButton } from "./templates";
 
 /** What every kind of view receives: the rows to show, already filtered and sorted, and how to act on them. */
@@ -64,7 +68,8 @@ export interface ViewProps {
 }
 
 /**
- * What a view needs before it can show anything: a board its columns, a calendar its date.
+ * What a view needs before it can show anything: a board or a chart its groups, a calendar or a
+ * timeline its date.
  * When the database has no suitable property yet, one is created along with the view.
  */
 function layoutFor(type: ViewType, databaseId: ID, properties: Property[], current: ViewConfig = {}): { config: ViewConfig; ops: Op[] } {
@@ -74,7 +79,13 @@ function layoutFor(type: ViewType, databaseId: ID, properties: Property[], curre
     const created = newPropertyOp(databaseId, properties, "status");
     return { config: { groupBy: created.id }, ops: [created] };
   }
-  if (type === "calendar" && !properties.some((property) => property.id === current.dateBy)) {
+  if (type === "chart" && !properties.some((property) => property.id === current.groupBy && canGroupBy(property))) {
+    const found = properties.find((property) => property.type === "status") ?? properties.find((property) => property.type === "select") ?? properties.find(canGroupBy);
+    if (found) return { config: { groupBy: found.id }, ops: [] };
+    const created = newPropertyOp(databaseId, properties, "status");
+    return { config: { groupBy: created.id }, ops: [created] };
+  }
+  if ((type === "calendar" || type === "timeline") && !properties.some((property) => property.id === current.dateBy)) {
     const found = properties.find((property) => property.type === "date");
     if (found) return { config: { dateBy: found.id }, ops: [] };
     const created = newPropertyOp(databaseId, properties, "date");
@@ -268,9 +279,9 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               </IconButton>
             </div>
           )}
-          {canShape && view.type === "board" && (
+          {canShape && (view.type === "board" || view.type === "chart") && (
             <Picker
-              label={t("Colonnes du tableau")}
+              label={view.type === "chart" ? t("Répartir le graphique par") : t("Colonnes du tableau")}
               className="max-w-40 border-transparent bg-transparent text-muted"
               value={view.config.groupBy}
               placeholder={t("Grouper par…")}
@@ -278,9 +289,9 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               onChange={(groupBy) => update({ groupBy, hiddenGroups: [] })}
             />
           )}
-          {canShape && view.type === "calendar" && (
+          {canShape && (view.type === "calendar" || view.type === "timeline") && (
             <Picker
-              label={t("Date du calendrier")}
+              label={view.type === "timeline" ? t("Date de la chronologie") : t("Date du calendrier")}
               className="max-w-40 border-transparent bg-transparent text-muted"
               value={view.config.dateBy}
               placeholder={t("Date…")}
@@ -293,7 +304,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               <GroupPanel view={view} properties={groupable} rows={rows} values={values} update={update} />
             </ToolButton>
           )}
-          {canShape && (
+          {canShape && view.type !== "form" && (
             <>
               <ToolButton icon={toolIcons.filter} label={t("Filtrer")} active={filters > 0} count={filters} open={filterOpen} onOpenChange={setFilterOpen} width={600}>
                 <FilterPanel view={view} properties={db.properties} values={values} update={update} />
@@ -301,10 +312,12 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               <ToolButton icon={toolIcons.sort} label={t("Trier")} active={sorts > 0} count={sorts} width={400}>
                 <SortPanel view={view} properties={db.properties} update={update} />
               </ToolButton>
-              <ToolButton icon={toolIcons.properties} label={t("Propriétés")} width={300}>
-                <PropertiesPanel columns={columns} update={update} cards={view.type !== "table"} />
-              </ToolButton>
             </>
+          )}
+          {canShape && view.type !== "chart" && view.type !== "timeline" && (
+            <ToolButton icon={toolIcons.properties} label={view.type === "form" ? t("Questions") : t("Propriétés")} width={300}>
+              <PropertiesPanel columns={columns} update={update} heading={PROPERTIES_HEADINGS[view.type]} />
+            </ToolButton>
           )}
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
@@ -363,10 +376,39 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
         </div>
       </div>
 
-      {view.type === "table" ? <TableView key={view.id} {...props} /> : view.type === "board" ? <BoardView key={view.id} {...props} /> : <CalendarView key={view.id} {...props} />}
+      <Layout key={view.id} {...props} />
       {peek && <RowPeek key={peek} rowId={peek} onClose={closePeek} />}
     </div>
   );
+}
+
+/** What the properties panel of each kind of view chooses. */
+const PROPERTIES_HEADINGS: Record<ViewType, string> = {
+  table: t("Colonnes de cette vue"),
+  board: t("Propriétés affichées sur les cartes"),
+  calendar: t("Propriétés affichées sur les cartes"),
+  gallery: t("Propriétés affichées sur les cartes"),
+  list: t("Propriétés affichées sur chaque ligne"),
+  timeline: "",
+  chart: "",
+  form: t("Questions du formulaire"),
+};
+
+const LAYOUTS: Record<ViewType, (props: ViewProps) => ReactNode> = {
+  table: TableView,
+  board: BoardView,
+  calendar: CalendarView,
+  gallery: GalleryView,
+  list: ListView,
+  timeline: TimelineView,
+  chart: ChartView,
+  form: FormView,
+};
+
+/** The view itself, by its type. */
+function Layout(props: ViewProps) {
+  const Shown = LAYOUTS[props.view.type] ?? TableView;
+  return <Shown {...props} />;
 }
 
 function ViewTab({ view, properties, last, active, canEdit, onSelect }: { view: View; properties: Property[]; last: boolean; active: boolean; canEdit: boolean; onSelect(): void }) {

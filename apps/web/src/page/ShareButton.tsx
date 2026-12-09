@@ -31,7 +31,7 @@ const MAX_SUGGESTIONS = 6;
 const isAdmin = (role: Member["role"] | undefined) => role === "owner" || role === "admin";
 
 /** A link secret nobody can guess: 256 random bits, safe in a URL. */
-function newPublicToken(): string {
+export function newPublicToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }

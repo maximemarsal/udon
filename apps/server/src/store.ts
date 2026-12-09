@@ -348,8 +348,22 @@ function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role:
       if (role === "guest") throw new ApiError(403, "Les invités ne peuvent pas modifier le partage d'une page.");
       throw new ApiError(403, "Il faut un accès complet à cette page pour changer qui la voit.");
     }
+    // A form's public link lets anyone add rows: opening one is sharing the database.
+    const formDatabase = opensFormLink(op, before);
+    if (formDatabase && (role === "guest" || !canShare(accessOf(lookup, formDatabase, userId, role)))) {
+      throw new ApiError(403, "Il faut un accès complet à la base de données pour ouvrir son formulaire à tous.");
+    }
     if (op.type === "page.create") created.set(op.id, { parentId: op.parentId, access: null, deleted: false });
   }
+}
+
+/** The database whose form an operation opens to anyone with a new public link, if it does. */
+function opensFormLink(op: Op, before: Records): ID | null {
+  if (op.type === "view.create") return op.config?.formToken ? op.databaseId : null;
+  if (op.type !== "view.update") return null;
+  const token = op.patch.config?.formToken;
+  const view = before.views[op.id];
+  return token && view && token !== view.config.formToken ? view.databaseId : null;
 }
 
 /**

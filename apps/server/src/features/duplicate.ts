@@ -258,12 +258,14 @@ export function createCopier(deps: Deps) {
       if (linkId !== null && !relinked.has(`${view.databaseId}:${linkId}`)) continue;
       if (linkId !== null && !ids.has(linkId)) ids.set(linkId, newId());
       const id = newId();
+      // A form's public link stays with the original: the copy is not open to strangers.
+      const { formToken: _token, formBy: _by, ...config } = view.config;
       after.views[id] = {
         ...view,
         id,
         databaseId: ids.get(view.databaseId) ?? view.databaseId,
         linkId: linkId === null ? null : ids.get(linkId)!,
-        config: repoint(view.config, ids),
+        config: repoint(config, ids),
         seq: 0,
       };
     }
