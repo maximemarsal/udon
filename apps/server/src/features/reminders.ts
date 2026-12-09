@@ -39,7 +39,8 @@ export async function sendDueReminders(deps: Pick<Deps, "db" | "hub">, now = Dat
   const due = await db
     .update(reminders)
     .set({ sentAt: new Date(now) })
-    .where(and(inArray(reminders.id, candidates.map((row) => row.id)), isNull(reminders.sentAt)))
+    // Still due: one pushed later since it was read waits for its new time.
+    .where(and(inArray(reminders.id, candidates.map((row) => row.id)), isNull(reminders.sentAt), lte(reminders.remindAt, new Date(now))))
     .returning();
 
   let sent = 0;

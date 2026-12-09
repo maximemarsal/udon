@@ -1,4 +1,4 @@
-import { dayString, toJsDate } from "./formula";
+import { dayString, localDay, toJsDate } from "./formula";
 import {
   compareSortKeys,
   formatNumber,
@@ -65,11 +65,10 @@ function shifted(base: Date, days: number, months = 0): Date {
 /** The days a filter value covers, both ends included. Weeks start on Monday. */
 export function resolveDays(value: PropValue | undefined, now: Date): { start: string; end: string } | null {
   if (isDateValue(value)) {
-    const start = value.start.slice(0, 10);
-    return { start, end: (value.end ?? value.start).slice(0, 10) };
+    return { start: localDay(value.start), end: localDay(value.end ?? value.start) };
   }
   if (typeof value !== "string") return null;
-  if (!value.startsWith("@")) return /^\d{4}-\d{2}-\d{2}/.test(value) ? { start: value.slice(0, 10), end: value.slice(0, 10) } : null;
+  if (!value.startsWith("@")) return /^\d{4}-\d{2}-\d{2}/.test(value) ? { start: localDay(value), end: localDay(value) } : null;
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const monday = shifted(today, -((today.getDay() + 6) % 7));
   const span = (start: Date, end: Date) => ({ start: dayString(start), end: dayString(end) });

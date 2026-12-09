@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyOps, chartSeries, createDatabaseOps, emptyRecords, formQuestions, isAnswered, nestRows, newId, positionBetween, readValue, relationRoleOps, roleProperty, rowSpan, shiftDependents, type OpContext } from "../src";
+import { applyOps, chartSeries, createDatabaseOps, dayString, emptyRecords, formQuestions, isAnswered, nestRows, newId, positionBetween, readValue, relationRoleOps, roleProperty, rowSpan, shiftDependents, type OpContext } from "../src";
 
 const alice: OpContext = { workspaceId: newId(), userId: "alice", now: "2026-12-09T10:00:00.000Z" };
 const bob: OpContext = { ...alice, userId: "bob" };
@@ -63,6 +63,10 @@ describe("a timeline", () => {
     expect(rowSpan(records.pages[rows[0]!]!, property(due))).toEqual({ start: "2026-12-10", end: "2026-12-20" });
     expect(rowSpan(records.pages[rows[2]!]!, property(due))).toEqual({ start: "2026-12-15", end: "2026-12-15" });
     expect(rowSpan(records.pages[rows[1]!]!, property(due))).toBeNull();
+    // A moment falls on the day it happens where it is read, not on the day of its UTC text.
+    const late = "2026-12-09T23:30:00.000Z";
+    const timed = { ...records.pages[rows[0]!]!, props: { [due]: { start: late, includeTime: true } } };
+    expect(rowSpan(timed, property(due))).toEqual({ start: dayString(new Date(late)), end: dayString(new Date(late)) });
   });
 });
 
@@ -88,9 +92,9 @@ describe("a form", () => {
     expect(questions.map((question) => [question.property.name, question.required])).toEqual([
       ["Client", false],
       ["Montant", true],
-      ["Période", false],
     ]);
-    expect(questions.some((question) => question.property.id === due)).toBe(true);
+    // Not listed by the form, as a property added after it was published: not asked.
+    expect(questions.some((question) => question.property.id === due)).toBe(false);
     expect([isAnswered("  "), isAnswered(0), isAnswered([]), isAnswered(false), isAnswered("Oui")]).toEqual([false, true, false, false, true]);
   });
 
@@ -201,5 +205,13 @@ describe("dependencies", () => {
     const looped = applyOps(records, [{ type: "page.setProps", id: plumbing, props: { [blockedBy.id]: [paint] } }], alice);
     const again = shiftDependents([plumbing, tiles, paint, roof].map((id) => looped.pages[id]!), date, blockedBy, new Map([[plumbing, { start: "2026-12-01", end: "2026-12-05" }]]));
     expect(again.has(tiles)).toBe(true);
+    // A loop the moved task is not part of: tiles and painting wait on each other. Each is pushed
+    // once, past what it waits on outside the loop, and not again and again by the other.
+    const circle = applyOps(records, [{ type: "page.setProps", id: tiles, props: { [blockedBy.id]: [plumbing, paint] } }], alice);
+    const many = [plumbing, tiles, paint, roof].map((id) => circle.pages[id]!);
+    for (let index = 0; index < 200; index++) many.push({ ...circle.pages[roof]!, id: newId() });
+    const round = shiftDependents(many, date, blockedBy, new Map([[plumbing, { start: "2026-12-01", end: "2026-12-10" }]]));
+    expect(round.get(tiles)!.start).toBe("2026-12-11");
+    expect(round.get(paint)!.start < "2026-12-20").toBe(true);
   });
 });

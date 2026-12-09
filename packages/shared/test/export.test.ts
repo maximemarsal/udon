@@ -146,5 +146,7 @@ describe("exportFileName", () => {
   it("keeps the title without what file systems refuse", () => {
     expect(exportFileName('Devis: client/2026 "A"?', "md", "Sans titre")).toBe("Devis client 2026 A.md");
     expect(exportFileName("  ..  ", "html", "Sans titre")).toBe("Sans titre.html");
+    // Long titles are cut by characters: an emoji is kept whole or not at all.
+    expect(exportFileName(`${"a".repeat(99)}😀😀`, "md", "Sans titre")).toBe(`${"a".repeat(99)}😀.md`);
   });
 });

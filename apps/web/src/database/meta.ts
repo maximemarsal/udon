@@ -369,13 +369,14 @@ export function newPropertyOp(databaseId: ID, existing: Property[], type: Proper
 
 /**
  * Columns of a view, in order. A table shows a new property at once; a board or a calendar
- * keeps its cards light, and shows only the properties someone chose.
+ * keeps its cards light, and a public form stays as published: they show only the properties
+ * someone chose.
  */
 export function shownColumns(view: View, properties: Property[]) {
   const chosen = new Set((view.config.properties ?? []).filter((setting) => setting.visible).map((setting) => setting.id));
   return viewColumns(view, properties).map((column) =>
-    // A table and a form show every property until told otherwise; cards only those chosen.
-    view.type === "table" || view.type === "form" || column.property.type === "title" || chosen.has(column.id) ? column : { ...column, visible: false },
+    // A table shows every property until told otherwise; cards and forms only those chosen.
+    view.type === "table" || column.property.type === "title" || chosen.has(column.id) ? column : { ...column, visible: false },
   );
 }
 

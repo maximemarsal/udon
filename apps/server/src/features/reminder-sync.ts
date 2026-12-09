@@ -99,7 +99,7 @@ function mentionedReminders(document: Y.Doc): (Omit<Wanted, "key" | "userId"> & 
  * Called each time a body is saved. A reminder is for whoever its mention names, but a new one is taken
  * only from someone who wrote in this save: nobody sets a reminder for someone else.
  */
-export async function syncBodyReminders(db: Db, saved: { pageId: ID; document: Y.Doc; wrote: Set<ID> }, now = new Date()): Promise<void> {
+export async function syncBodyReminders(db: Db | DbTx, saved: { pageId: ID; document: Y.Doc; wrote: Set<ID> }, now = new Date()): Promise<void> {
   const mentioned = mentionedReminders(saved.document);
   const existing = await db.select({ key: reminders.key }).from(reminders).where(and(eq(reminders.pageId, saved.pageId), like(reminders.key, "body:%")));
   if (mentioned.length === 0 && existing.length === 0) return;

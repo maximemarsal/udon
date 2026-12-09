@@ -74,9 +74,19 @@ export function zonedTime(day: string, hour: number, timeZone: string): Date | n
 
 /** When a reminder is due: before the time of the date, or before 9:00 on its day where it was set. */
 export function reminderAt(date: { start: string; includeTime?: boolean }, reminder: Pick<Reminder, "before" | "timeZone">): Date | null {
-  const start = date.includeTime ? new Date(date.start) : zonedTime(date.start, REMINDER_HOUR, reminder.timeZone);
-  if (!start || Number.isNaN(start.getTime())) return null;
-  return new Date(start.getTime() - reminder.before * 60_000);
+  if (date.includeTime) {
+    const start = new Date(date.start);
+    return Number.isNaN(start.getTime()) ? null : new Date(start.getTime() - reminder.before * 60_000);
+  }
+  // Whole days are counted on the calendar, not in hours: "the day before" is at 9:00 on the day
+  // before, even across a change of summer time.
+  const day = new Date(`${date.start.slice(0, 10)}T00:00:00.000Z`);
+  if (Number.isNaN(day.getTime())) return null;
+  const days = Math.floor(reminder.before / 1440);
+  day.setUTCDate(day.getUTCDate() - days);
+  const at = zonedTime(day.toISOString().slice(0, 10), REMINDER_HOUR, reminder.timeZone);
+  if (!at || Number.isNaN(at.getTime())) return null;
+  return new Date(at.getTime() - (reminder.before - days * 1440) * 60_000);
 }
 
 /**

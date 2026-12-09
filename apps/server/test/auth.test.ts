@@ -343,7 +343,7 @@ describe("accounts: two-step sign-in, Google, who may create an account", () => 
       });
     });
 
-    it("counts the address of an invitation sent by mail as proven for the account created under it", async () => {
+    it("never counts the address of an invitation as proven: whoever invited holds the same link", async () => {
       const email = `judy-${newId().slice(0, 8)}@example.test`;
       await server.db.insert(invites).values({
         token: `mailed-${newId()}`,
@@ -359,14 +359,9 @@ describe("accounts: two-step sign-in, Google, who may create an account", () => 
       judy.email = email;
       await judy.signUp(invite!.token);
       const [row] = await server.db.select({ verified: user.emailVerified }).from(user).where(eq(user.id, judy.userId));
-      expect(row!.verified).toBe(true);
-
-      // Under another address, nothing is proven.
-      const other = new Client("mallory");
-      const sent = await alice.request<{ token: string }>("POST", `/api/workspaces/${workspaceId}/invites`);
-      await other.signUp(sent.data.token);
-      const [plain] = await server.db.select({ verified: user.emailVerified }).from(user).where(eq(user.id, other.userId));
-      expect(plain!.verified).toBe(false);
+      expect(row!.verified).toBe(false);
+      // Nor does Google join that account by its address alone: only from its settings, once signed in.
+      expect((await server.auth.$context).options.account?.accountLinking).toMatchObject({ disableImplicitLinking: true });
     });
   });
 });

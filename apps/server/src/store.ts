@@ -5,9 +5,11 @@ import {
   emptyRecords,
   newId,
   OpError,
+  ownMembership,
   referencedIds,
   resolveAccess,
   runAutomations,
+  runAutomationsOn,
   type AutomationNotice,
   type Change,
   type DatabaseRowsPage,
@@ -336,6 +338,11 @@ function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role:
   const created = new Map<ID, ChainNode>();
   const lookup = (id: ID) => chains.get(id) ?? created.get(id);
   for (const op of ops) {
+    // Joining an open teamspace one sees, or leaving one, takes no right over it.
+    if (op.type === "page.setAccess" && before.pages[op.id]?.teamspace === true) {
+      const own = ownMembership(before.pages[op.id]!.access, op.access, userId);
+      if (own === "leave" || (own === "join" && canRead(accessOf(lookup, op.id, userId, role)))) continue;
+    }
     const targets = writeTargets(op, before);
     if (targets.root && role === "guest") throw new ApiError(403, "Seuls les membres de l'espace peuvent placer une page à la racine.");
     for (const pageId of targets.pages) {
@@ -357,6 +364,25 @@ function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role:
       throw new ApiError(403, "Il faut un accès complet à la base de données pour ouvrir son formulaire à tous.");
     }
     if (op.type === "page.create") created.set(op.id, { parentId: op.parentId, access: null, deleted: false });
+  }
+}
+
+/**
+ * A form's public link is its own: whoever knew another form's link (any of its respondents) could
+ * otherwise give it to a form of theirs and receive the answers meant for the other. The unique
+ * index says it too, but as a failed write; this says it as a refusal.
+ */
+async function assertFormLinksFree(trx: DbTx, ops: Op[], after: Records): Promise<void> {
+  for (const op of ops) {
+    if (op.type !== "view.create" && op.type !== "view.update") continue;
+    const token = after.views[op.id]?.config.formToken;
+    if (!token) continue;
+    const [taken] = await trx
+      .select({ id: views.id })
+      .from(views)
+      .where(and(sql`${views.config}->>'formToken' = ${token}`, sql`${views.id} <> ${op.id}`))
+      .limit(1);
+    if (taken) throw new ApiError(409, "Ce lien de formulaire est déjà utilisé.");
   }
 }
 
@@ -451,10 +477,10 @@ async function authorizeSharing(
     }
 
     // Administrators keep access whatever the settings; anyone else could lock themselves out for good.
-    // Except by leaving a teamspace, which is taking one's own name out of it on purpose.
+    // Except by joining or leaving a teamspace, which is adding or taking out one's own name on purpose.
     const lookup = (id: ID) => after.pages[id] ?? chains.get(id);
-    const leaving = page.teamspace === true && chains.get(page.id)?.access?.grants[userId] !== undefined && page.access.grants[userId] === undefined;
-    if (!leaving && !canShare(accessOf(lookup, page.id, userId, role))) {
+    const own = page.teamspace === true && ownMembership(chains.get(page.id)?.access, page.access, userId) !== null;
+    if (!own && !canShare(accessOf(lookup, page.id, userId, role))) {
       throw new ApiError(400, "Vous ne pouvez pas vous retirer l'accès complet à cette page.");
     }
   }
@@ -532,6 +558,7 @@ async function commit(
   system: boolean,
   unseenBy?: ID,
   finish?: (trx: DbTx, after: Records) => Promise<void>,
+  onBehalf = false,
 ): Promise<{ seq: number; changes: Change[] }> {
   const { workspaceId, txId } = target;
   const ctx: OpContext = { workspaceId, userId, now: new Date().toISOString() };
@@ -568,6 +595,7 @@ async function commit(
       throw error;
     }
     if (role) await authorizeSharing(trx, workspaceId, ops, after, chains, userId, role);
+    await assertFormLinksFree(trx, ops, after);
     // What the change starts, written with it, in the name of its author: they write the rows it touched.
     let notices: AutomationNotice[] = [];
     if (!system) ({ records: after, notices } = runAutomations(before, after, ops, ctx));
@@ -588,14 +616,14 @@ async function commit(
     hub.publish(published.changes, published.visible);
     // Not waited for: the author has nothing to wait for, and the hub reports its own failures.
     if (published.scope) void hub.accessChanged(workspaceId, published.scope);
-    if (published.notices.length > 0) void sendNotices(db, hub, workspaceId, userId, published.notices);
+    if (published.notices.length > 0) void sendNotices(db, hub, workspaceId, userId, published.notices, onBehalf);
   }
   // The author gets the confirmed records back directly, without depending on the live channel.
   return { seq: published.changes.at(-1)?.seq ?? 0, changes: published.changes };
 }
 
 /** The notifications automations send once their change is committed. One failing loses only itself. */
-async function sendNotices(db: Db, hub: Hub, workspaceId: ID, actorId: ID, notices: AutomationNotice[]): Promise<void> {
+async function sendNotices(db: Db, hub: Hub, workspaceId: ID, actorId: ID, notices: AutomationNotice[], toActor: boolean): Promise<void> {
   const groups = new Map<string, { pageId: ID; excerpt: string; userIds: ID[] }>();
   for (const notice of notices) {
     const key = JSON.stringify([notice.pageId, notice.excerpt]);
@@ -605,7 +633,7 @@ async function sendNotices(db: Db, hub: Hub, workspaceId: ID, actorId: ID, notic
   }
   for (const group of groups.values()) {
     try {
-      await notifyUsers({ db, hub }, { workspaceId, pageId: group.pageId, actorId, kind: "automation", excerpt: group.excerpt }, group.userIds);
+      await notifyUsers({ db, hub }, { workspaceId, pageId: group.pageId, actorId, kind: "automation", excerpt: group.excerpt, toActor }, group.userIds);
     } catch (error) {
       console.error("automation notification failed", error);
     }
@@ -622,8 +650,10 @@ export function executeTx(
   userId: ID,
   tx: Tx,
   finish?: (trx: DbTx, after: Records) => Promise<void>,
+  /** `onBehalf`: the author stands in for someone else (a form's publisher, for its answers), and hears from automations too. */
+  options: { onBehalf?: boolean } = {},
 ): Promise<{ seq: number; changes: Change[] }> {
-  return commit(db, hub, userId, tx, async () => tx.ops, false, undefined, finish);
+  return commit(db, hub, userId, tx, async () => tx.ops, false, undefined, finish, options.onBehalf);
 }
 
 /** Records the server builds by itself, as the records it read and what they become. */
@@ -649,14 +679,35 @@ export async function commitRecords(
 ): Promise<Change[]> {
   const published = await db.transaction(async (trx) => {
     await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${workspaceId}::text, 0))`);
-    const { before, after, finish } = await build(trx);
+    const write = await build(trx);
+    let { before, after } = write;
+    // A row added this way (a copy, one made from a template) to a database that was there is a row
+    // added like any other, for automations: they run against its database as stored, with what the
+    // copy writes on top. The rows of a database copied with them are not: nothing was added to it.
+    let notices: AutomationNotice[] = [];
+    const created = (id: ID) => after.pages[id] !== undefined && before.pages[id] === undefined;
+    const added = Object.values(after.pages).filter((page) => page.databaseId && !page.template && created(page.id) && !created(page.databaseId));
+    if (added.length > 0) {
+      const databases = [...new Set(added.map((page) => page.databaseId!))];
+      const stored = await loadRecords(trx, workspaceId, databases.map((id) => ({ type: "page.update", id, patch: {} }) as Op));
+      const over = (records: Records): Records => ({
+        pages: { ...stored.pages, ...records.pages },
+        properties: { ...stored.properties, ...records.properties },
+        views: { ...stored.views, ...records.views },
+      });
+      before = over(before);
+      const ctx: OpContext = { workspaceId, userId: actorId, now: new Date().toISOString() };
+      ({ records: after, notices } = runAutomationsOn(before, over(after), added.map((page) => page.id), ctx));
+    }
+    const { finish } = write;
     const changes = await persistDiff(trx, before, after, { workspaceId, txId: newId(), actorId });
     await finish?.(trx);
     const parents = Object.values(after.pages).flatMap((page) => (page.parentId ? [page.parentId] : []));
     const chains = await loadChains(trx, workspaceId, parents);
-    return { changes, visible: visibleTo((id) => after.pages[id] ?? chains.get(id)) };
+    return { changes, notices, visible: visibleTo((id) => after.pages[id] ?? chains.get(id)) };
   });
   hub.publish(published.changes, published.visible);
+  if (published.notices.length > 0) void sendNotices(db, hub, workspaceId, actorId, published.notices, false);
   return published.changes;
 }
 

@@ -126,14 +126,14 @@ export function AutomationsDialog({ database, properties, onClose }: { database:
                         </span>
                       </button>
                       <Switch
-                        label={t("Active")}
+                        label={t("Activer « {name} »", { name: automation.name })}
                         checked={!automation.paused}
                         onChange={(on) => save(automations.map((item) => (item.id === automation.id ? withPause(item, !on) : item)))}
                       />
-                      <IconButton label={t("Modifier")} onClick={() => setDraft(automation)}>
+                      <IconButton label={t("Modifier « {name} »", { name: automation.name })} onClick={() => setDraft(automation)}>
                         <PencilLine className="size-3.5" />
                       </IconButton>
-                      <IconButton label={t("Supprimer l'automatisation")} onClick={() => save(automations.filter((item) => item.id !== automation.id))}>
+                      <IconButton label={t("Supprimer « {name} »", { name: automation.name })} onClick={() => save(automations.filter((item) => item.id !== automation.id))}>
                         <Trash2 className="size-3.5" />
                       </IconButton>
                     </li>
@@ -170,7 +170,11 @@ function Editor({ draft, properties, onChange, onCancel, onSave }: { draft: Auto
   const trigger = draft.trigger;
   const target = trigger.type === "property_changed" ? properties.find((property) => property.id === trigger.propertyId) : undefined;
   const setAction = (index: number, action: AutomationAction) => onChange({ ...draft, actions: draft.actions.map((item, position) => (position === index ? action : item)) });
-  const valid = draft.actions.length > 0 && (trigger.type === "row_added" || target !== undefined);
+  // A notification with nobody to tell would do nothing.
+  const valid =
+    draft.actions.length > 0 &&
+    draft.actions.every((action) => action.type !== "notify" || action.people.length > 0 || action.propertyIds.length > 0) &&
+    (trigger.type === "row_added" || target !== undefined);
 
   const values =
     target?.type === "checkbox"

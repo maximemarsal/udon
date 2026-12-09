@@ -198,9 +198,10 @@ GOOGLE_CLIENT_SECRET=GOCSPX-...
 Google ne donne pas accès à l'espace : créer un compte demande toujours une invitation. Une personne
 invitée clique « Continuer avec Google » sur la page de l'invitation ; une personne qui a déjà un compte
 avec la même adresse lie Google depuis « Mon compte » (menu de l'espace), une fois connectée avec son
-mot de passe. Udon ne lie pas Google de lui-même à un compte dont l'adresse n'a jamais été vérifiée,
-pour que personne ne prépare un compte au nom d'un autre en attendant qu'il se connecte avec Google
-(une invitation envoyée par e-mail vérifie l'adresse du compte créé avec elle).
+mot de passe (et son code de double authentification). Udon ne lie jamais Google de lui-même à un
+compte existant sur la seule foi de l'adresse : personne ne prépare ainsi un compte au nom d'un autre
+en attendant qu'il se connecte avec Google, et personne n'entre dans un compte protégé par la double
+authentification en passant par une adresse Google à son nom.
 
 ## Double authentification
 

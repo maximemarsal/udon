@@ -506,8 +506,8 @@ export function exportFileName(title: string, extension: string, untitled: strin
     .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-    .replace(/^\.+/, "")
-    .slice(0, 100)
-    .trim();
-  return `${base || untitled}.${extension}`;
+    .replace(/^\.+/, "");
+  // By characters, not by UTF-16 units: an emoji cut in half would leave a broken name.
+  const short = [...base].slice(0, 100).join("").trim();
+  return `${short || untitled}.${extension}`;
 }

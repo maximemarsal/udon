@@ -600,3 +600,33 @@ describe("templates of a database", () => {
     expect(inside.rows.map((row) => [row.title, row.template])).toEqual([["Étape type", true]]);
   });
 });
+
+describe("rows made by copying", () => {
+  it("start the automations of their database, as any row added; a database copied whole does not", async () => {
+    const tasks = createDatabaseOps({ parentId: null, position: "a8", title: "Tâches", titlePropertyName: "Nom", viewName: "Table" });
+    const [checked, model, existing] = [newId(), newId(), newId()];
+    await alice.tx(workspaceId, [
+      ...tasks.ops,
+      property(checked, tasks.databaseId, "À voir", "checkbox"),
+      { ...(page(model, "Tâche type", tasks.databaseId, "a1") as Extract<Op, { type: "page.create" }>), template: true },
+      page(existing, "Existante", tasks.databaseId, "a0"),
+      {
+        type: "page.update",
+        id: tasks.databaseId,
+        patch: { automations: [{ id: newId(), name: "À voir", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: checked, value: true }] }] },
+      },
+    ]);
+    const made = await alice.request<{ pageId: string }>("POST", `/api/pages/${model}/duplicate`, { as: "row" });
+    const copied = await alice.duplicate(existing);
+    const rows = (await alice.database(tasks.databaseId)).rows;
+    expect(rows.find((row) => row.id === made.data.pageId)!.props[checked]).toBe(true);
+    expect(rows.find((row) => row.id === copied.data.pageId)!.props[checked]).toBe(true);
+    // The template itself is no row added.
+    expect(rows.find((row) => row.id === model)!.props[checked]).toBeUndefined();
+
+    const whole = await alice.duplicate(tasks.databaseId);
+    expect(whole.status).toBe(200);
+    const again = (await alice.database(whole.data.pageId)).rows;
+    expect(again.filter((row) => row.title === "Existante").map((row) => row.props[checked])).toEqual([undefined]);
+  });
+});

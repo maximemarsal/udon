@@ -1,4 +1,6 @@
 import {
+  byPosition,
+  FORM_QUESTION_TYPES,
   canGroupBy,
   countConditions,
   isDerived,
@@ -94,6 +96,11 @@ function layoutFor(type: ViewType, databaseId: ID, properties: Property[], curre
     if (found) return { config: { dateBy: found.id }, ops: [] };
     const created = newPropertyOp(databaseId, properties, "date");
     return { config: { dateBy: created.id }, ops: [created] };
+  }
+  // A form asks only what it lists: it starts with what can be asked now, and a property added later stays out of it until chosen.
+  if (type === "form" && !current.properties) {
+    const askable = [...properties].sort(byPosition).filter((property) => (FORM_QUESTION_TYPES as readonly string[]).includes(property.type));
+    return { config: { properties: askable.map((property) => ({ id: property.id, visible: true })) }, ops: [] };
   }
   return { config: {}, ops: [] };
 }

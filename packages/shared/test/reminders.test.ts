@@ -19,6 +19,10 @@ describe("when a reminder is due", () => {
   it("counts back from the time of a date, or from 9:00 on its day", () => {
     expect(reminderAt({ start: "2026-12-10" }, { before: 24 * 60, timeZone: "Europe/Paris" })!.toISOString()).toBe("2026-12-09T08:00:00.000Z");
     expect(reminderAt({ start: "2026-12-10T15:30:00.000Z", includeTime: true }, { before: 30, timeZone: "Europe/Paris" })!.toISOString()).toBe("2026-12-10T15:00:00.000Z");
+    // The day before a change of summer time is still at 9:00, either way.
+    expect(reminderAt({ start: "2026-03-29" }, { before: 24 * 60, timeZone: "Europe/Paris" })!.toISOString()).toBe("2026-03-28T08:00:00.000Z");
+    expect(reminderAt({ start: "2026-10-25" }, { before: 24 * 60, timeZone: "Europe/Paris" })!.toISOString()).toBe("2026-10-24T07:00:00.000Z");
+    expect(reminderAt({ start: "2026-04-02" }, { before: 7 * 24 * 60, timeZone: "Europe/Paris" })!.toISOString()).toBe("2026-03-26T08:00:00.000Z");
   });
 });
 

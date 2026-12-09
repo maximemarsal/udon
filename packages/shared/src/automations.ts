@@ -106,8 +106,13 @@ function writtenRows(ops: Op[]): Set<ID> {
  * skipped, never the change that started it.
  */
 export function runAutomations(before: Records, after: Records, ops: Op[], ctx: OpContext): AutomationRun {
+  return runAutomationsOn(before, after, writtenRows(ops), ctx);
+}
+
+/** The same, for rows written otherwise than by operations (a row copied, made from a template). */
+export function runAutomationsOn(before: Records, after: Records, rowIds: Iterable<ID>, ctx: OpContext): AutomationRun {
   const fired = new Map<Automation, Page[]>();
-  for (const id of writtenRows(ops)) {
+  for (const id of rowIds) {
     const row = after.pages[id];
     if (!row?.databaseId || row.deletedAt || row.template) continue;
     const automations = after.pages[row.databaseId]?.automations;
@@ -133,12 +138,20 @@ export function runAutomations(before: Records, after: Records, ops: Op[], ctx: 
       }
       if (Object.keys(props).length > 0) own.push({ type: "page.setProps", id: row.id, props });
     }
-    // All the rows of one automation at once: a large import is written in one pass.
+    // All the rows of one automation at once: a large import is written in one pass. Should one row
+    // refuse (made its own parent, say), the others are written one by one, and only it is left out.
     try {
       records = applyOps(records, own, ctx);
       written.push(...own);
     } catch {
-      // Its values no longer fit the database; whom it tells is still known.
+      for (const op of own) {
+        try {
+          records = applyOps(records, [op], ctx);
+          written.push(op);
+        } catch {
+          // Its values no longer fit this row or the database; whom it tells is still known.
+        }
+      }
     }
 
     // Each person hears once per notification: about the row, or about the database when several rows started it.

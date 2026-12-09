@@ -965,6 +965,24 @@ describe("page templates", () => {
     expect((await offer(alice, row)).status).toBe(400);
   });
 
+  it("keeps what not every member may read private to whoever uses it", async () => {
+    const [hr, model, inside] = [newId(), newId(), newId()];
+    await alice.tx(workspaceId, [
+      page(hr, "RH"),
+      { type: "page.setAccess", id: hr, access: { restricted: true, grants: { [alice.userId]: "full", [bob.userId]: "read" } } },
+      page(model, "Entretien annuel", hr),
+      page(inside, "Grille de salaires", model),
+    ]);
+    expect((await offer(alice, model)).status).toBe(200);
+    const used = await use(bob, { pageId: model });
+    expect(used.status).toBe(201);
+    const created = (await pagesOf(bob)).find((item) => item.id === used.data.pageId)!;
+    // Only its maker reads it; what is inside inherits that.
+    expect(created).toMatchObject({ parentId: null, access: { restricted: true, grants: { [bob.userId]: "full" } } });
+    expect(Object.keys(created.access!.grants)).toEqual([bob.userId]);
+    await offer(alice, model, "DELETE");
+  });
+
   it("makes a page described in full, with its body and a database", { timeout: 15_000 }, async () => {
     const used = await use(bob, {
       page: {
@@ -1072,6 +1090,11 @@ describe("reminders", () => {
     expect(await sweep(new Date(found[0]!.remindAt.getTime() + 1000))).toBe(1);
     expect((await inbox(alice)).find((item) => item.pageId === meeting)!.excerpt).toMatch(/\d{4}$/);
 
+    // A copy made by Bob reminds Bob, at once, of the day its body mentions.
+    const copied = await bob.request<{ pageId: string }>("POST", `/api/pages/${meeting}/duplicate`);
+    expect(copied.status).toBe(200);
+    expect((await stored(copied.data.pageId)).map((row) => row.userId)).toEqual([bob.userId]);
+
     // Taken out of the text, it is forgotten at the next save.
     paragraph.delete(1, 1);
     await until(() => stored(meeting), (rows) => rows.length === 0);
@@ -1115,6 +1138,8 @@ describe("workspaces", () => {
     expect(await bob.request("GET", `/api/workspaces/${other}/snapshot`)).toMatchObject({ status: 404 });
     // The first workspace is untouched.
     expect(await alice.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).toMatchObject({ status: 200 });
+    // And stays: without a workspace, the instance would be open to anyone to set up again.
+    expect(await alice.request("DELETE", `/api/workspaces/${workspaceId}`, { name: "Atelier" })).toMatchObject({ status: 409 });
   });
 });
 
@@ -1175,6 +1200,35 @@ describe("teamspaces", () => {
       await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { restricted: false, members: "write", grants: { [alice.userId]: "full", [bob.userId]: "full" } } }]),
     ).toMatchObject({ status: 403 });
     expect(await alice.tx(workspaceId, [{ type: "page.trash", id: team }])).toMatchObject({ status: 200 });
+  });
+
+  it("lets any member join an open teamspace and leave it, whatever they may do in it, and nothing more", async () => {
+    const team = newId();
+    // As the interface makes it: members read it, and write in it once they join.
+    const access = { restricted: false, members: "read" as const, grants: { [alice.userId]: "full" as const } };
+    await alice.tx(workspaceId, [
+      { type: "page.create", id: team, parentId: null, kind: "page", teamspace: true, title: "Atelier bois", position: positionBetween("a5", null) },
+      { type: "page.setAccess", id: team, access },
+    ]);
+    expect(await bob.tx(workspaceId, [page(newId(), "Avant", team)])).toMatchObject({ status: 403 });
+    // Joining is at the level joining gives: no more.
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...access, grants: { ...access.grants, [bob.userId]: "full" } } }])).toMatchObject({ status: 403 });
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...access, grants: { ...access.grants, [bob.userId]: "write" } } }])).toMatchObject({ status: 200 });
+    expect(await bob.tx(workspaceId, [page(newId(), "Après", team)])).toMatchObject({ status: 200 });
+    // A member does not decide for the others, nor remove the teamspace.
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...access, grants: { [bob.userId]: "write" } } }])).toMatchObject({ status: 403 });
+    expect(await bob.tx(workspaceId, [{ type: "page.trash", id: team }])).toMatchObject({ status: 403 });
+    // Named with less than writing, he still leaves.
+    await alice.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...access, grants: { ...access.grants, [bob.userId]: "read" } } }]);
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access }])).toMatchObject({ status: 200 });
+    // Kept out on purpose, nobody leaves the exclusion to get in.
+    await alice.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...access, grants: { ...access.grants, [bob.userId]: "none" } } }]);
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access }])).toMatchObject({ status: 404 });
+    // Nor does anyone join a closed teamspace.
+    const closed = { restricted: true, grants: { [alice.userId]: "full" as const } };
+    await alice.tx(workspaceId, [{ type: "page.setAccess", id: team, access: closed }]);
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { ...closed, grants: { ...closed.grants, [bob.userId]: "full" } } }])).toMatchObject({ status: 404 });
+    await alice.tx(workspaceId, [{ type: "page.trash", id: team }]);
   });
 });
 
@@ -1262,6 +1316,58 @@ describe("forms", () => {
     expect(await visitor("POST", { answers: { [titleId]: "Encore" } })).toMatchObject({ status: 404 });
     expect(await fetch(`${base}/api/forms/court`).then((response) => response.status)).toBe(404);
   });
+
+  it("keeps its link to itself, takes answers within bounds, and counts answers sent together", async () => {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween("a6", null), title: "Inscriptions", titlePropertyName: "Nom", viewName: "Table" });
+    const titleId = (created.ops.find((op) => op.type === "property.create") as { id: string }).id;
+    const [when, form, copycat] = [newId(), newId(), newId()];
+    const token = "h".repeat(43);
+    expect(
+      await alice.tx(workspaceId, [
+        ...created.ops,
+        { type: "property.create", id: when, databaseId: created.databaseId, name: "Date souhaitée", propertyType: "date", position: "a1" },
+        {
+          type: "view.create",
+          id: form,
+          databaseId: created.databaseId,
+          name: "Formulaire",
+          viewType: "form",
+          position: "a5",
+          config: { properties: [{ id: titleId, visible: true }, { id: when, visible: true }], formToken: token },
+          },
+        {
+          type: "page.update",
+          id: created.databaseId,
+          patch: { automations: [{ id: newId(), name: "Nouvelle inscription", trigger: { type: "row_added" }, actions: [{ type: "notify", people: [alice.userId], propertyIds: [], message: "" }] }] },
+        },
+      ]),
+    ).toMatchObject({ status: 200 });
+    // Somebody who knows the link cannot give it to a form of their own to receive its answers.
+    const other = createDatabaseOps({ parentId: null, position: positionBetween("a6", null), title: "Piège", titlePropertyName: "Nom", viewName: "Table" });
+    expect(
+      await bob.tx(workspaceId, [...other.ops, { type: "view.create", id: copycat, databaseId: other.databaseId, name: "F", viewType: "form", position: "a5", config: { formToken: token } }]),
+    ).toMatchObject({ status: 409 });
+
+    const answer = (answers: Record<string, unknown>) =>
+      fetch(`${base}/api/forms/${token}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ answers }) }).then((response) => response.status);
+    const inboxOf = async () =>
+      (await alice.request<{ notifications: Notification[] }>("GET", `/api/workspaces/${workspaceId}/notifications`)).data.notifications.filter((item) => item.kind === "automation");
+    const heard = (await inboxOf()).length;
+    // A date as long as the body allows is refused; a reminder slipped into an answer is dropped.
+    expect(await answer({ [titleId]: "Long", [when]: { start: `Jan 1 2027 (${"x".repeat(100_000)})` } })).toBe(400);
+    expect(await answer({ [titleId]: "Rappel", [when]: { start: "2027-01-10T09:00:00.000Z", includeTime: true, reminder: { before: 0, timeZone: "UTC" } } })).toBe(201);
+    const rows = await alice.request<{ rows: { title: string; props: Record<string, unknown> }[] }>("GET", `/api/databases/${created.databaseId}/snapshot`);
+    expect(rows.data.rows.find((row) => row.title === "Rappel")!.props[when]).toEqual({ start: "2027-01-10T09:00:00.000Z", includeTime: true });
+    // The publisher hears of the answer from the automation, though it is added in their name.
+    for (let attempt = 0; attempt < 50 && (await inboxOf()).length === heard; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await inboxOf()).toHaveLength(heard + 1);
+
+    // Answers sent all at once are counted all at once.
+    const statuses = await Promise.all(Array.from({ length: 12 }, (_, index) => answer({ [titleId]: `Lot ${index}` })));
+    expect(statuses.filter((status) => status === 429).length).toBeGreaterThanOrEqual(2);
+    const stored = await alice.request<{ rows: { title: string }[] }>("GET", `/api/databases/${created.databaseId}/snapshot`);
+    expect(stored.data.rows.filter((row) => row.title.startsWith("Lot")).length).toBe(statuses.filter((status) => status === 201).length);
+  });
 });
 
 describe("automations", () => {
@@ -1306,6 +1412,7 @@ describe("automations", () => {
     expect(await alice.tx(workspaceId, [{ type: "page.update", id: created.databaseId, patch: { automations: [{ ...automation, actions: [] }] } }])).toMatchObject({ status: 400 });
 
     const before = (await inbox(bob)).length;
+    const aliceBefore = (await inbox(alice)).length;
     const answer = await alice.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [stage]: won } }]);
     expect(answer).toMatchObject({ status: 200 });
     // The author gets back what the automation wrote with their change.
@@ -1320,6 +1427,11 @@ describe("automations", () => {
     expect(received).toHaveLength(before + 1);
     expect(received[0]).toMatchObject({ pageId: row, actorId: alice.userId, excerpt: "À planifier" });
     // The author of the change is not told what they did.
-    expect(await inbox(alice)).toHaveLength(0);
+    expect(await inbox(alice)).toHaveLength(aliceBefore);
+    // Switched back and forth, the value does not fill Bob's inbox with the same word again.
+    await alice.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [stage]: quoted } }]);
+    await alice.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [stage]: won } }]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await inbox(bob)).toHaveLength(before + 1);
   });
 });

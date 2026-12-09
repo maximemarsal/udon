@@ -267,6 +267,16 @@ export function dayString(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
+/**
+ * The day a stored date falls on, where it is read: a day is itself, a moment (stored in UTC) the
+ * local day it happens on. Cutting the moment's text would put 00:30 in Paris on the day before.
+ */
+export function localDay(text: string): string {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return text;
+  const date = toJsDate(text);
+  return date ? dayString(date) : text.slice(0, 10);
+}
+
 function fromJsDate(date: Date, includeTime: boolean): DateValue {
   return includeTime ? { start: date.toISOString(), includeTime: true } : { start: dayString(date) };
 }

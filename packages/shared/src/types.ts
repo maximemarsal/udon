@@ -51,10 +51,6 @@ export interface PageAccess {
   publicToken?: string | null;
 }
 
-/**
- * A page, a database, or a database row.
- * A row is a page whose `databaseId` is set (and whose parent is that database).
- */
 /** The fonts a page can be written in: the interface's own, a serif or a monospaced one. */
 export const PAGE_FONTS = ["default", "serif", "mono"] as const;
 export type PageFont = (typeof PAGE_FONTS)[number];
@@ -107,6 +103,10 @@ export function revertFormat(before: PageFormat | undefined, after: PageFormat |
   return patch;
 }
 
+/**
+ * A page, a database, or a database row.
+ * A row is a page whose `databaseId` is set (and whose parent is that database).
+ */
 export interface Page {
   id: ID;
   workspaceId: ID;

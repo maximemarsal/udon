@@ -5,7 +5,7 @@ import { APP_NAME, newId, positionBetween, type Op, type PageFormat, type Role }
 import { txSchema } from "@app/shared/schema";
 import type { HttpBindings } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNotNull, isNull, sql } from "drizzle-orm";
 import { isAPIError } from "better-auth/api";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
@@ -63,6 +63,8 @@ export interface Deps {
 
 const uuid = z.uuid();
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Invitations one person may send by mail in an hour: a team brought in at once, not a mailing. */
+const MAILED_INVITES_PER_HOUR = 50;
 /** Largest request body accepted. A transaction of ordinary edits is a few kilobytes. */
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -172,15 +174,19 @@ export function createApp(deps: Deps): Hono {
   });
 
   // Sends a mail to whoever asks, at once: the answer of the mail server comes back as it is, for an
-  // administrator setting the instance up. Anyone else learns nothing from it.
+  // administrator setting the instance up, of the workspace it was set up with. Anyone else, the
+  // owner of a workspace made since included, learns nothing from it.
   let lastTest = 0;
   app.post("/api/mail/test", async (c) => {
     const user = await requireUser(deps, c);
-    const [admin] = await db
-      .select({ role: members.role })
-      .from(members)
-      .where(and(eq(members.userId, user.id), sql`${members.role} in ('owner', 'admin')`))
-      .limit(1);
+    const [first] = await db.select({ id: workspaces.id }).from(workspaces).orderBy(workspaces.createdAt, workspaces.id).limit(1);
+    const [admin] = first
+      ? await db
+          .select({ role: members.role })
+          .from(members)
+          .where(and(eq(members.userId, user.id), eq(members.workspaceId, first.id), sql`${members.role} in ('owner', 'admin')`))
+          .limit(1)
+      : [];
     if (!admin) throw new ApiError(403, "Seuls les administrateurs peuvent envoyer un e-mail d'essai.");
     if (!deps.mailer.enabled || !deps.config.appUrl) throw new ApiError(409, "Aucun serveur d'envoi d'e-mails n'est configuré.");
     if (Date.now() - lastTest < 5_000) throw new ApiError(429, "Patientez quelques secondes avant un nouvel essai.");
@@ -247,6 +253,14 @@ export function createApp(deps: Deps): Hono {
     }
     const appUrl = deps.config.appUrl;
     if (input.email && (!deps.mailer.enabled || !appUrl)) throw new ApiError(409, "Aucun serveur d'envoi d'e-mails n'est configuré.");
+    if (input.email) {
+      // The instance's mail server sends them: a stolen session would otherwise send its spam through it.
+      const [sent] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(invites)
+        .where(and(eq(invites.createdBy, user.id), isNotNull(invites.email), gt(invites.createdAt, new Date(Date.now() - 60 * 60_000))));
+      if ((sent?.count ?? 0) >= MAILED_INVITES_PER_HOUR) throw new ApiError(429, "Trop d'invitations envoyées par e-mail : réessayez dans une heure.");
+    }
     const token = randomBytes(24).toString("base64url");
     const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
     // A link sent to one address is for that person only.
@@ -309,6 +323,13 @@ export function createApp(deps: Deps): Hono {
     return c.json({ workspaceName: invite.workspaceName, role: invite.role as Role, pageId: invite.pageId, pageTitle: page?.title ?? null });
   });
 
+  // Whether cookies are to travel only encrypted: by the address the instance is reached at, or, without
+  // one, by the request itself, through a proxy only when the proxy is trusted to say so.
+  const securedRequest = (c: Context) =>
+    deps.config.appUrl
+      ? deps.config.appUrl.startsWith("https:")
+      : new URL(c.req.url).protocol === "https:" || (deps.config.trustProxy === true && c.req.header("x-forwarded-proto") === "https");
+
   // Before leaving for Google: the invitation goes in a cookie that only the authentication routes
   // receive, for the account created on the way back. The browser sends it back from Google's
   // redirect (a top-level navigation), never from another site's request.
@@ -320,7 +341,7 @@ export function createApp(deps: Deps): Hono {
       path: "/api/auth",
       httpOnly: true,
       sameSite: "Lax",
-      secure: new URL(c.req.url).protocol === "https:" || c.req.header("x-forwarded-proto") === "https",
+      secure: securedRequest(c),
       maxAge: INVITE_COOKIE_MAX_AGE_S,
     });
     return c.json({ ok: true });
@@ -443,7 +464,7 @@ export function createApp(deps: Deps): Hono {
       path: "/api/files",
       httpOnly: true,
       sameSite: "Lax",
-      secure: new URL(c.req.url).protocol === "https:" || c.req.header("x-forwarded-proto") === "https",
+      secure: securedRequest(c),
       maxAge: PUBLIC_COOKIE_MAX_AGE,
     });
     c.header("cache-control", "no-store");

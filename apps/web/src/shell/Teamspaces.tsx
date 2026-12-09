@@ -1,4 +1,4 @@
-import { canShare, newId, positionBetween, resolveAccess, type ID, type Page, type PageAccess } from "@app/shared";
+import { canRead, canShare, joinLevel, newId, positionBetween, resolveAccess, type ID, type Page, type PageAccess } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
 import { Globe, Lock } from "lucide-react";
 import { Dialog } from "radix-ui";
@@ -18,15 +18,19 @@ import { Button, cx, panel, TextInput } from "../ui";
 
 /** Whether the person is a member of the teamspace: named in its sharing. */
 export function isMemberOf(page: Page, userId: ID | undefined): boolean {
-  return userId !== undefined && page.access?.grants[userId] !== undefined;
+  // Someone kept out (an entry of "none") is no member.
+  return userId !== undefined && page.access?.grants[userId] !== undefined && page.access.grants[userId] !== "none";
 }
+
+/** How many people belong to it: those named, not those kept out. */
+const memberCount = (page: Page): number => Object.values(page.access?.grants ?? {}).filter((level) => level !== "none").length;
 
 /** Whether the teamspace is open: every member of the workspace sees it and may join it. */
 export const isOpen = (page: Page): boolean => !page.access?.restricted;
 
 function withMember(access: PageAccess | null, userId: ID): PageAccess {
   const current = access ?? { restricted: false, grants: {} };
-  return { ...current, grants: { ...current.grants, [userId]: "full" } };
+  return { ...current, grants: { ...current.grants, [userId]: joinLevel(current) } };
 }
 
 function withoutMember(access: PageAccess | null, userId: ID): PageAccess | null {
@@ -63,7 +67,8 @@ export function NewTeamspaceDialog({ open, onOpenChange }: { open: boolean; onOp
     // Made with its author as first member, both together: the author never loses sight of it.
     const ok = mutate([
       { type: "page.create", id, parentId: null, kind: "page", teamspace: true, title: name.trim(), icon: "👥", position: positionBetween(roots.at(-1)?.position ?? null, null) },
-      { type: "page.setAccess", id, access: { restricted: closed, grants: { [user.id]: "full" } } },
+      // Open, every member reads it, and writes in it once they join; its author decides who else does more.
+      { type: "page.setAccess", id, access: closed ? { restricted: true, grants: { [user.id]: "full" } } : { restricted: false, members: "read", grants: { [user.id]: "full" } } },
     ]);
     if (!ok) return;
     onOpenChange(false);
@@ -130,8 +135,10 @@ export function TeamspacesDialog({ open, onOpenChange }: { open: boolean; onOpen
             {teamspaces.length === 0 && <li className="py-3 text-muted">{t("Aucun espace d'équipe pour l'instant.")}</li>}
             {teamspaces.map((page) => {
               const member = isMemberOf(page, user.id);
-              const count = Object.keys(page.access?.grants ?? {}).length;
-              const mayJoin = canShare(resolveAccess((id) => pages[id], page.id, user.id, role));
+              const count = memberCount(page);
+              // Any member who sees an open teamspace joins it; a closed one, only those who decide who is in it.
+              const access = resolveAccess((id) => pages[id], page.id, user.id, role);
+              const mayJoin = page.access?.grants[user.id] === undefined && ((isOpen(page) && role !== "guest" && canRead(access)) || canShare(access));
               return (
                 <li key={page.id} className="flex items-center gap-2.5 py-2">
                   <PageIcon page={page} className="w-6 text-lg" />

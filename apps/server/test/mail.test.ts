@@ -6,7 +6,7 @@ import path from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { newId, positionBetween, type Op } from "@app/shared";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { invites, notifications, outbox } from "../src/db/schema";
 import { buildMessage, parseSender } from "../src/mail/message";
@@ -35,6 +35,8 @@ interface FakeOptions {
   auth?: boolean;
   /** Answers RCPT TO for an address; null accepts it. */
   rcpt?: (to: string) => string | null;
+  /** Answers MAIL FROM, in place of accepting it. */
+  mailFrom?: string;
 }
 
 /** An SMTP server that keeps what it is sent. */
@@ -111,7 +113,7 @@ async function fakeSmtp(options: FakeOptions = {}) {
             break;
           case "MAIL":
             from = /<(.*)>/.exec(line)![1]!;
-            say("250 OK");
+            say(options.mailFrom ?? "250 OK");
             break;
           case "RCPT": {
             to = /<(.*)>/.exec(line)![1]!;
@@ -248,6 +250,11 @@ describe("the SMTP client", () => {
     expect(await refusal("x@example.test>\r\nRCPT TO:<autre@example.test")).toMatchObject({ permanent: true });
     await smtp.close();
     expect(smtp.received).toHaveLength(0);
+
+    // A sender the server refuses is the instance set up wrong: every mail would get it, and each is kept.
+    const strict = await fakeSmtp({ mailFrom: "550 Sender not allowed" });
+    expect(await sendSmtp(strict.settings(), envelope, "Subject: x\r\n\r\ny\r\n").catch((error: SmtpError) => error)).toMatchObject({ code: 550, permanent: false });
+    await strict.close();
   });
 });
 
@@ -374,6 +381,15 @@ describe("mails of the instance", () => {
     const listed = await alice.request<{ invites: { email: string | null }[] }>("GET", `/api/workspaces/${workspaceId}/invites`);
     expect(listed.data.invites.map((invite) => invite.email)).toContain("nouveau@example.test");
     expect((await alice.request("POST", `/api/workspaces/${workspaceId}/invites`, { email: "pas une adresse" })).status).toBe(400);
+
+    // So many in an hour is no team brought in, but a mailing: refused, links without mail still made.
+    const expiresAt = new Date(Date.now() + 60_000);
+    await server.db
+      .insert(invites)
+      .values(Array.from({ length: 50 }, (_, index) => ({ token: `lot-${newId()}`, workspaceId, role: "member", createdBy: stored!.createdBy, expiresAt, singleUse: true, email: `lot${index}@example.test` })));
+    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/invites`, { email: "encore@example.test" })).status).toBe(429);
+    expect((await alice.request("POST", `/api/workspaces/${workspaceId}/invites`, {})).status).toBe(200);
+    await server.db.delete(invites).where(like(invites.token, "lot-%"));
   });
 
   it("tries again a mail the server refuses for now, and drops one it refuses for good", async () => {
@@ -405,6 +421,11 @@ describe("mails of the instance", () => {
     expect(sent.data).toEqual({ ok: true, to: alice.email });
     expect(mailsTo(alice.email)).toHaveLength(1);
     expect((await bob.request("POST", "/api/mail/test")).status).toBe(403);
+    // Owning a workspace of one's own does not make one the administrator of the instance.
+    const own = await bob.request<{ workspace: { id: string } }>("POST", "/api/workspaces", { name: "Le sien" });
+    expect(own.status).toBe(201);
+    expect((await bob.request("POST", "/api/mail/test")).status).toBe(403);
+    await bob.request("DELETE", `/api/workspaces/${own.data.workspace.id}`, { name: "Le sien" });
     await new Promise((resolve) => setTimeout(resolve, 5_100));
     refusals.set(alice.email, "550 Relay denied");
     const failed = await alice.request<{ ok: boolean; detail: string }>("POST", "/api/mail/test");

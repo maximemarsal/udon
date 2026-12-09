@@ -19,14 +19,20 @@ export class SmtpError extends Error {
     message: string,
     /** The reply code, or null when the server did not answer. */
     readonly code: number | null = null,
+    /** The refusal is about this message or its recipient, not about the server, the account or the sender. */
+    readonly ofMessage = false,
   ) {
     super(message);
     this.name = "SmtpError";
   }
 
-  /** Sending again will not change the answer: the server refused this message or this address (5xx). */
+  /**
+   * Sending again will not change the answer: the server refused this recipient or this message
+   * (5xx). A refusal of the connection, of the credentials or of the sender says the instance is
+   * set up wrong: every message would get it, and each is kept for when it is set up right.
+   */
   get permanent(): boolean {
-    return this.code !== null && this.code >= 500;
+    return this.ofMessage && this.code !== null && this.code >= 500;
   }
 }
 
@@ -146,15 +152,15 @@ class Conversation {
   }
 
   /** Sends a command and reads its reply, which must have one of the `expected` codes. */
-  async command(line: string, expected: number[], shown = line): Promise<Reply> {
+  async command(line: string, expected: number[], shown = line, ofMessage = false): Promise<Reply> {
     this.socket.write(`${line}\r\n`);
-    return this.expect(expected, shown);
+    return this.expect(expected, shown, ofMessage);
   }
 
-  async expect(expected: number[], what: string): Promise<Reply> {
+  async expect(expected: number[], what: string, ofMessage = false): Promise<Reply> {
     const reply = await this.read();
     if (!expected.includes(reply.code)) {
-      throw new SmtpError(`Le serveur SMTP a refusé ${what} : ${reply.code} ${reply.lines.join(" ")}`.trim(), reply.code);
+      throw new SmtpError(`Le serveur SMTP a refusé ${what} : ${reply.code} ${reply.lines.join(" ")}`.trim(), reply.code, ofMessage);
     }
     return reply;
   }
@@ -187,8 +193,13 @@ function connect(settings: SmtpSettings): Promise<net.Socket> {
 function upgrade(socket: net.Socket, settings: SmtpSettings): Promise<tls.TLSSocket> {
   return new Promise((resolve, reject) => {
     const secured = tls.connect({ socket, servername: net.isIP(settings.host) ? undefined : settings.host, ca: settings.ca });
+    // A server that accepts STARTTLS and then says nothing does not hold the sending up for ever.
+    secured.setTimeout(TIMEOUT_MS, () => secured.destroy(new Error("délai dépassé")));
     secured.once("error", (error) => reject(new SmtpError(`Chiffrement de la connexion SMTP impossible : ${error.message}`)));
-    secured.once("secureConnect", () => resolve(secured));
+    secured.once("secureConnect", () => {
+      secured.setTimeout(0);
+      resolve(secured);
+    });
   });
 }
 
@@ -211,7 +222,7 @@ const dotStuffed = (message: string) => message.replace(/(^|\r\n)\./g, "$1..");
  */
 export async function sendSmtp(settings: SmtpSettings, envelope: { from: string; to: string; clientName: string }, message: string): Promise<void> {
   for (const address of [envelope.from, envelope.to]) {
-    if (!MAIL_ADDRESS.test(address)) throw new SmtpError(`Adresse e-mail invalide : ${address}`, 553);
+    if (!MAIL_ADDRESS.test(address)) throw new SmtpError(`Adresse e-mail invalide : ${address}`, 553, true);
   }
   const conversation = new Conversation(await connect(settings));
   try {
@@ -242,10 +253,10 @@ export async function sendSmtp(settings: SmtpSettings, envelope: { from: string;
       }
     }
     await conversation.command(`MAIL FROM:<${envelope.from}>`, [250], "l'expéditeur");
-    await conversation.command(`RCPT TO:<${envelope.to}>`, [250, 251], "le destinataire");
+    await conversation.command(`RCPT TO:<${envelope.to}>`, [250, 251], "le destinataire", true);
     await conversation.command("DATA", [354], "l'envoi");
     conversation.write(`${dotStuffed(message.endsWith("\r\n") ? message : `${message}\r\n`)}.\r\n`);
-    await conversation.expect([250], "le message");
+    await conversation.expect([250], "le message", true);
     // The message is accepted: whatever QUIT answers changes nothing.
     await conversation.command("QUIT", [221]).catch(() => undefined);
   } finally {

@@ -84,17 +84,13 @@ export function accountGate(db: Db) {
     },
     /**
      * A single-use invitation is claimed by the account it created: the same link cannot create a
-     * second one. An invitation sent to an address proves the mailbox: an account created with it
-     * under that address has it verified.
+     * second one. It proves nothing about the address: whoever invited holds the same link.
      */
     async created(account: { id: string; email: string }, headers: Headers | null): Promise<void> {
       const token = inviteTokenOf(headers);
       const invite = token ? await findValidInvite(db, token) : null;
       if (!token || !invite) return;
       if (invite.singleUse) await db.update(invites).set({ claimedBy: account.id }).where(and(eq(invites.token, token), isNull(invites.claimedBy)));
-      if (invite.email && invite.email === account.email.toLowerCase()) {
-        await db.update(user).set({ emailVerified: true }).where(eq(user.id, account.id));
-      }
     },
   };
 }

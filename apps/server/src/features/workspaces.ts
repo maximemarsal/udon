@@ -13,6 +13,8 @@ import { idParam, jsonBody, requireUser } from "./http";
 
 export const MAX_WORKSPACE_NAME = 100;
 const workspaceName = z.string().trim().min(1).max(MAX_WORKSPACE_NAME);
+/** Workspaces one person may own: as many as a business has teams or clients to keep apart, not a flood of them. */
+const MAX_OWNED_WORKSPACES = 20;
 
 /**
  * Makes a workspace owned by `userId`, with a first page to land on. The page is written by a
@@ -58,6 +60,11 @@ export function registerWorkspaceRoutes(app: Hono, deps: Deps): void {
         .where(and(eq(members.userId, user.id), ne(members.role, "guest")))
         .limit(1);
       if (!trusted) throw new ApiError(403, "Seuls les membres d'un espace peuvent en créer un autre.");
+      const [owned] = await trx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(members)
+        .where(and(eq(members.userId, user.id), eq(members.role, "owner")));
+      if ((owned?.count ?? 0) >= MAX_OWNED_WORKSPACES) throw new ApiError(409, "Vous possédez déjà le nombre maximal d'espaces de travail.");
     });
     return c.json({ workspace }, 201);
   });
@@ -82,11 +89,16 @@ export function registerWorkspaceRoutes(app: Hono, deps: Deps): void {
     const workspaceId = idParam(c, "workspaceId");
     const input = await jsonBody(c, z.object({ name: z.string() }));
     const stored = await db.transaction(async (trx) => {
-      const [workspace] = await trx.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, workspaceId)).for("update").limit(1);
+      // Every workspace is locked, in one order, so that two deleted at once do not both find the other still there.
+      const all = await trx.select({ id: workspaces.id, name: workspaces.name }).from(workspaces).orderBy(workspaces.id).for("update");
+      const workspace = all.find((row) => row.id === workspaceId);
       const role = workspace ? await memberRole(trx, user.id, workspaceId) : null;
       if (!workspace || !role) throw new ApiError(404, "Espace introuvable.");
       if (role !== "owner") throw new ApiError(403, "Seul un propriétaire peut supprimer l'espace.");
       if (input.name.trim() !== workspace.name) throw new ApiError(400, "Le nom saisi n'est pas celui de l'espace.");
+      // The last one stays: an instance without a workspace is one being set up, open to anyone
+      // to create an account without an invitation and take it.
+      if (all.length <= 1) throw new ApiError(409, "C'est le dernier espace de cette instance : il ne peut pas être supprimé.");
       const ids = await trx.select({ id: files.id }).from(files).where(eq(files.workspaceId, workspaceId));
       // Everything else in it goes with it (foreign keys).
       await trx.execute(sql`delete from ${workspaces} where ${workspaces.id} = ${workspaceId}`);

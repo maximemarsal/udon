@@ -4,6 +4,7 @@ import {
   isDateValue,
   newId,
   positionBetween,
+  resolveAccess,
   treeChannel,
   type Change,
   type ID,
@@ -24,6 +25,7 @@ import { accessOf, canRead, canShare, canWrite, isAdmin, isTrashed, loadChains, 
 import { commitRecords, type DirectWrite } from "../store";
 import { idParam, requireUser } from "./http";
 import { bodyIndex, copyOfBody, documentFromState, eachBodyNode } from "./text";
+import { syncBodyReminders } from "./reminder-sync";
 
 /** A copy is one transaction: beyond this many pages and rows it would hold the workspace for too long. */
 const MAX_COPIED_PAGES = 2_000;
@@ -60,14 +62,20 @@ function repoint<T>(value: T, ids: IdMap): T {
 }
 
 /** A copy of a page body where links follow the copies, and passages no longer carry discussions that were not copied. */
-function copyBody(source: Y.Doc, ids: IdMap): Y.Doc {
+function copyBody(source: Y.Doc, ids: IdMap, userId: ID): { document: Y.Doc; reminds: boolean } {
   const copy = copyOfBody(source);
+  let reminds = false;
   copy.transact(() => {
     eachBodyNode(copy, (node) => {
       if (node instanceof Y.XmlElement) {
         for (const [name, value] of Object.entries(node.getAttributes() as Record<string, unknown>)) {
           const next = repoint(value, ids);
           if (next !== value) node.setAttribute(name, next as string);
+        }
+        // A day mentioned with a reminder reminds whoever made the copy, as the dates of its rows do.
+        if (node.nodeName === "mention" && node.getAttribute("kind") === "date" && node.getAttribute("remind") != null) {
+          node.setAttribute("remindBy", userId);
+          reminds = true;
         }
         return;
       }
@@ -85,7 +93,7 @@ function copyBody(source: Y.Doc, ids: IdMap): Y.Doc {
       }
     });
   });
-  return copy;
+  return { document: copy, reminds };
 }
 
 /** The database blocks of the bodies that show a database through a link of their own. */
@@ -182,7 +190,8 @@ export function createCopier(deps: Deps) {
     if (asRow && !source.template) throw new ApiError(400, "Cette page n'est pas un modèle.");
     const role = await memberRole(trx, userId, source.workspaceId);
     if (!role) throw new ApiError(404, "Page introuvable.");
-    if (isTrashed(await loadChains(trx, source.workspaceId, [source.id]), source.id)) {
+    const sourceChain = await loadChains(trx, source.workspaceId, [source.id]);
+    if (isTrashed(sourceChain, source.id)) {
       throw new ApiError(400, "Une page dans la corbeille ne peut pas être dupliquée.");
     }
     if (atTop && source.databaseId) throw new ApiError(400, "Une ligne de base ne peut pas servir de modèle de page.");
@@ -193,6 +202,10 @@ export function createCopier(deps: Deps) {
       throw new ApiError(403, "Vous n'avez pas le droit d'ajouter une page à cet endroit.");
     }
 
+    // A page made from a template is a new page of the top level, which every member sees. Made from
+    // one that members do not all see (in a closed teamspace, under a restricted page), it is the
+    // maker's alone: nobody kept out of the original finds its content open to them.
+    const hidden = atTop && !canRead(resolveAccess((id) => sourceChain.get(id), source.id, "", "member"));
     const originals = await readableSubtree(trx, source, userId, role);
     const now = new Date().toISOString();
     const ids = new Map<ID, ID>(originals.map((page) => [page.id, page.id === source.id ? rootId : newId()]));
@@ -322,7 +335,13 @@ export function createCopier(deps: Deps) {
         // A row is shared through its database. Whoever makes the copy may do with it what a copy is
         // for, even of a page they could only read: they decide about it, without anyone else gaining.
         // A page made from a template is shared as a new page of the top level is.
-        access: page.databaseId || (isRoot && atTop) ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
+        access: page.databaseId
+          ? null
+          : isRoot && atTop
+            ? hidden
+              ? { restricted: true, grants: { [userId]: "full" }, publicToken: null }
+              : null
+            : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
         // The reminders of a copy are for whoever made it, not for whoever set them on the original.
         props: ownReminders(repoint(page.props, ids), userId),
         // The automations of a copied database act on the copy's own properties.
@@ -378,10 +397,8 @@ export function createCopier(deps: Deps) {
     }
 
     // Last, once every id the bodies may name has its copy.
-    const copiedBodies = [...bodies].map(([pageId, body]) => {
-      const copied = copyBody(body, ids);
-      return { pageId: ids.get(pageId)!, state: Y.encodeStateAsUpdate(copied), ...bodyIndex(copied) };
-    });
+    const copies = [...bodies].map(([pageId, body]) => ({ pageId: ids.get(pageId)!, ...copyBody(body, ids, userId) }));
+    const copiedBodies = copies.map(({ pageId, document }) => ({ pageId, state: Y.encodeStateAsUpdate(document), ...bodyIndex(document) }));
 
     return {
       before,
@@ -390,6 +407,8 @@ export function createCopier(deps: Deps) {
         for (let offset = 0; offset < copiedBodies.length; offset += CHUNK) {
           await trx.insert(pageDocs).values(copiedBodies.slice(offset, offset + CHUNK));
         }
+        // Their reminders are taken at once, as if the person had written them: nothing waits for an edit.
+        for (const { pageId, document, reminds } of copies) if (reminds) await syncBodyReminders(trx, { pageId, document, wrote: new Set([userId]) });
       },
     };
   };

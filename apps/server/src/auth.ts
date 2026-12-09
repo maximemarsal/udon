@@ -86,12 +86,11 @@ export function createAuth(db: Db, options: AuthOptions) {
     account: {
       accountLinking: {
         enabled: true,
-        // Google has checked the address it gives. An existing account is joined to it only if its
-        // own address was proven too: otherwise whoever created it with somebody else's address
-        // would keep a way into it once that person signs in with Google. Such an account is
-        // joined to Google from its settings, by someone signed in to both.
-        trustedProviders: ["google"],
-        requireLocalEmailVerified: true,
+        // Google never joins an existing account on its own, on the strength of the address alone:
+        // whoever controls a mailbox can make a Google identity for it, and would skip the password
+        // and the two-step code of the account it joins. An account is joined to Google from its
+        // settings, by someone signed in to both, and only with an address Google has checked.
+        disableImplicitLinking: true,
       },
     },
     databaseHooks: accountGate

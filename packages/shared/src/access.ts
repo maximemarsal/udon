@@ -1,5 +1,5 @@
 import type { Op } from "./ops";
-import type { AccessLevel, ID, Page, Records, Role } from "./types";
+import type { AccessLevel, ID, Page, PageAccess, Records, Role } from "./types";
 
 export type EffectiveAccess = AccessLevel | "admin";
 
@@ -13,6 +13,36 @@ export const canComment = (access: EffectiveAccess): boolean => RANK[access] >= 
 export const canWrite = (access: EffectiveAccess): boolean => RANK[access] >= RANK.write;
 /** Whether the person decides who else reaches the page: sharing settings and public link. */
 export const canShare = (access: EffectiveAccess): boolean => RANK[access] >= RANK.full;
+
+/**
+ * What joining an open teamspace gives: writing in it. Where every member already has full access
+ * (a teamspace that gives members no level of its own), joining keeps it.
+ */
+export function joinLevel(access: PageAccess | null | undefined): AccessLevel {
+  return !access?.members || access.members === "full" ? "full" : "write";
+}
+
+/**
+ * Whether new settings of a teamspace only add or take out the name of `userId`: joining an open
+ * teamspace, at the level joining gives, or leaving one. Each is the person's own business, which
+ * needs no right to decide who else sees it. Nobody leaves an exclusion (a "none" entry): that would
+ * open the teamspace to them.
+ */
+export function ownMembership(previous: PageAccess | null | undefined, next: PageAccess | null | undefined, userId: ID): "join" | "leave" | null {
+  if (!previous || !next) return null;
+  const others = (access: PageAccess) => {
+    const grants = Object.entries(access.grants)
+      .filter(([id]) => id !== userId)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return JSON.stringify([access.restricted, access.members ?? null, access.publicToken ?? null, grants]);
+  };
+  if (others(previous) !== others(next)) return null;
+  const was = previous.grants[userId];
+  const is = next.grants[userId];
+  if (was !== undefined && was !== "none" && is === undefined) return "leave";
+  if (was === undefined && !previous.restricted && is === joinLevel(previous)) return "join";
+  return null;
+}
 
 /**
  * What a person may do with a page. The same function decides on the server and shapes the interface.

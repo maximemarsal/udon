@@ -1,5 +1,5 @@
 import { newId, positionsAfter } from "./factories";
-import { dayString, toJsDate } from "./formula";
+import { dayString, localDay, toJsDate } from "./formula";
 import type { Op } from "./ops";
 import { isDateValue, isIdList, readValue, type ValueContext } from "./properties";
 import type { DateValue, ID, Page, Property, PropValue, RelationRole, View } from "./types";
@@ -17,11 +17,16 @@ export interface FormQuestion {
   required: boolean;
 }
 
-/** The questions of a form view: the visible properties it can ask for, in the view's order. The title always comes. */
+/**
+ * The questions of a form view: the properties it lists as shown that it can ask for, in the view's
+ * order, and always the title. A property the form does not list is not asked: one added to the
+ * database after the form was published does not show to the public until someone chooses it.
+ */
 export function formQuestions(view: View, properties: Property[]): FormQuestion[] {
   const required = new Set(view.config.formRequired ?? []);
+  const chosen = new Set((view.config.properties ?? []).filter((setting) => setting.visible).map((setting) => setting.id));
   return viewColumns(view, properties)
-    .filter((column) => asked.has(column.property.type) && (column.visible || column.property.type === "title"))
+    .filter((column) => asked.has(column.property.type) && (chosen.has(column.property.id) || column.property.type === "title"))
     .map((column) => ({ property: column.property, required: required.has(column.property.id) }));
 }
 
@@ -76,7 +81,7 @@ export function chartSeries(
 /** The days a row covers on a timeline, from a date property: its start, and its end when it has one. */
 export function rowSpan(row: Page, property: Property, ctx: ValueContext = {}): { start: string; end: string } | null {
   const value = readValue(row, property, ctx);
-  const day = (text: string) => text.slice(0, 10);
+  const day = localDay;
   if (isDateValue(value)) {
     const start = day(value.start);
     const end = value.end ? day(value.end) : start;
@@ -94,7 +99,7 @@ export function shiftDay(value: string, days: number): string {
   return value.length > 10 ? date.toISOString() : dayString(date);
 }
 
-const dayOf = (text: string) => text.slice(0, 10);
+const dayOf = localDay;
 const daysFrom = (from: string, to: string) => Math.round((toJsDate(to)!.getTime() - toJsDate(from)!.getTime()) / 86_400_000);
 
 // ------------------------------------------------------------------ sub-items and dependencies
@@ -193,25 +198,25 @@ export function shiftDependents(rows: Page[], date: Property, blockedBy: Propert
     return isDateValue(value) ? value : null;
   };
   const shifted = new Map<ID, DateValue>();
-  // A loop of tasks waiting on one another would push them for ever: each moves a bounded number of times.
-  const moves = new Map<ID, number>();
-  const queue = [...moved.keys()];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
+  // Each push carries the tasks it went through: a task waiting, through others, on itself is not
+  // pushed by that loop, which would push it again and again. A cap stays, against the unforeseen.
+  const queue: { id: ID; through: ReadonlySet<ID> }[] = [...moved.keys()].map((id) => ({ id, through: new Set([id]) }));
+  let budget = rows.length * 4 + 16;
+  while (queue.length > 0 && budget > 0) {
+    const { id, through } = queue.shift()!;
     const blocker = valueOf(id);
     if (!blocker) continue;
     const end = dayOf(blocker.end ?? blocker.start);
     for (const next of waiting.get(id) ?? []) {
+      if (through.has(next) || moved.has(next)) continue;
       const task = valueOf(next);
-      if (!task || dayOf(task.start) > end || moved.has(next)) continue;
-      const count = (moves.get(next) ?? 0) + 1;
-      if (count > rows.length) continue;
-      moves.set(next, count);
+      if (!task || dayOf(task.start) > end) continue;
+      if (--budget < 0) break;
       const days = daysFrom(dayOf(task.start), end) + 1;
       const value: DateValue = { ...task, start: shiftDay(task.start, days), ...(task.end ? { end: shiftDay(task.end, days) } : {}) };
       dates.set(next, value);
       shifted.set(next, value);
-      queue.push(next);
+      queue.push({ id: next, through: new Set([...through, next]) });
     }
   }
   return shifted;

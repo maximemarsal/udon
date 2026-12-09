@@ -1,4 +1,4 @@
-import { dayString, isDateValue, isIdList, readValue, roleProperty, rowSpan, shiftDay, shiftDependents, toJsDate, type DateValue, type ID, type Op, type Page } from "@app/shared";
+import { dayString, isDateValue, isIdList, localDay, readValue, roleProperty, rowSpan, shiftDay, shiftDependents, toJsDate, type DateValue, type ID, type Op, type Page } from "@app/shared";
 import { ChevronLeft, ChevronRight, FileText } from "lucide-react";
 import { useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { locale, plural, t } from "../i18n";
@@ -71,7 +71,7 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
     let start = mode === "end" ? value.start : shiftDay(value.start, count);
     let end = mode === "start" ? finish : shiftDay(finish, count);
     // Stretched past its other end, a bar shrinks to a single day there.
-    if (end.slice(0, 10) < start.slice(0, 10)) {
+    if (localDay(end) < localDay(start)) {
       if (mode === "start") start = end;
       else end = start;
     }

@@ -1,5 +1,6 @@
-import { formQuestions, isAnswered, newId, optionsOf, positionBetween, type ID, type PropValue, type View } from "@app/shared";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { formQuestions, isAnswered, newId, optionsOf, positionBetween, type ID, type Op, type PropValue, type View } from "@app/shared";
+import { opSchema } from "@app/shared/schema";
+import { desc, eq, sql } from "drizzle-orm";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { Deps } from "../app";
@@ -15,6 +16,33 @@ import { clientAddress } from "./http";
 const PER_WINDOW = 10;
 const WINDOW_MS = 10 * 60_000;
 const FORM_TOKEN = /^[A-Za-z0-9_-]{43}$/;
+/** How often addresses whose window has passed are forgotten. */
+const PRUNE_MS = 60_000;
+
+/**
+ * Who an answer is counted against: an IPv4 address, or an IPv6 one by its /64, which a single
+ * connection usually holds whole (counting each of its addresses apart would count nothing).
+ */
+export function senderKey(address: string): string {
+  const plain = address.replace(/%.*$/, "").toLowerCase();
+  if (!plain.includes(":")) return plain;
+  if (plain.startsWith("::ffff:") && plain.includes(".")) return plain.slice(7);
+  const [head = "", tail] = plain.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? left : [...left, ...Array<string>(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  return `${groups
+    .slice(0, 4)
+    .map((group) => group.replace(/^0+(?=.)/, ""))
+    .join(":")}::/64`;
+}
+
+/** An answer to a date question: a day or a moment, and an end. Nothing else, a reminder least of all. */
+function dateAnswer(answer: unknown): unknown {
+  if (typeof answer !== "object" || answer === null || Array.isArray(answer)) return answer;
+  const { start, end, includeTime } = answer as Record<string, unknown>;
+  return { start, ...(end !== undefined ? { end } : {}), ...(includeTime !== undefined ? { includeTime } : {}) };
+}
 
 /**
  * The form a public link points to, while it may still be used: the link is on, the database is
@@ -47,6 +75,7 @@ async function publishedForm(db: Db, token: string) {
 export function registerFormRoutes(app: Hono, deps: Deps): void {
   const { db, hub } = deps;
   const sent = new Map<string, number[]>();
+  let pruned = Date.now();
 
   app.get("/api/forms/:token", async (c) => {
     const form = await publishedForm(db, c.req.param("token"));
@@ -68,10 +97,16 @@ export function registerFormRoutes(app: Hono, deps: Deps): void {
   });
 
   app.post("/api/forms/:token", async (c) => {
-    const address = clientAddress(c, deps.config.trustProxy ?? false) ?? "unknown";
+    const sender = senderKey(clientAddress(c, deps.config.trustProxy ?? false) ?? "unknown");
     const now = Date.now();
-    const recent = (sent.get(address) ?? []).filter((time) => now - time < WINDOW_MS);
+    const recent = (sent.get(sender) ?? []).filter((time) => now - time < WINDOW_MS);
     if (recent.length >= PER_WINDOW) throw new ApiError(429, "Trop de réponses envoyées : réessayez dans quelques minutes.");
+    // Counted at once, before anything is awaited: answers sent all together are all counted.
+    sent.set(sender, [...recent, now]);
+    if (now - pruned > PRUNE_MS) {
+      pruned = now;
+      for (const [key, times] of sent) if (times.every((time) => now - time >= WINDOW_MS)) sent.delete(key);
+    }
     const form = await publishedForm(db, c.req.param("token"));
     if (!form) throw new ApiError(404, "Ce formulaire n'existe pas ou n'accepte plus de réponses.");
     const body = z.object({ answers: z.record(z.string(), z.unknown()) }).safeParse(await c.req.json().catch(() => null));
@@ -88,24 +123,20 @@ export function registerFormRoutes(app: Hono, deps: Deps): void {
       if (property.type === "title") {
         if (typeof answer !== "string") throw new ApiError(400, "Réponses invalides.");
         title = answer.trim().slice(0, 2_000);
-      } else props[property.id] = answer!;
+      } else props[property.id] = (property.type === "date" ? dateAnswer(answer) : answer) as PropValue;
     }
 
+    // After the rows in the trash too, as everywhere: one restored keeps a place of its own.
     const [last] = await db
       .select({ position: pages.position })
       .from(pages)
-      .where(and(eq(pages.databaseId, form.database.id), isNull(pages.deletedAt)))
+      .where(eq(pages.databaseId, form.database.id))
       .orderBy(desc(sql`${pages.position} collate "C"`))
       .limit(1);
-    sent.set(address, [...recent, now]);
-    // The values are checked as those of any row: a wrong one refuses the whole answer.
-    await executeTx(db, hub, form.publisher, {
-      workspaceId: form.view.workspaceId,
-      txId: newId(),
-      ops: [{ type: "page.create", id: newId(), parentId: form.database.id, kind: "page", title, position: positionBetween(last?.position ?? null, null), props }],
-    });
-    // Old entries go, so that the map does not grow with every address ever seen.
-    if (sent.size > 10_000) for (const [key, times] of sent) if (times.every((time) => now - time >= WINDOW_MS)) sent.delete(key);
+    // Within the bounds of any operation (the length of a date, of a text), then checked as any row's values.
+    const op = opSchema.safeParse({ type: "page.create", id: newId(), parentId: form.database.id, kind: "page", title, position: positionBetween(last?.position ?? null, null), props });
+    if (!op.success) throw new ApiError(400, "Réponses invalides.");
+    await executeTx(db, hub, form.publisher, { workspaceId: form.view.workspaceId, txId: newId(), ops: [op.data as Op] }, undefined, { onBehalf: true });
     return c.json({ ok: true }, 201);
   });
 }

@@ -16,6 +16,8 @@ const MAX_BATCHES = 5;
 export const EXCERPT_LENGTH = 200;
 /** Mentioning the same person on the same page again within this window does not notify twice. */
 const MENTION_WINDOW_MS = 10 * 60 * 1000;
+/** An automation telling someone the same thing about the same page again within this window, before they read it, does not. */
+const AUTOMATION_WINDOW_MS = 10 * 60 * 1000;
 
 /**
  * Notifies people about something that happened on a page. The actor is not notified, unless the
@@ -37,6 +39,24 @@ export async function notifyUsers(
 ): Promise<void> {
   const page = { workspaceId: event.workspaceId, id: event.pageId };
   const reached = await readersAmong(deps.db, page, [...recipients].filter((userId) => event.toActor || userId !== event.actorId));
+  if (reached.size > 0 && event.kind === "automation") {
+    // A value switched back and forth does not fill an inbox: the same word about the same page,
+    // still unread from a moment ago, is not said again.
+    const said = await deps.db
+      .select({ userId: notifications.userId })
+      .from(notifications)
+      .where(
+        and(
+          inArray(notifications.userId, [...reached]),
+          eq(notifications.pageId, event.pageId),
+          eq(notifications.kind, "automation"),
+          eq(notifications.excerpt, (event.excerpt ?? "").slice(0, EXCERPT_LENGTH)),
+          isNull(notifications.readAt),
+          gt(notifications.createdAt, new Date(Date.now() - AUTOMATION_WINDOW_MS)),
+        ),
+      );
+    for (const row of said) reached.delete(row.userId);
+  }
   if (reached.size === 0) return;
   await deps.db.insert(notifications).values(
     [...reached].map((userId) => ({

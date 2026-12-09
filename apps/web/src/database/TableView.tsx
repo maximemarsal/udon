@@ -335,8 +335,37 @@ export function TableView({ database, view, db, rows, columns: allColumns, value
     // Over the lower half of a line means after it: before the next one.
     const start = moved.rect.current.initial;
     const after = start !== null && start.top + delta.y + start.height / 2 > over.rect.top + over.rect.height / 2;
+    if (nest) return nestedTarget(item, after);
     const at = others.findIndex((row) => row.id === item.row.id);
     return { group: item.group, before: after ? (others[at + 1]?.id ?? null) : item.row.id, line: sorted ? null : item.top + (after ? ROW_HEIGHT : 0) };
+  };
+
+  /**
+   * With sub-items, a row moves among those under the same parent, and the line shows where it lands:
+   * over a line deeper down, it goes after the sibling that line hangs from, below all it holds.
+   * A drop elsewhere (under another parent, inside itself) is no place for it.
+   */
+  const nestedTarget = (item: RowItem, after: boolean): Target | null => {
+    if (!dragging) return null;
+    const shown = lines.filter((line) => line.group?.key === item.group?.key);
+    const parentOf = (index: number) => {
+      for (let at = index - 1; at >= 0; at--) if (shown[at]!.depth < shown[index]!.depth) return shown[at]!.row.id;
+      return null;
+    };
+    const own = shown.findIndex((line) => line.row.id === dragging.row.id);
+    let anchor = shown.indexOf(item);
+    while (anchor > 0 && shown[anchor]!.depth > dragging.depth) anchor--;
+    const line = shown[anchor];
+    if (!line || line.depth !== dragging.depth || line.row.id === dragging.row.id) return null;
+    if (own !== -1 && parentOf(anchor) !== parentOf(own)) return null;
+    if (!after && line === item) return { group: item.group, before: line.row.id, line: sorted ? null : line.top };
+    let end = anchor + 1;
+    while (end < shown.length && shown[end]!.depth > dragging.depth) end++;
+    const next = shown[end];
+    // Right before itself is where it already is.
+    if (next?.row.id === dragging.row.id) return null;
+    const sibling = next && next.depth === dragging.depth ? next : undefined;
+    return { group: item.group, before: sibling?.row.id ?? null, line: sorted ? null : shown[end - 1]!.top + ROW_HEIGHT };
   };
 
   // On every move rather than on every line entered: the two halves of one line are two different places.

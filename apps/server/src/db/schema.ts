@@ -247,8 +247,8 @@ export const views = pgTable(
   },
   (table) => [
     index("views_database_idx").on(table.databaseId),
-    // The public link of a form is looked up by its secret.
-    index("views_form_token_idx").on(sql`(${table.config}->>'formToken')`),
+    // The public link of a form is looked up by its secret, which no two forms share.
+    uniqueIndex("views_form_token_idx").on(sql`(${table.config}->>'formToken')`),
   ],
 );
 
