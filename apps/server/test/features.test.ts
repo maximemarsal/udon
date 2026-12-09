@@ -1078,3 +1078,102 @@ describe("reminders", () => {
     editor.close();
   });
 });
+
+describe("workspaces", () => {
+  type Me = { workspaces: { id: string; name: string; role: string }[] };
+  const names = async (client: Client) => (await client.request<Me>("GET", "/api/me")).data.workspaces.map((item) => item.name).sort();
+
+  it("lets members open more workspaces, rename them, and their owners delete them", async () => {
+    // Someone with an account who belongs to no workspace may not fill the instance with them.
+    expect(await mallory.request("POST", "/api/workspaces", { name: "Le mien" })).toMatchObject({ status: 403 });
+    expect(await bob.request("POST", "/api/workspaces", { name: "   " })).toMatchObject({ status: 400 });
+
+    const created = await bob.request<{ workspace: { id: string; role: string } }>("POST", "/api/workspaces", { name: "Chantier Dupont" });
+    expect(created).toMatchObject({ status: 201, data: { workspace: { role: "owner" } } });
+    const other = created.data.workspace.id;
+    expect(await names(bob)).toEqual(["Atelier", "Chantier Dupont"]);
+    // It starts with a page, and nothing of it is anyone else's.
+    const snapshot = await bob.request<WorkspaceSnapshot>("GET", `/api/workspaces/${other}/snapshot`);
+    expect(snapshot.data.pages.map((page) => page.title)).toEqual(["Bienvenue"]);
+    expect(await alice.request("GET", `/api/workspaces/${other}/snapshot`)).toMatchObject({ status: 404 });
+    expect(await alice.request("PATCH", `/api/workspaces/${other}`, { name: "À moi" })).toMatchObject({ status: 404 });
+
+    expect(await bob.request("PATCH", `/api/workspaces/${other}`, { name: "Chantier Martin" })).toMatchObject({ status: 200 });
+    // Alice joins it too, on top of her own.
+    const invite = await bob.request<{ token: string }>("POST", `/api/workspaces/${other}/invites`);
+    expect(await alice.request("POST", `/api/invites/${invite.data.token}/accept`)).toMatchObject({ status: 200, data: { workspaceId: other } });
+    expect(await names(alice)).toEqual(["Atelier", "Chantier Martin"]);
+    // Members neither rename nor delete it.
+    expect(await alice.request("PATCH", `/api/workspaces/${other}`, { name: "À moi" })).toMatchObject({ status: 403 });
+    expect(await alice.request("DELETE", `/api/workspaces/${other}`, { name: "Chantier Martin" })).toMatchObject({ status: 403 });
+
+    // Its owner confirms with its name.
+    expect(await bob.request("DELETE", `/api/workspaces/${other}`, { name: "Chantier" })).toMatchObject({ status: 400 });
+    expect(await bob.request("DELETE", `/api/workspaces/${other}`, { name: "Chantier Martin" })).toMatchObject({ status: 200 });
+    expect(await names(alice)).toEqual(["Atelier"]);
+    expect(await names(bob)).toEqual(["Atelier"]);
+    expect(await bob.request("GET", `/api/workspaces/${other}/snapshot`)).toMatchObject({ status: 404 });
+    // The first workspace is untouched.
+    expect(await alice.request("GET", `/api/workspaces/${workspaceId}/snapshot`)).toMatchObject({ status: 200 });
+  });
+});
+
+describe("teamspaces", () => {
+  const seen = async (client: Client) => (await client.request<WorkspaceSnapshot>("GET", `/api/workspaces/${workspaceId}/snapshot`)).data.pages.map((page) => page.id);
+
+  it("shows a closed teamspace and what is in it to its members only, who may leave it", async () => {
+    const team = newId();
+    const inside = newId();
+    const made = await alice.tx(workspaceId, [
+      { type: "page.create", id: team, parentId: null, kind: "page", teamspace: true, title: "Compta", position: positionBetween("a5", null) },
+      { type: "page.setAccess", id: team, access: { restricted: true, grants: { [alice.userId]: "full" } } },
+      { type: "page.create", id: inside, parentId: team, kind: "page", title: "Bilan 2026", position: positionBetween(null, null) },
+    ]);
+    expect(made).toMatchObject({ status: 200 });
+    const snapshot = await alice.request<WorkspaceSnapshot>("GET", `/api/workspaces/${workspaceId}/snapshot`);
+    expect(snapshot.data.pages.find((page) => page.id === team)).toMatchObject({ teamspace: true });
+    expect(await seen(bob)).not.toContain(team);
+    expect(await seen(bob)).not.toContain(inside);
+    expect(await bob.tx(workspaceId, [page(newId(), "Intrus", team)])).toMatchObject({ status: 404 });
+
+    // Named in it, Bob is a member: he sees it and works in it.
+    expect(await alice.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { restricted: true, grants: { [alice.userId]: "full", [bob.userId]: "full" } } }])).toMatchObject({ status: 200 });
+    expect(await seen(bob)).toEqual(expect.arrayContaining([team, inside]));
+    expect(await bob.tx(workspaceId, [page(newId(), "Notes de frais", team)])).toMatchObject({ status: 200 });
+
+    // A teamspace stays at the top level, and has no public link.
+    expect(await alice.tx(workspaceId, [{ type: "page.move", id: team, parentId: welcomeId, position: positionBetween(null, null) }])).toMatchObject({ status: 400 });
+    expect(
+      await alice.tx(workspaceId, [{ type: "page.create", id: newId(), parentId: welcomeId, kind: "page", teamspace: true, title: "Caché", position: positionBetween(null, null) }]),
+    ).toMatchObject({ status: 400 });
+    expect(
+      await alice.tx(workspaceId, [
+        { type: "page.setAccess", id: team, access: { restricted: true, grants: { [alice.userId]: "full", [bob.userId]: "full" }, publicToken: "a".repeat(43) } },
+      ]),
+    ).toMatchObject({ status: 400 });
+
+    // Leaving is taking one's own name out, even of a closed teamspace, where it means no longer seeing it.
+    expect(await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { restricted: true, grants: { [alice.userId]: "full" } } }])).toMatchObject({ status: 200 });
+    expect(await seen(bob)).not.toContain(team);
+  });
+
+  it("leaves removing or moving a teamspace to those who decide who is in it", async () => {
+    const team = newId();
+    // Open, where members write but do not decide.
+    expect(
+      await alice.tx(workspaceId, [
+        { type: "page.create", id: team, parentId: null, kind: "page", teamspace: true, title: "Ventes", position: positionBetween("a5", null) },
+        { type: "page.setAccess", id: team, access: { restricted: false, members: "write", grants: { [alice.userId]: "full" } } },
+      ]),
+    ).toMatchObject({ status: 200 });
+    expect(await seen(bob)).toContain(team);
+    expect(await bob.tx(workspaceId, [page(newId(), "Prospects", team)])).toMatchObject({ status: 200 });
+    expect(await bob.tx(workspaceId, [{ type: "page.trash", id: team }])).toMatchObject({ status: 403 });
+    expect(await bob.tx(workspaceId, [{ type: "page.move", id: team, parentId: null, position: positionBetween(null, "a0") }])).toMatchObject({ status: 403 });
+    // Nor does he add himself.
+    expect(
+      await bob.tx(workspaceId, [{ type: "page.setAccess", id: team, access: { restricted: false, members: "write", grants: { [alice.userId]: "full", [bob.userId]: "full" } } }]),
+    ).toMatchObject({ status: 403 });
+    expect(await alice.tx(workspaceId, [{ type: "page.trash", id: team }])).toMatchObject({ status: 200 });
+  });
+});

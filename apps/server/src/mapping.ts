@@ -20,6 +20,7 @@ export function toPage(row: typeof pages.$inferSelect): Page {
     updatedBy: row.updatedBy,
     deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
     ...(row.template ? { template: true as const } : {}),
+    ...(row.teamspace ? { teamspace: true as const } : {}),
     ...(row.format ? { format: row.format } : {}),
     seq: row.seq,
   };
@@ -44,6 +45,7 @@ export function fromPage(page: Page, seq: number): typeof pages.$inferInsert {
     updatedBy: page.updatedBy,
     deletedAt: page.deletedAt ? new Date(page.deletedAt) : null,
     template: page.template === true,
+    teamspace: page.teamspace === true,
     format: page.format ?? null,
     seq,
   };

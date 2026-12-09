@@ -75,6 +75,8 @@ interface State {
   /** What the person chose for themselves. */
   settings: UserSettings;
   workspace: WorkspaceInfo | null;
+  /** Every workspace the person belongs to, the open one among them. */
+  workspaces: WorkspaceInfo[];
   members: Record<ID, Member>;
   /** Records as last confirmed by the server. */
   base: Records;
@@ -97,6 +99,7 @@ const initial: State = {
   user: null,
   settings: { language: null, emailNotifications: true },
   workspace: null,
+  workspaces: [],
   members: {},
   base: emptyRecords(),
   pending: [],
@@ -310,7 +313,11 @@ export async function fetchPage(pageId: ID): Promise<Page | null> {
   if (!get().workspace) return null;
   try {
     const { page } = await api<{ page: Page }>("GET", `/api/pages/${pageId}`);
-    if (page.workspaceId !== get().workspace?.id) return null;
+    if (page.workspaceId !== get().workspace?.id) {
+      // A link to a page of another of the person's workspaces opens that workspace, on the page.
+      if (get().workspaces.some((workspace) => workspace.id === page.workspaceId)) void openWorkspace(page.workspaceId, { stay: true });
+      return null;
+    }
     commitBase(mergeSnapshot(get().base, { pages: [page] }));
     return page;
   } catch {
@@ -382,7 +389,7 @@ async function reload(channel: string, attempt = 1): Promise<void> {
       return await boot();
     }
     if (get().workspace?.id !== workspace.id) return;
-    set({ workspace: current });
+    set({ workspace: current, workspaces: me.workspaces });
     await loadWorkspace(workspace.id, true);
   } catch (error) {
     if (get().workspace?.id !== workspace.id) return;
@@ -619,18 +626,80 @@ export async function boot(): Promise<void> {
     set({ settings: me.settings });
     // Mails are written in the language the interface was last used in.
     if (me.settings.language !== language) updateSettings({ language }).catch(() => {});
-    const workspace = me.workspaces[0];
+    const workspace = await chooseWorkspace(me.workspaces);
     if (!workspace) {
-      set({ user: me.user, workspace: null, boot: instance.setupRequired ? "setup" : "no-workspace" });
+      set({ user: me.user, workspace: null, workspaces: [], boot: instance.setupRequired ? "setup" : "no-workspace" });
       return;
     }
-    set({ user: me.user, workspace });
+    rememberWorkspace(workspace.id);
+    set({ user: me.user, workspace, workspaces: me.workspaces });
     sync.start();
     await loadWorkspace(workspace.id, false);
     set({ boot: "ready" });
   } catch {
     set({ boot: "error" });
   }
+}
+
+const WORKSPACE_KEY = "workspace";
+let goHome: () => Promise<void> = async () => {};
+
+/** Given by the router, which itself depends on this store. */
+export function setHomeNavigation(navigate: () => Promise<void>): void {
+  goHome = navigate;
+}
+
+/** The workspace the person just asked to open: it wins over the page in the address. */
+let requested: ID | null = null;
+
+function rememberWorkspace(id: ID): void {
+  try {
+    localStorage.setItem(WORKSPACE_KEY, id);
+  } catch {
+    // Private browsing: the first workspace opens next time.
+  }
+}
+
+/**
+ * The workspace to open: the one of the page in the address, then the one used last in this
+ * browser, then the first. Asking the server about the page is only worth it with a choice to make.
+ */
+async function chooseWorkspace(workspaces: WorkspaceInfo[]): Promise<WorkspaceInfo | undefined> {
+  const asked = workspaces.find((workspace) => workspace.id === requested);
+  requested = null;
+  if (asked || workspaces.length < 2) return asked ?? workspaces[0];
+  const pageId = /^\/p\/([0-9a-f-]{36})/i.exec(location.pathname)?.[1];
+  if (pageId) {
+    const page = await api<{ page: Page }>("GET", `/api/pages/${pageId}`).catch(() => null);
+    const found = workspaces.find((workspace) => workspace.id === page?.page.workspaceId);
+    if (found) return found;
+  }
+  let saved: string | null = null;
+  try {
+    saved = localStorage.getItem(WORKSPACE_KEY);
+  } catch {
+    // As if nothing had been chosen.
+  }
+  return workspaces.find((workspace) => workspace.id === saved) ?? workspaces[0];
+}
+
+/**
+ * Opens another of the person's workspaces: everything of the current one is put away first. It
+ * opens on its home, unless `stay`: a link to one of its pages opens it on that page.
+ */
+export async function openWorkspace(workspaceId: ID, options: { stay?: boolean } = {}): Promise<void> {
+  if (get().pending.length > 0 && !window.confirm(t("Des modifications sont encore en cours d'envoi. Changer d'espace maintenant les perdra."))) return;
+  rememberWorkspace(workspaceId);
+  requested = workspaceId;
+  resetSession("loading");
+  if (!options.stay) await goHome();
+  await boot();
+}
+
+/** Makes a new workspace, owned by the person, and opens it. */
+export async function createWorkspace(name: string): Promise<void> {
+  const { workspace } = await api<{ workspace: WorkspaceInfo }>("POST", "/api/workspaces", { name });
+  await openWorkspace(workspace.id);
 }
 
 /**

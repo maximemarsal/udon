@@ -24,6 +24,8 @@ pas de fonctions verrouillées.
   avec d'autres réglages) ; table fluide sur plusieurs milliers de lignes ; chaque ligne est aussi une page
 - **À plusieurs, en direct** : texte et cellules synchronisés, curseurs nommés, commentaires avec mentions,
   notifications
+- **Espaces** : plusieurs espaces de travail par instance (une entreprise, une association, un projet),
+  chacun avec ses membres et ses pages ; espaces d'équipe ouverts ou fermés dans la barre latérale
 - **Partage** : rôles, permissions par page, invités limités à certaines pages, lien public en lecture seule
 - **Comptes** : e-mail + mot de passe ou compte Google, double authentification (application
   d'authentification et codes de secours), mot de passe oublié, création de l'espace au premier

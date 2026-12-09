@@ -213,7 +213,7 @@ function SharePanel({ page }: { page: Page }) {
 
       {admin && <GuestInvite page={page} />}
 
-      {page.kind === "page" && <Publishing page={page} publicToken={own.publicToken ?? null} setPublicToken={(publicToken) => update({ ...own, publicToken })} />}
+      {page.kind === "page" && !page.teamspace && <Publishing page={page} publicToken={own.publicToken ?? null} setPublicToken={(publicToken) => update({ ...own, publicToken })} />}
     </div>
   );
 }

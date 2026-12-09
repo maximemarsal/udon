@@ -188,6 +188,8 @@ export const pages = pgTable(
     deletedAt: timestamptz("deleted_at"),
     /** A template of its database: a row new rows are copied from, shown nowhere rows are. */
     template: boolean("template").notNull().default(false),
+    /** A teamspace: a page of the top level that the sidebar shows as a team's section. */
+    teamspace: boolean("teamspace").notNull().default(false),
     /** Layout and lock; null while everything is as by default. */
     format: jsonb("format").$type<PageFormat>(),
     seq: bigint("seq", { mode: "number" }).notNull().default(0),

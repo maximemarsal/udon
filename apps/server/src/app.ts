@@ -22,6 +22,7 @@ import { ApiError } from "./errors";
 import type { FileStore } from "./storage";
 import { registerFeatures } from "./features";
 import { idParam, jsonBody, requireUser } from "./features/http";
+import { createWorkspace } from "./features/workspaces";
 import type { Hub } from "./hub";
 import { findValidInvite, hasWorkspace, usableInvites, INVITE_COOKIE, INVITE_COOKIE_MAX_AGE_S, INVITE_HEADER } from "./invites";
 import { registerLocalRoutes } from "./local";
@@ -209,30 +210,12 @@ export function createApp(deps: Deps): Hono {
   app.post("/api/setup", async (c) => {
     const user = await requireUser(deps, c);
     const input = await jsonBody(c, z.object({ workspaceName: z.string().trim().min(1).max(100) }));
-    const workspaceId = newId();
-    await db.transaction(async (trx) => {
+    const workspace = await createWorkspace(db, hub, user.id, input.workspaceName, async (trx) => {
       await trx.execute(sql`select pg_advisory_xact_lock(1)`);
       const [existing] = await trx.select({ id: workspaces.id }).from(workspaces).limit(1);
       if (existing) throw new ApiError(409, "Cette instance est déjà configurée.");
-      await trx.insert(workspaces).values({ id: workspaceId, name: input.workspaceName });
-      await trx.insert(members).values({ workspaceId, userId: user.id, role: "owner" });
     });
-    await executeTx(db, hub, user.id, {
-      workspaceId,
-      txId: newId(),
-      ops: [
-        {
-          type: "page.create",
-          id: newId(),
-          parentId: null,
-          kind: "page",
-          title: "Bienvenue",
-          icon: "👋",
-          position: positionBetween(null, null),
-        },
-      ],
-    });
-    return c.json({ workspace: { id: workspaceId, name: input.workspaceName, role: "owner" as Role } });
+    return c.json({ workspace });
   });
 
   const requireMember = async (c: Context) => {

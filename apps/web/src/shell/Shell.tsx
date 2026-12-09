@@ -19,10 +19,13 @@ import { createDatabaseOps, newId, positionBetween, trashedAbove, type ID, type 
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import {
   Check,
+  ChevronDown,
   ChevronRight,
   ChevronsLeft,
   Copy,
+  Compass,
   CornerUpRight,
+  DoorOpen,
   FileInput,
   Languages,
   LayoutTemplate,
@@ -33,6 +36,7 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Settings,
   Star,
   StarOff,
   Table2,
@@ -50,10 +54,10 @@ import { MoveDialog } from "../collab/MoveDialog";
 import { PageIcon } from "../collab/PageIcon";
 import { dropOn, moveOp, placeIn, type Drop } from "../collab/treeMove";
 import { language, languageNames, setLanguage, t, type Language } from "../i18n";
-import { currentTree, ROOT, useCanEdit, useChildPages, usePage, useTrashed } from "../lib/hooks";
+import { currentTree, ROOT, useCanEdit, useCanShare, useChildPages, usePage, useTrashed } from "../lib/hooks";
 import { api } from "../lib/api";
 import { setFavorite, trackVisit, useFavorites, useIsFavorite } from "../lib/navigation";
-import { loadTrash, mutate, notify, signOut, updateSettings, useStore } from "../lib/store";
+import { loadTrash, mutate, notify, openWorkspace, signOut, updateSettings, useStore } from "../lib/store";
 import { isNarrowScreen, setSidebarOpen, useUi } from "../lib/ui-state";
 import { router } from "../router";
 import { Avatar, cx, IconButton, menuItem, menuLabel, panel } from "../ui";
@@ -64,6 +68,8 @@ import { MembersDialog } from "./MembersDialog";
 import { NotionImportDialog } from "./NotionImportDialog";
 import { SearchButton, SearchDialog } from "./SearchDialog";
 import { openTemplateGallery, TemplateGallery } from "./TemplateGallery";
+import { isMemberOf, leaveTeamspace, NewTeamspaceDialog, TeamspacesDialog } from "./Teamspaces";
+import { NewWorkspaceDialog, WorkspaceSettingsDialog } from "./WorkspaceDialogs";
 
 export { PageIcon };
 
@@ -165,7 +171,13 @@ function Sidebar() {
   const mail = useStore((state) => state.instance.mail);
   const settings = useStore((state) => state.settings);
   // The sidebar follows the tree, not every page: a row edited in a database must not draw it again.
-  const roots = useChildPages(ROOT);
+  const tops = useChildPages(ROOT);
+  // The teamspaces the person joined have a section of their own; the other pages of the top level are the workspace's.
+  const roots = useMemo(() => tops.filter((page) => !page.teamspace), [tops]);
+  const teamspaces = useMemo(() => tops.filter((page) => page.teamspace && isMemberOf(page, user.id)), [tops, user.id]);
+  const anyTeamspace = tops.length !== roots.length;
+  const [newTeamspaceOpen, setNewTeamspaceOpen] = useState(false);
+  const [teamspacesOpen, setTeamspacesOpen] = useState(false);
   const { pageId: activeId } = useParams({ strict: false }) as { pageId?: string };
   // Opened by itself on the way back from linking Google.
   const [accountReturn] = useState(takeAccountReturn);
@@ -173,6 +185,11 @@ function Sidebar() {
   const [membersOpen, setMembersOpen] = useState(false);
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const [newWorkspaceOpen, setNewWorkspaceOpen] = useState(false);
+  const [workspaceSettingsOpen, setWorkspaceSettingsOpen] = useState(false);
+  const workspaces = useStore((state) => state.workspaces);
+  // Opening another workspace is for those the instance trusts: a member somewhere, not only a guest.
+  const canOpenWorkspace = workspaces.some((item) => item.role !== "guest");
   const [movingId, setMovingId] = useState<ID | null>(null);
   const [draggedId, setDraggedId] = useState<ID | null>(null);
   // Pages at the top level are the members' to create; what happens to a page depends on that page.
@@ -214,6 +231,8 @@ function Sidebar() {
   }, []);
 
   const move = (page: Page, parentId: ID | null, beforeId: ID | null) => {
+    // A teamspace stays at the top level: dropped inside a page, it does not move.
+    if (page.teamspace && parentId !== null) return;
     const op = moveOp(currentTree(), page, parentId, beforeId);
     if (op && mutate([op]) && parentId) toggle(parentId, true);
   };
@@ -255,10 +274,9 @@ function Sidebar() {
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
             <button className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 text-left font-medium hover:bg-hover">
-              <span className="flex size-5 flex-none items-center justify-center rounded bg-accent text-xs font-bold text-accent-ink">
-                {(workspace.name[0] ?? "A").toUpperCase()}
-              </span>
+              <WorkspaceMark name={workspace.name} />
               <span className="truncate">{workspace.name}</span>
+              <ChevronDown className="size-3.5 flex-none text-faint" />
             </button>
           </DropdownMenu.Trigger>
           <DropdownMenu.Portal>
@@ -271,6 +289,25 @@ function Sidebar() {
                 </div>
               </div>
               <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <div className={menuLabel}>{t("Espaces de travail")}</div>
+              {workspaces.map((item) => (
+                <DropdownMenu.Item key={item.id} className={menuItem} onSelect={() => item.id !== workspace.id && void openWorkspace(item.id)}>
+                  <WorkspaceMark name={item.name} />
+                  <span className="min-w-0 flex-1 truncate">{item.name}</span>
+                  {item.id === workspace.id && <Check className="size-4 text-muted" />}
+                </DropdownMenu.Item>
+              ))}
+              {canOpenWorkspace && (
+                <DropdownMenu.Item className={menuItem} onSelect={() => setNewWorkspaceOpen(true)}>
+                  <Plus className="size-4 text-muted" /> {t("Nouvel espace de travail")}
+                </DropdownMenu.Item>
+              )}
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              {(workspace.role === "owner" || workspace.role === "admin") && (
+                <DropdownMenu.Item className={menuItem} onSelect={() => setWorkspaceSettingsOpen(true)}>
+                  <Settings className="size-4 text-muted" /> {t("Paramètres de l'espace")}
+                </DropdownMenu.Item>
+              )}
               <DropdownMenu.Item className={menuItem} onSelect={() => setAccountOpen(true)}>
                 <UserRound className="size-4 text-muted" /> {t("Mon compte")}
               </DropdownMenu.Item>
@@ -338,14 +375,6 @@ function Sidebar() {
 
       <nav aria-label={t("Pages")} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
         <Favorites activeId={activeId} />
-        <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
-          <span className="text-xs font-medium text-faint">{t("Pages")}</span>
-          {canCreate && (
-            <IconButton label={t("Nouvelle page")} className="opacity-0 group-hover/head:opacity-100" onClick={() => createPage(null, "page", roots)}>
-              <Plus className="size-4" />
-            </IconButton>
-          )}
-        </div>
         <DndContext
           sensors={sensors}
           collisionDetection={collisions}
@@ -361,6 +390,48 @@ function Sidebar() {
           }}
           onDragCancel={endDrag}
         >
+          {(canCreate || anyTeamspace) && (
+            <section aria-label={t("Espaces d'équipe")} className="pb-2">
+              <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
+                <span className="text-xs font-medium text-faint">{t("Espaces d'équipe")}</span>
+                <span className="flex opacity-0 group-hover/head:opacity-100 has-[:focus-visible]:opacity-100">
+                  {anyTeamspace && (
+                    <IconButton label={t("Parcourir les espaces d'équipe")} onClick={() => setTeamspacesOpen(true)}>
+                      <Compass className="size-4" />
+                    </IconButton>
+                  )}
+                  {canCreate && (
+                    <IconButton label={t("Nouvel espace d'équipe")} onClick={() => setNewTeamspaceOpen(true)}>
+                      <Plus className="size-4" />
+                    </IconButton>
+                  )}
+                </span>
+              </div>
+              <div role="tree" aria-label={t("Espaces d'équipe")}>
+                {teamspaces.map((page) => (
+                  <TreeNode key={page.id} page={page} depth={0} state={state} />
+                ))}
+              </div>
+              {teamspaces.length === 0 &&
+                (anyTeamspace ? (
+                  <SideAction icon={<Compass className="size-4" strokeWidth={1.75} />} onClick={() => setTeamspacesOpen(true)}>
+                    {t("Parcourir les espaces d'équipe")}
+                  </SideAction>
+                ) : (
+                  <SideAction icon={<Plus className="size-4" />} onClick={() => setNewTeamspaceOpen(true)}>
+                    {t("Nouvel espace d'équipe")}
+                  </SideAction>
+                ))}
+            </section>
+          )}
+          <div className="group/head flex h-7 items-center justify-between pl-2 pr-0.5 pt-1">
+            <span className="text-xs font-medium text-faint">{t("Pages")}</span>
+            {canCreate && (
+              <IconButton label={t("Nouvelle page")} className="opacity-0 group-hover/head:opacity-100" onClick={() => createPage(null, "page", roots)}>
+                <Plus className="size-4" />
+              </IconButton>
+            )}
+          </div>
           <div role="tree" aria-label={t("Pages")}>
             {roots.map((page) => (
               <TreeNode key={page.id} page={page} depth={0} state={state} />
@@ -396,8 +467,12 @@ function Sidebar() {
       </nav>
       <AccountDialog open={accountOpen} onOpenChange={setAccountOpen} returnError={accountReturn.error} />
       <MembersDialog open={membersOpen} onOpenChange={setMembersOpen} />
+      {canOpenWorkspace && <NewWorkspaceDialog open={newWorkspaceOpen} onOpenChange={setNewWorkspaceOpen} />}
+      {workspaceSettingsOpen && <WorkspaceSettingsDialog open onOpenChange={setWorkspaceSettingsOpen} />}
       {(workspace.role === "owner" || workspace.role === "admin") && <IntegrationsDialog open={integrationsOpen} onOpenChange={setIntegrationsOpen} />}
       {canCreate && <NotionImportDialog open={importOpen} onOpenChange={setImportOpen} />}
+      {canCreate && <NewTeamspaceDialog open={newTeamspaceOpen} onOpenChange={setNewTeamspaceOpen} />}
+      {teamspacesOpen && <TeamspacesDialog open onOpenChange={setTeamspacesOpen} />}
       {moving && (
         <MoveDialog
           page={moving}
@@ -410,6 +485,11 @@ function Sidebar() {
       )}
     </aside>
   );
+}
+
+/** The first letter of a workspace's name, as its mark. */
+function WorkspaceMark({ name }: { name: string }) {
+  return <span className="flex size-5 flex-none items-center justify-center rounded bg-accent text-xs font-bold text-accent-ink">{(name[0] ?? "A").toUpperCase()}</span>;
 }
 
 function RootEnd() {
@@ -441,7 +521,10 @@ interface TreeState {
 const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; depth: number; state: TreeState }) {
   const { activeId, onToggle } = state;
   const canEdit = useCanEdit(page);
-  const canDuplicate = useCanDuplicate(page);
+  const canDuplicate = useCanDuplicate(page) && !page.teamspace;
+  // Removing a whole teamspace, or reordering it, is for those who decide who is in it.
+  const canShape = useCanShare(page) || (!page.teamspace && canEdit);
+  const me = useStore((store) => store.user?.id);
   const navigate = useNavigate();
   const children = useChildPages(page.id);
   const isOpen = useTreeView((view) => view.expanded.includes(page.id));
@@ -449,7 +532,7 @@ const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; de
   const marker = useTreeView((view) => (view.marker?.rowId === page.id ? view.marker : null));
   const isActive = page.id === activeId;
   const canNest = page.kind === "page";
-  const draggable = useDraggable({ id: page.id, disabled: !canEdit });
+  const draggable = useDraggable({ id: page.id, disabled: !canShape });
   const droppable = useDroppable({ id: page.id, data: { depth } });
 
   return (
@@ -521,11 +604,18 @@ const TreeNode = memo(function TreeNode({ page, depth, state }: { page: Page; de
                     <Copy className="size-4 text-muted" /> {t("Dupliquer")}
                   </DropdownMenu.Item>
                 )}
-                {canEdit && (
+                {page.teamspace && isMemberOf(page, me) && (
+                  <DropdownMenu.Item className={menuItem} onSelect={() => me && leaveTeamspace(page, me)}>
+                    <DoorOpen className="size-4 text-muted" /> {t("Quitter l'espace d'équipe")}
+                  </DropdownMenu.Item>
+                )}
+                {canShape && (
                   <>
-                    <DropdownMenu.Item className={menuItem} onSelect={() => state.onMoveRequest(page.id)}>
-                      <CornerUpRight className="size-4 text-muted" /> {t("Déplacer vers…")}
-                    </DropdownMenu.Item>
+                    {!page.teamspace && (
+                      <DropdownMenu.Item className={menuItem} onSelect={() => state.onMoveRequest(page.id)}>
+                        <CornerUpRight className="size-4 text-muted" /> {t("Déplacer vers…")}
+                      </DropdownMenu.Item>
+                    )}
                     <DropdownMenu.Item
                       className={menuItem}
                       onSelect={() => {

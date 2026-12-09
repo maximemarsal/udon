@@ -141,6 +141,8 @@ export const opSchema = z.discriminatedUnion("type", [
     props: z.record(id, propValue).optional(),
     /** A template of the database the page is created in. */
     template: z.literal(true).optional(),
+    /** A teamspace, at the top level only. */
+    teamspace: z.literal(true).optional(),
   }),
   z.object({
     type: z.literal("page.update"),

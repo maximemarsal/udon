@@ -341,7 +341,9 @@ function authorize(ops: Op[], before: Records, chains: Chains, userId: ID, role:
       if (!canRead(access)) throw new ApiError(404, "Page introuvable.");
       if (!canWrite(access)) throw new ApiError(403, "Vous avez un accès en lecture seule à cette page.");
     }
-    const reshares = op.type === "page.setAccess" || (op.type === "page.move" && resharesByMoving(op, before, lookup));
+    // Removing a teamspace, or moving it, decides about everything in it for its whole team.
+    const teamspace = (op.type === "page.move" || op.type === "page.trash" || op.type === "page.delete") && before.pages[op.id]?.teamspace === true;
+    const reshares = teamspace || op.type === "page.setAccess" || (op.type === "page.move" && resharesByMoving(op, before, lookup));
     if (reshares && !canShare(accessOf(lookup, op.id, userId, role))) {
       if (role === "guest") throw new ApiError(403, "Les invités ne peuvent pas modifier le partage d'une page.");
       throw new ApiError(403, "Il faut un accès complet à cette page pour changer qui la voit.");
@@ -421,7 +423,7 @@ async function authorizeSharing(
 
     const token = page.access.publicToken;
     if (token) {
-      if (page.kind !== "page") throw new ApiError(400, "Seule une page peut avoir un lien public.");
+      if (page.kind !== "page" || page.teamspace) throw new ApiError(400, "Seule une page peut avoir un lien public.");
       if (!PUBLIC_TOKEN.test(token) || token.length < MIN_PUBLIC_TOKEN_LENGTH) throw new ApiError(400, "Ce lien public n'est pas assez aléatoire pour rester secret.");
       const [taken] = await trx
         .select({ id: pages.id })
@@ -432,8 +434,10 @@ async function authorizeSharing(
     }
 
     // Administrators keep access whatever the settings; anyone else could lock themselves out for good.
+    // Except by leaving a teamspace, which is taking one's own name out of it on purpose.
     const lookup = (id: ID) => after.pages[id] ?? chains.get(id);
-    if (!canShare(accessOf(lookup, page.id, userId, role))) {
+    const leaving = page.teamspace === true && chains.get(page.id)?.access?.grants[userId] !== undefined && page.access.grants[userId] === undefined;
+    if (!leaving && !canShare(accessOf(lookup, page.id, userId, role))) {
       throw new ApiError(400, "Vous ne pouvez pas vous retirer l'accès complet à cette page.");
     }
   }

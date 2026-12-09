@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { t } from "../i18n";
 import { api } from "../lib/api";
 import { continueWithGoogle, GoogleMark, takeGoogleError } from "../lib/google";
-import { boot, signOut, useStore } from "../lib/store";
+import { boot, openWorkspace, signOut, useStore } from "../lib/store";
 import { Button, Spinner, TextInput } from "../ui";
 
 function Frame({ title, subtitle, children }: { title: string; subtitle?: ReactNode; children: ReactNode }) {
@@ -417,8 +417,9 @@ export function InviteScreen() {
   }, [token]);
 
   const join = async () => {
-    const { pageId } = await api<{ pageId: string | null }>("POST", `/api/invites/${encodeURIComponent(token)}/accept`, {});
-    await boot();
+    const { workspaceId, pageId } = await api<{ workspaceId: string; pageId: string | null }>("POST", `/api/invites/${encodeURIComponent(token)}/accept`, {});
+    // Someone already in another workspace lands in the one they were invited to, where this screen sends them.
+    await openWorkspace(workspaceId, { stay: true });
     // An invitation to a page lands on that page.
     if (pageId) await navigate({ to: "/p/$pageId", params: { pageId } });
     else await navigate({ to: "/" });

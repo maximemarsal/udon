@@ -133,6 +133,12 @@ export interface Page {
    * are rows for everything that stores them, and for nothing that shows or counts rows.
    */
   template?: true;
+  /**
+   * Set on a page of the top level that is a teamspace: a section of the sidebar for a team, whose
+   * pages are inside it. Its members are the people its sharing names; a closed teamspace is a
+   * restricted page, which only they (and administrators) see. It stays at the top level.
+   */
+  teamspace?: true;
   /** Layout and lock of the page; absent while everything is as by default. */
   format?: PageFormat;
   /** Sequence number of the last change applied to this record. 0 while optimistic. */

@@ -1,7 +1,7 @@
 import { createRootRoute, createRoute, createRouter, Navigate, Outlet } from "@tanstack/react-router";
 import { t } from "./i18n";
 import { ROOT, useTree } from "./lib/hooks";
-import { useStore } from "./lib/store";
+import { setHomeNavigation, useStore } from "./lib/store";
 import { PageScreen } from "./page/PageScreen";
 import { PublicPage } from "./public/PublicPage";
 import { BootError, FirstRun, FullPageSpinner, InviteScreen, Login, NoWorkspace, ResetPasswordScreen, Setup } from "./screens/Auth";
@@ -62,6 +62,9 @@ export const router = createRouter({
   routeTree: rootRoute.addChildren([appRoute.addChildren([homeRoute, pageRoute]), inviteRoute, resetRoute, publicRoute]),
   defaultPreload: false,
 });
+
+// Opening another workspace starts from its home.
+setHomeNavigation(() => router.navigate({ to: "/" }));
 
 declare module "@tanstack/react-router" {
   interface Register {

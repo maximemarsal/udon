@@ -241,6 +241,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         }
       }
       if (op.template && !databaseId) throw new OpError("invalid", "only a row of a database can be a template");
+      if (op.teamspace && (op.parentId !== null || op.kind !== "page")) throw new OpError("invalid", "a teamspace is a page of the top level");
       const props = databaseId && op.props ? mergeProps({}, normalizeProps(records, databaseId, op.props, ctx)) : {};
       const page: Page = {
         id: op.id,
@@ -260,6 +261,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         updatedBy: ctx.userId,
         deletedAt: null,
         ...(op.template ? { template: true as const } : {}),
+        ...(op.teamspace ? { teamspace: true as const } : {}),
         seq: 0,
       };
       const created = putPage(records, page);
@@ -290,6 +292,7 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
 
     case "page.move": {
       const page = getPage(records, op.id, ctx);
+      if (page.teamspace && op.parentId !== null) throw new OpError("invalid", "a teamspace stays at the top level");
       let databaseId: ID | null = null;
       if (op.parentId !== null) {
         const parent = getPage(records, op.parentId, ctx);

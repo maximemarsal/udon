@@ -136,7 +136,8 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
       (une base verrouillée garde ses lignes modifiables)
 - [x] Rappels sur les dates : propriétés date des lignes et dates mentionnées dans le texte, dans la boîte
       de réception (et par e-mail s'ils restent non lus)
-- [ ] Plusieurs espaces par instance, espaces d'équipe
+- [x] Plusieurs espaces par instance (créer, renommer, supprimer, passer de l'un à l'autre), espaces d'équipe
+      ouverts ou fermés
 - [ ] Vues galerie, liste, timeline, graphiques, formulaires
 - [ ] Sous-éléments et dépendances entre lignes
 - [ ] Automatisations de base

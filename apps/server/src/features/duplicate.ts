@@ -302,7 +302,8 @@ export function createCopier(deps: Deps) {
           .limit(1)
       : [];
 
-    for (const { template, ...page } of originals) {
+    // A copy of a teamspace is a page: a team is not made by copying another one.
+    for (const { template, teamspace: _teamspace, ...page } of originals) {
       const isRoot = page.id === source.id;
       const id = ids.get(page.id)!;
       after.pages[id] = {

@@ -281,6 +281,21 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   sans compte ; la page est servie par `GET /api/public/:token`.
 - Invitations : par rôle, ou limitées à une page (invité) ; révocables, à usage unique en option, valables 7 jours.
 
+### Plusieurs espaces, espaces d'équipe
+
+- Une instance porte autant d'espaces que l'on veut (`features/workspaces.ts`) : toute personne membre d'un
+  espace (pas seulement invitée) en crée un, dont elle est propriétaire ; un administrateur le renomme ; un
+  propriétaire le supprime en tapant son nom (tout part avec lui, fichiers compris, sans corbeille). Le
+  navigateur ouvre un espace à la fois : celui de la page de l'adresse, sinon le dernier ouvert dans ce
+  navigateur ; un lien vers une page d'un autre de ses espaces y bascule.
+- Un espace d'équipe est une page de premier niveau marquée comme telle (`pages.teamspace`). Ses membres sont
+  les personnes que nomme son partage ; un espace d'équipe fermé est une page restreinte. Le moteur
+  d'accès, le temps réel, la corbeille et les déplacements s'y appliquent donc sans rien de particulier.
+  Rejoindre ou quitter, c'est ajouter ou retirer son propre nom : quitter est permis même quand on y perd
+  l'accès, seule exception à la règle qui empêche de se retirer l'accès complet. Il reste au premier niveau
+  (le réducteur refuse de le placer ailleurs), n'a pas de lien public, n'est pas recopié comme espace
+  d'équipe par une duplication, et le mettre à la corbeille ou le réordonner demande l'accès complet.
+
 ## Fonctions autour des pages
 
 `apps/server/src/features/` regroupe ce qui n'est pas une opération du réducteur :
