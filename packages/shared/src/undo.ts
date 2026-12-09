@@ -140,6 +140,7 @@ export function inverseOf(before: Records, after: Records): Inverse {
     if (was.cover !== now.cover) patch.cover = was.cover;
     const format = revertFormat(was.format, now.format);
     if (Object.keys(format).length) patch.format = format;
+    if (!same(was.automations ?? null, now.automations ?? null)) patch.automations = was.automations ?? null;
     if (Object.keys(patch).length) rows.push({ type: "page.update", id: was.id, patch });
     if (was.databaseId) {
       const props: Record<ID, PropValue> = {};

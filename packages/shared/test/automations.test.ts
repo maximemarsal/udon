@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyOps, createDatabaseOps, dayIn, emptyRecords, newId, positionBetween, runAutomations, type Automation, type OpContext, type Records } from "../src";
+import { applyOps, createDatabaseOps, dayIn, emptyRecords, inverseOf, newId, positionBetween, runAutomations, type Automation, type OpContext, type Records } from "../src";
 
 const alice: OpContext = { workspaceId: newId(), userId: "alice", now: "2026-12-09T23:30:00.000Z" };
 const bob: OpContext = { ...alice, userId: "bob" };
@@ -114,6 +114,13 @@ describe("automations", () => {
     expect(() => applyOps(s.records, [{ type: "page.update", id: s.row, patch: { automations: [] } }], alice)).toThrow(/database/);
     const cleared = applyOps(s.automate(s.records, [{ id: newId(), name: "x", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: s.note, value: "x" }] }]), [{ type: "page.update", id: s.databaseId, patch: { automations: null } }], alice);
     expect(cleared.pages[s.databaseId]).not.toHaveProperty("automations");
+  });
+
+  it("is undone like any change of the database", () => {
+    const s = setup();
+    const after = s.automate(s.records, [{ id: newId(), name: "x", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: s.note, value: "x" }] }]);
+    const back = applyOps(after, inverseOf(s.records, after).ops, alice);
+    expect(back.pages[s.databaseId]).not.toHaveProperty("automations");
   });
 
   it("counts days where it was set up", () => {
