@@ -16,3 +16,4 @@ export * from "./undo";
 export * from "./csv";
 export * from "./reminders";
 export * from "./layouts";
+export * from "./automations";

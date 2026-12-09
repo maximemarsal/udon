@@ -141,7 +141,7 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 - [x] Vues galerie, liste, chronologie (barres à déplacer et étirer), graphiques (colonnes, barres, courbe,
       anneau ; nombre, somme ou moyenne) et formulaires (réponses des membres, ou de tous par un lien public)
 - [x] Sous-éléments et dépendances entre lignes
-- [ ] Automatisations de base
+- [x] Automatisations de base
 
 ## Plus tard
 

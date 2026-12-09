@@ -1,6 +1,6 @@
 import type { Notification } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
-import { AlarmClock, CheckCheck, Inbox } from "lucide-react";
+import { AlarmClock, CheckCheck, Inbox, Zap } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useState, type ReactNode } from "react";
 import { timeAgo } from "../collab/time";
@@ -16,6 +16,7 @@ const sentences: Record<Notification["kind"], (parts: Parts) => ReactNode> = {
   comment: (parts) => rich("{actor} a commenté {page}", parts),
   reply: (parts) => rich("{actor} a répondu dans {page}", parts),
   reminder: (parts) => rich("Rappel : {page}", parts),
+  automation: (parts) => rich("Automatisation : {page}", parts),
 };
 
 /** Whether the app was opened from the link of a notification mail (`/?inbox=1`): the inbox opens once, by itself. */
@@ -77,9 +78,9 @@ export function InboxButton() {
               {items.map((item) => (
                   <li key={item.id}>
                     <button type="button" className="flex w-full gap-2.5 rounded-md px-2 py-2 text-left hover:bg-hover" onClick={() => follow(item)}>
-                      {item.kind === "reminder" ? (
+                      {item.kind === "reminder" || item.kind === "automation" ? (
                         <span className="flex size-[26px] flex-none items-center justify-center rounded-full bg-accent-soft text-accent">
-                          <AlarmClock className="size-3.5" strokeWidth={2} />
+                          {item.kind === "reminder" ? <AlarmClock className="size-3.5" strokeWidth={2} /> : <Zap className="size-3.5" strokeWidth={2} />}
                         </span>
                       ) : (
                         <Avatar id={item.actorId} name={personName(item.actorName)} size={26} />

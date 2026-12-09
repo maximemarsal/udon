@@ -22,6 +22,7 @@ export function toPage(row: typeof pages.$inferSelect): Page {
     ...(row.template ? { template: true as const } : {}),
     ...(row.teamspace ? { teamspace: true as const } : {}),
     ...(row.format ? { format: row.format } : {}),
+    ...(row.automations?.length ? { automations: row.automations } : {}),
     seq: row.seq,
   };
 }
@@ -47,6 +48,7 @@ export function fromPage(page: Page, seq: number): typeof pages.$inferInsert {
     template: page.template === true,
     teamspace: page.teamspace === true,
     format: page.format ?? null,
+    automations: page.automations ?? null,
     seq,
   };
 }

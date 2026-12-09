@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isPosition } from "./factories";
-import { MAX_FORMULA_LENGTH, MAX_OPTIONS } from "./limits";
+import { MAX_AUTOMATION_ACTIONS, MAX_AUTOMATION_MESSAGE, MAX_AUTOMATION_NAME, MAX_AUTOMATIONS, MAX_FORMULA_LENGTH, MAX_OPTIONS } from "./limits";
+import { isTimeZone } from "./reminders";
 import {
   CALCULATIONS,
   FILTER_OPERATORS,
@@ -19,6 +20,37 @@ const id = z.uuid();
 const position = z.string().max(200).refine(isPosition, "Position invalide.");
 const title = z.string().max(2_000);
 const name = z.string().min(1).max(200);
+
+const automationTrigger = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("row_added") }).strict(),
+  z.object({ type: z.literal("property_changed"), propertyId: id, to: z.union([z.string().max(64), z.boolean()]).optional() }).strict(),
+]);
+const automation = z
+  .object({
+    id: id,
+    name: z.string().max(MAX_AUTOMATION_NAME),
+    paused: z.literal(true).optional(),
+    trigger: automationTrigger,
+    actions: z
+      .array(
+        z.discriminatedUnion("type", [
+          // Checked against the property when it runs, as a button's values are.
+          z.object({ type: z.literal("set"), propertyId: id, value: z.lazy(() => propValue) }).strict(),
+          z
+            .object({
+              type: z.literal("notify"),
+              people: z.array(z.string().min(1).max(64)).max(50),
+              propertyIds: z.array(id).max(10),
+              message: z.string().max(MAX_AUTOMATION_MESSAGE),
+            })
+            .strict(),
+        ]),
+      )
+      .min(1)
+      .max(MAX_AUTOMATION_ACTIONS),
+    timeZone: z.string().max(64).refine(isTimeZone).optional(),
+  })
+  .strict();
 
 const fileRef = z.object({
   id,
@@ -171,6 +203,8 @@ export const opSchema = z.discriminatedUnion("type", [
         .object({ fullWidth: z.boolean().optional(), smallText: z.boolean().optional(), font: z.enum(PAGE_FONTS).optional(), locked: z.boolean().optional() })
         .strict()
         .optional(),
+      // The whole list of a database's automations, replaced at once; null removes them all.
+      automations: z.array(automation).max(MAX_AUTOMATIONS).nullable().optional(),
     }),
   }),
   z.object({ type: z.literal("page.setProps"), id, props: z.record(id, propValue) }),

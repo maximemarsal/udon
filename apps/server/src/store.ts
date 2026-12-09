@@ -7,6 +7,8 @@ import {
   OpError,
   referencedIds,
   resolveAccess,
+  runAutomations,
+  type AutomationNotice,
   type Change,
   type DatabaseRowsPage,
   type DatabaseSnapshot,
@@ -31,6 +33,7 @@ import type { PgInsertValue, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { Db, DbTx } from "./db";
 import { changes, members, pages, properties, user, views, workspaces } from "./db/schema";
 import { ApiError } from "./errors";
+import { notifyUsers } from "./features/notifications";
 import { syncRowReminders } from "./features/reminder-sync";
 import type { AccessScope, Hub, Visibility } from "./hub";
 import { fromPage, toPage, toProperty, toView } from "./mapping";
@@ -565,6 +568,9 @@ async function commit(
       throw error;
     }
     if (role) await authorizeSharing(trx, workspaceId, ops, after, chains, userId, role);
+    // What the change starts, written with it, in the name of its author: they write the rows it touched.
+    let notices: AutomationNotice[] = [];
+    if (!system) ({ records: after, notices } = runAutomations(before, after, ops, ctx));
     // What the server writes on its own authority changes who belongs to the workspace.
     const scope = accessScope(ops, before, after, chains);
     // Marked before the entries are written: those carry higher numbers, so a tab that receives them
@@ -575,16 +581,35 @@ async function commit(
 
     const readable = visibleTo((id) => after.pages[id] ?? chains.get(id));
     const visible: Visibility = (change, subscriber) => subscriber.userId !== unseenBy && readable(change, subscriber);
-    return { replayed: false as const, changes, visible, scope };
+    return { replayed: false as const, changes, visible, scope, notices };
   });
 
   if (!published.replayed) {
     hub.publish(published.changes, published.visible);
     // Not waited for: the author has nothing to wait for, and the hub reports its own failures.
     if (published.scope) void hub.accessChanged(workspaceId, published.scope);
+    if (published.notices.length > 0) void sendNotices(db, hub, workspaceId, userId, published.notices);
   }
   // The author gets the confirmed records back directly, without depending on the live channel.
   return { seq: published.changes.at(-1)?.seq ?? 0, changes: published.changes };
+}
+
+/** The notifications automations send once their change is committed. One failing loses only itself. */
+async function sendNotices(db: Db, hub: Hub, workspaceId: ID, actorId: ID, notices: AutomationNotice[]): Promise<void> {
+  const groups = new Map<string, { pageId: ID; excerpt: string; userIds: ID[] }>();
+  for (const notice of notices) {
+    const key = JSON.stringify([notice.pageId, notice.excerpt]);
+    const group = groups.get(key) ?? { pageId: notice.pageId, excerpt: notice.excerpt, userIds: [] };
+    group.userIds.push(notice.userId);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    try {
+      await notifyUsers({ db, hub }, { workspaceId, pageId: group.pageId, actorId, kind: "automation", excerpt: group.excerpt }, group.userIds);
+    } catch (error) {
+      console.error("automation notification failed", error);
+    }
+  }
 }
 
 /**

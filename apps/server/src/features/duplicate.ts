@@ -325,6 +325,8 @@ export function createCopier(deps: Deps) {
         access: page.databaseId || (isRoot && atTop) ? null : isRoot && !canShare(found.access) ? withOwner(accessOfCopy(page.access), userId) : accessOfCopy(page.access),
         // The reminders of a copy are for whoever made it, not for whoever set them on the original.
         props: ownReminders(repoint(page.props, ids), userId),
+        // The automations of a copied database act on the copy's own properties.
+        ...(page.automations ? { automations: repoint(page.automations, ids) } : {}),
         position: !isRoot
           ? page.position
           : asRow

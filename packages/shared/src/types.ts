@@ -141,6 +141,8 @@ export interface Page {
   teamspace?: true;
   /** Layout and lock of the page; absent while everything is as by default. */
   format?: PageFormat;
+  /** On a database: what happens by itself when its rows are added or changed. */
+  automations?: Automation[];
   /** Sequence number of the last change applied to this record. 0 while optimistic. */
   seq: number;
 }
@@ -220,6 +222,30 @@ export type RollupFunction = (typeof ROLLUP_FUNCTIONS)[number];
 export interface ButtonAction {
   propertyId: ID;
   value: PropValue;
+}
+
+/**
+ * What starts an automation: a row arriving in the database (made there, moved there, answered by a
+ * form), or a value of an existing row changing, to anything or to one value (a status, a box ticked).
+ */
+export type AutomationTrigger = { type: "row_added" } | { type: "property_changed"; propertyId: ID; to?: string | boolean };
+
+/**
+ * What an automation does with the row that started it: set one of its values (`@today` and `@me`
+ * as on a button, `@me` being who made the change), or tell people in their inbox.
+ */
+export type AutomationAction =
+  | { type: "set"; propertyId: ID; value: PropValue }
+  | { type: "notify"; people: ID[]; propertyIds: ID[]; message: string };
+
+export interface Automation {
+  id: ID;
+  name: string;
+  paused?: true;
+  trigger: AutomationTrigger;
+  actions: AutomationAction[];
+  /** Where "today" is counted, as it was where the automation was set up. */
+  timeZone?: string;
 }
 
 /** What a relation of a database to itself may stand for: sub-items hang from a parent, a task waits for those blocking it. */

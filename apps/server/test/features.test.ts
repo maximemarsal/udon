@@ -1263,3 +1263,63 @@ describe("forms", () => {
     expect(await fetch(`${base}/api/forms/court`).then((response) => response.status)).toBe(404);
   });
 });
+
+describe("automations", () => {
+  const inbox = async (client: Client) =>
+    (await client.request<{ notifications: Notification[] }>("GET", `/api/workspaces/${workspaceId}/notifications`)).data.notifications.filter((item) => item.kind === "automation");
+
+  it("runs with the change that starts it, in its author's name, and tells whom it names", async () => {
+    const created = createDatabaseOps({ parentId: null, position: positionBetween("a7", null), title: "Chantiers", titlePropertyName: "Nom", viewName: "Table" });
+    const [stage, signed, owner] = [newId(), newId(), newId()];
+    const [quoted, won] = [newId(), newId()];
+    const row = newId();
+    const automation = {
+      id: newId(),
+      name: "Chantier signé",
+      trigger: { type: "property_changed" as const, propertyId: stage, to: won },
+      actions: [
+        { type: "set" as const, propertyId: signed, value: "@today" },
+        { type: "notify" as const, people: [], propertyIds: [owner], message: "À planifier" },
+      ],
+      timeZone: "Europe/Paris",
+    };
+    expect(
+      await alice.tx(workspaceId, [
+        ...created.ops,
+        {
+          type: "property.create",
+          id: stage,
+          databaseId: created.databaseId,
+          name: "Étape",
+          propertyType: "select",
+          config: { options: [{ id: quoted, name: "Devis", color: "blue" }, { id: won, name: "Signé", color: "green" }] },
+          position: "a1",
+        },
+        { type: "property.create", id: signed, databaseId: created.databaseId, name: "Signé le", propertyType: "date", position: "a2" },
+        { type: "property.create", id: owner, databaseId: created.databaseId, name: "Responsable", propertyType: "person", position: "a3" },
+        { type: "page.create", id: row, parentId: created.databaseId, kind: "page", title: "Cuisine Martin", position: "a0", props: { [stage]: quoted, [owner]: [bob.userId] } },
+        { type: "page.update", id: created.databaseId, patch: { automations: [automation] } },
+      ]),
+    ).toMatchObject({ status: 200 });
+    // Only a database has automations, and they are checked like any value.
+    expect(await alice.tx(workspaceId, [{ type: "page.update", id: row, patch: { automations: [automation] } }])).toMatchObject({ status: 400 });
+    expect(await alice.tx(workspaceId, [{ type: "page.update", id: created.databaseId, patch: { automations: [{ ...automation, actions: [] }] } }])).toMatchObject({ status: 400 });
+
+    const before = (await inbox(bob)).length;
+    const answer = await alice.tx(workspaceId, [{ type: "page.setProps", id: row, props: { [stage]: won } }]);
+    expect(answer).toMatchObject({ status: 200 });
+    // The author gets back what the automation wrote with their change.
+    const changes = (answer.data as unknown as { changes: { id: string; record: { props?: Record<string, unknown> } }[] }).changes;
+    expect(changes.find((change) => change.id === row)!.record.props![signed]).toEqual({ start: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
+
+    const snapshot = await alice.request<{ rows: { id: string; props: Record<string, unknown> }[]; database: { automations?: unknown[] } }>("GET", `/api/databases/${created.databaseId}/snapshot`);
+    expect(snapshot.data.rows.find((item) => item.id === row)!.props[signed]).toBeTruthy();
+    // Sent once the change is committed, without holding its answer back.
+    for (let attempt = 0; attempt < 50 && (await inbox(bob)).length === before; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
+    const received = await inbox(bob);
+    expect(received).toHaveLength(before + 1);
+    expect(received[0]).toMatchObject({ pageId: row, actorId: alice.userId, excerpt: "À planifier" });
+    // The author of the change is not told what they did.
+    expect(await inbox(alice)).toHaveLength(0);
+  });
+});

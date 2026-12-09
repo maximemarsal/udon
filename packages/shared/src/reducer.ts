@@ -290,6 +290,11 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
         if (format) next.format = format;
         else delete next.format;
       }
+      if (op.patch.automations !== undefined) {
+        if (page.kind !== "database") throw new OpError("invalid", "only a database has automations");
+        if (op.patch.automations?.length) next.automations = op.patch.automations;
+        else delete next.automations;
+      }
       return putPage(records, next);
     }
 

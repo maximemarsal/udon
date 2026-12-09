@@ -25,7 +25,7 @@ import {
   type ViewType,
 } from "@app/shared";
 import { useNavigate } from "@tanstack/react-router";
-import { Check, Download, ListTree, MoreHorizontal, Plus, Search, Trash2, Upload, Workflow, X } from "lucide-react";
+import { Check, Download, ListTree, MoreHorizontal, Plus, Search, Trash2, Upload, Workflow, X, Zap } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { useCallback, useDeferredValue, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatCount, t } from "../i18n";
@@ -33,6 +33,7 @@ import { useCanEdit, useDatabase, useLocalStorage, type LoadedDatabase } from ".
 import { isLocked } from "../page/format";
 import { mutate, notify, useStore } from "../lib/store";
 import { cx, IconButton, menuItem, menuLabel, panel, Spinner, TextInput } from "../ui";
+import { AutomationsDialog } from "./AutomationsDialog";
 import { BoardView } from "./BoardView";
 import { CalendarView } from "./CalendarView";
 import { GalleryView, ListView } from "./CardViews";
@@ -139,6 +140,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
   const [filterOpen, setFilterOpen] = useState(false);
   const [fresh, setFresh] = useState<ID | null>(null);
   const [peek, setPeek] = useState<ID | null>(null);
+  const [automating, setAutomating] = useState(false);
   const closePeek = useCallback(() => setPeek(null), []);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -322,6 +324,11 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
               <PropertiesPanel columns={columns} update={update} heading={PROPERTIES_HEADINGS[view.type]} />
             </ToolButton>
           )}
+          {canShape && database.automations?.some((automation) => !automation.paused) && (
+            <IconButton label={t("Automatisations")} className="size-7 text-accent" onClick={() => setAutomating(true)}>
+              <Zap className="size-4" />
+            </IconButton>
+          )}
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <IconButton label={t("Autres actions")} className="size-7">
@@ -353,6 +360,12 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
                     <DropdownMenu.Separator className="my-1 h-px bg-line" />
                     <RoleToggle databaseId={database.id} properties={db.properties} role="parent" />
                     <RoleToggle databaseId={database.id} properties={db.properties} role="blocked_by" />
+                    <DropdownMenu.Separator className="my-1 h-px bg-line" />
+                    <DropdownMenu.Item className={menuItem} onSelect={() => setAutomating(true)}>
+                      <Zap className="size-4 text-muted" />
+                      <span className="flex-1">{t("Automatisations")}</span>
+                      {database.automations && <span className="text-xs text-faint">{database.automations.length}</span>}
+                    </DropdownMenu.Item>
                   </>
                 )}
               </DropdownMenu.Content>
@@ -388,6 +401,7 @@ export function DatabaseView({ database, embedded = false, linkId = null }: { da
 
       <Layout key={view.id} {...props} />
       {peek && <RowPeek key={peek} rowId={peek} onClose={closePeek} />}
+      {automating && <AutomationsDialog database={database} properties={db.properties} onClose={() => setAutomating(false)} />}
     </div>
   );
 }

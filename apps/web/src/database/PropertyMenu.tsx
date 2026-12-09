@@ -449,7 +449,8 @@ function ButtonActions({ property, properties, onBack }: { property: Property; p
   );
 }
 
-function ActionValue({ target, value, onChange }: { target: Property; value: PropValue; onChange(value: PropValue): void }) {
+/** The value an action writes into a property. `me` names what `@me` stands for where the action runs. */
+export function ActionValue({ target, value, onChange, me = t("M'ajouter") }: { target: Property; value: PropValue; onChange(value: PropValue): void; me?: string }) {
   const wide = "w-full";
   switch (target.type) {
     case "checkbox":
@@ -457,7 +458,7 @@ function ActionValue({ target, value, onChange }: { target: Property; value: Pro
     case "date":
       return <Picker label={t("Valeur")} className={wide} value={value === null ? "clear" : "today"} choices={[{ value: "today", label: t("Date du jour") }, { value: "clear", label: t("Vider") }]} onChange={(next) => onChange(next === "today" ? "@today" : null)} />;
     case "person":
-      return <Picker label={t("Valeur")} className={wide} value={value === null ? "clear" : "me"} choices={[{ value: "me", label: t("M'ajouter") }, { value: "clear", label: t("Vider") }]} onChange={(next) => onChange(next === "me" ? "@me" : null)} />;
+      return <Picker label={t("Valeur")} className={wide} value={value === null ? "clear" : "me"} choices={[{ value: "me", label: me }, { value: "clear", label: t("Vider") }]} onChange={(next) => onChange(next === "me" ? "@me" : null)} />;
     case "select":
     case "status":
       return (

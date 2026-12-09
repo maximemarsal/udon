@@ -219,6 +219,25 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
   gardant leur durée, de proche en proche (`shiftDependents`), dans une seule transaction : une seule
   annulation revient en arrière. L'option se coupe par vue (`shiftDependents`).
 
+## Automatisations
+
+- Une base garde ses automatisations dans `pages.automations` : un déclencheur (une ligne ajoutée,
+  créée, déplacée dans la base ou reçue d'un formulaire, ou une propriété qui change, éventuellement
+  vers une valeur précise) et des actions (remplir une propriété de la ligne, `@today` et `@me` comme
+  sur un bouton ; prévenir des membres ou les personnes d'une propriété de la ligne). La liste est
+  remplacée d'un bloc par `page.update`.
+- Elles s'exécutent sur le serveur, dans `commit`, juste après les opérations : `runAutomations(before,
+  after, ops)` est une fonction pure du paquet partagé. Ce qu'elles écrivent part dans la même
+  transaction et au nom de l'auteur du changement, qui pouvait déjà écrire ces lignes : l'application,
+  un formulaire, l'API et un import se comportent pareil. Les notifications partent une fois la
+  transaction validée ; plusieurs lignes d'un coup font une seule notification, sur la base.
+- Seules les lignes que les opérations écrivent elles-mêmes déclenchent, pas celles changées par
+  ricochet (l'autre côté d'une relation, une colonne convertie). Ce qu'écrit une automatisation n'en
+  déclenche aucune autre, donc pas de boucle. Une automatisation devenue invalide (une option ou une
+  propriété supprimée) est ignorée, sans jamais bloquer le changement. « Aujourd'hui » est compté dans
+  le fuseau où l'automatisation a été réglée. Une copie de la base garde ses automatisations, pointées
+  sur ses propres propriétés.
+
 ## Vues liées et blocs synchronisés
 
 Deux blocs montrent un contenu qui vit ailleurs. Aucun des deux ne copie ce contenu.

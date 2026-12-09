@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import type { CommentMention, Page, PageAccess, PageFormat, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
+import type { Automation, CommentMention, Page, PageAccess, PageFormat, PropertyConfig, PropValue, ViewConfig } from "@app/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -192,6 +192,8 @@ export const pages = pgTable(
     teamspace: boolean("teamspace").notNull().default(false),
     /** Layout and lock; null while everything is as by default. */
     format: jsonb("format").$type<PageFormat>(),
+    /** On a database, its automations; null when it has none. */
+    automations: jsonb("automations").$type<Automation[]>(),
     seq: bigint("seq", { mode: "number" }).notNull().default(0),
   },
   (table) => [
