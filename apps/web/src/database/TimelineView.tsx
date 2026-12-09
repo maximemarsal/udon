@@ -7,6 +7,7 @@ import { Button, cx, IconButton } from "../ui";
 import type { ViewProps } from "./DatabaseView";
 import { writeValue } from "./meta";
 import { Switch } from "./pickers";
+import { useVisibleSpan } from "./window";
 
 const SCALES = {
   week: { dayWidth: 64, days: 28, step: 7 },
@@ -17,6 +18,8 @@ const ROW_HEIGHT = 34;
 const LABEL_WIDTH = 220;
 /** Under this width a bar has its title written after it. */
 const TITLE_INSIDE = 80;
+/** How far above and below the screen lines are drawn ahead of the scroll. */
+const MARGIN = 600;
 
 const addDays = (day: string, count: number): string => {
   const date = toJsDate(day)!;
@@ -57,6 +60,9 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
 
   const days = useMemo(() => Array.from({ length: scale.days }, (_unused, index) => addDays(anchor, index)), [anchor, scale.days]);
   const spans = useMemo(() => new Map(rows.map((row) => [row.id, property ? rowSpan(row, property, values) : null])), [rows, property, values]);
+  // Only the lines near the screen are drawn: a database of thousands of rows stays quick to scroll.
+  const body = useRef<HTMLDivElement>(null);
+  const span = useVisibleSpan(body, MARGIN);
 
   if (!property) return <p className="py-10 text-center text-sm text-muted">{t("Choisissez dans la barre ci-dessus la date qui place les lignes sur la chronologie.")}</p>;
   const writable = canEdit && property.type === "date";
@@ -136,7 +142,11 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
     bars.set(row.id, { row, index, dated: span !== null && span !== undefined, visible, left, width: Math.max(right - left, scale.dayWidth) });
   });
 
-  // From the end of each task to the start of each one waiting on it, both on screen.
+  const near = (index: number) => (index + 1) * ROW_HEIGHT > span.top && index * ROW_HEIGHT < span.bottom;
+  const drawn = rows.filter((row, index) => near(index) || drag?.row.id === row.id);
+
+  // From the end of each task to the start of each one waiting on it, both in the time shown, and
+  // one of them near the screen.
   const arrows: { key: string; path: string; late: boolean }[] = [];
   if (blockedBy) {
     for (const bar of bars.values()) {
@@ -145,6 +155,8 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
       for (const id of blockers) {
         const from = bars.get(id);
         if (!from?.visible || id === bar.row.id) continue;
+        const [high, low] = from.index < bar.index ? [from.index, bar.index] : [bar.index, from.index];
+        if ((low + 1) * ROW_HEIGHT <= span.top || high * ROW_HEIGHT >= span.bottom) continue;
         const x1 = from.left + from.width;
         const y1 = from.index * ROW_HEIGHT + ROW_HEIGHT / 2;
         const x2 = bar.left;
@@ -224,7 +236,7 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
           )}
 
           {rows.length === 0 && <p className="px-3 py-6 text-sm text-muted">{t("Aucune ligne")}</p>}
-          <div className="relative">
+          <div ref={body} className="relative" style={{ height: rows.length * ROW_HEIGHT }}>
             {arrows.length > 0 && (
               <svg className="pointer-events-none absolute top-0 z-[4] overflow-visible" style={{ left: LABEL_WIDTH, width, height: rows.length * ROW_HEIGHT }} aria-hidden>
                 <defs>
@@ -247,13 +259,13 @@ export function TimelineView({ view, db, rows, values, canEdit, openRow, update 
                 ))}
               </svg>
             )}
-            {rows.map((row) => {
+            {drawn.map((row) => {
               const bar = bars.get(row.id)!;
               const moving = drag?.row.id === row.id;
               const outside = bar.width < TITLE_INSIDE;
               const title = row.title || t("Sans titre");
               return (
-                <div key={row.id} className="flex border-b border-line/60 last:border-b-0" style={{ height: ROW_HEIGHT }}>
+                <div key={row.id} className={cx("absolute inset-x-0 flex", bar.index < rows.length - 1 && "border-b border-line/60")} style={{ top: bar.index * ROW_HEIGHT, height: ROW_HEIGHT }}>
                   <button
                     type="button"
                     className="sticky left-0 z-[6] flex flex-none items-center gap-1.5 border-r border-line bg-bg px-2 text-left text-sm hover:bg-hover"

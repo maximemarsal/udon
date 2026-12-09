@@ -604,7 +604,7 @@ describe("templates of a database", () => {
 describe("rows made by copying", () => {
   it("start the automations of their database, as any row added; a database copied whole does not", async () => {
     const tasks = createDatabaseOps({ parentId: null, position: "a8", title: "Tâches", titlePropertyName: "Nom", viewName: "Table" });
-    const [checked, model, existing] = [newId(), newId(), newId()];
+    const [checked, model, existing, rule] = [newId(), newId(), newId(), newId()];
     await alice.tx(workspaceId, [
       ...tasks.ops,
       property(checked, tasks.databaseId, "À voir", "checkbox"),
@@ -613,7 +613,7 @@ describe("rows made by copying", () => {
       {
         type: "page.update",
         id: tasks.databaseId,
-        patch: { automations: [{ id: newId(), name: "À voir", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: checked, value: true }] }] },
+        patch: { automations: { [rule]: { id: rule, name: "À voir", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: checked, value: true }] } } },
       },
     ]);
     const made = await alice.request<{ pageId: string }>("POST", `/api/pages/${model}/duplicate`, { as: "row" });

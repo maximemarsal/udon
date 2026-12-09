@@ -38,7 +38,8 @@ export function ChartView({ view, db, rows, values, canShape, update }: ViewProp
     [rows, groupBy, measure, of, counting, values, view.config.hideEmptyGroups],
   );
   const format = (value: number) => (counting ? formatNumber(value, {}, locale) : formatNumber(Math.round(value * 100) / 100, of!.config, locale));
-  const total = points.reduce((sum, point) => sum + point.value, 0);
+  // Averages do not add up: their ring has no total, and no shares.
+  const total = !counting && measure === "average" ? null : points.reduce((sum, point) => sum + point.value, 0);
 
   return (
     <div className="py-3">
@@ -185,18 +186,21 @@ function Line({ points, format }: ChartProps) {
   );
 }
 
-function Donut({ points, total, format }: ChartProps & { total: number }) {
+function Donut({ points, total, format }: ChartProps & { total: number | null }) {
   const radius = 15.9155; // A circle of circumference 100: each slice is its percentage.
   let offset = 25;
+  // A ring shows parts of a whole: only what is above zero has a slice, sized against those alone.
   const shown = points.filter((point) => point.value > 0);
+  const whole = shown.reduce((sum, point) => sum + point.value, 0);
+  const shareOf = (value: number) => (whole > 0 && value > 0 ? (value / whole) * 100 : null);
   return (
     <div className="flex flex-wrap items-center gap-8 px-2">
       <div className="relative size-56 flex-none" role="img" aria-label={points.map((point) => tip(point, format)).join(", ")}>
         <svg viewBox="0 0 42 42" className="size-full">
           <circle cx="21" cy="21" r={radius} fill="none" stroke="var(--hover)" strokeWidth="6" />
-          {total > 0 &&
+          {whole > 0 &&
             shown.map((point) => {
-              const share = (point.value / total) * 100;
+              const share = shareOf(point.value)!;
               const slice = (
                 <circle
                   key={point.key}
@@ -216,10 +220,12 @@ function Donut({ points, total, format }: ChartProps & { total: number }) {
               return slice;
             })}
         </svg>
-        <div className="absolute inset-0 flex flex-col items-center justify-center">
-          <span className="text-xl font-semibold tabular-nums">{format(total)}</span>
-          <span className="text-xs text-muted">{t("au total")}</span>
-        </div>
+        {total !== null && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center">
+            <span className="text-xl font-semibold tabular-nums">{format(total)}</span>
+            <span className="text-xs text-muted">{t("au total")}</span>
+          </div>
+        )}
       </div>
       <ul className="flex min-w-40 flex-col gap-1.5 text-sm">
         {points.map((point, index) => (
@@ -227,7 +233,7 @@ function Donut({ points, total, format }: ChartProps & { total: number }) {
             <span className="size-2.5 flex-none rounded-full" style={{ background: colorOf(point, index) }} />
             <span className={cx("min-w-0 flex-1 truncate", !point.label && "text-faint")}>{point.label || t("Vide")}</span>
             <span className="tabular-nums text-muted">{format(point.value)}</span>
-            <span className="w-10 text-right text-xs tabular-nums text-faint">{total > 0 ? `${Math.round((point.value / total) * 100)} %` : ""}</span>
+            <span className="w-10 text-right text-xs tabular-nums text-faint">{total !== null && shareOf(point.value) !== null ? `${Math.round(shareOf(point.value)!)} %` : ""}</span>
           </li>
         ))}
       </ul>

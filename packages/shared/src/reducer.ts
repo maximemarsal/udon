@@ -1,9 +1,9 @@
 import { convertColumn } from "./convert";
-import { MAX_OPTIONS } from "./limits";
+import { MAX_AUTOMATIONS, MAX_OPTIONS } from "./limits";
 import type { Op } from "./ops";
 import { InvalidValueError, isDateValue, isIdList, isMirror, requirePropertyDef } from "./properties";
 import { ownReminder } from "./reminders";
-import { applyFormat, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View, type ViewConfig } from "./types";
+import { applyFormat, mergeAutomations, type ID, type Page, type PropValue, type Property, type PropertyConfig, type Records, type SelectOption, type View, type ViewConfig } from "./types";
 
 export interface OpContext {
   workspaceId: ID;
@@ -292,7 +292,9 @@ export function applyOp(records: Records, op: Op, ctx: OpContext): Records {
       }
       if (op.patch.automations !== undefined) {
         if (page.kind !== "database") throw new OpError("invalid", "only a database has automations");
-        if (op.patch.automations?.length) next.automations = op.patch.automations;
+        const automations = mergeAutomations(page.automations ?? [], op.patch.automations);
+        if (automations.length > MAX_AUTOMATIONS) throw new OpError("invalid", "too many automations");
+        if (automations.length > 0) next.automations = automations;
         else delete next.automations;
       }
       return putPage(records, next);

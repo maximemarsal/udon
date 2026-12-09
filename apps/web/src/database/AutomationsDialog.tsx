@@ -73,7 +73,8 @@ export function AutomationsDialog({ database, properties, onClose }: { database:
   const automations = database.automations ?? [];
   const [draft, setDraft] = useState<Automation | null>(null);
   const byId = Object.fromEntries(properties.map((property) => [property.id, property]));
-  const save = (next: Automation[]) => mutate([{ type: "page.update", id: database.id, patch: { automations: next.length > 0 ? next : null } }]);
+  // One automation at a time: someone changing another one meanwhile keeps their change.
+  const save = (id: ID, automation: Automation | null) => mutate([{ type: "page.update", id: database.id, patch: { automations: { [id]: automation } } }]);
 
   return (
     <Dialog.Root open onOpenChange={(open) => !open && onClose()}>
@@ -101,7 +102,7 @@ export function AutomationsDialog({ database, properties, onClose }: { database:
               onCancel={() => setDraft(null)}
               onSave={() => {
                 const kept = { ...draft, name: draft.name.trim() || describeTrigger(draft.trigger, byId), timeZone: localTimeZone() };
-                save(automations.some((item) => item.id === kept.id) ? automations.map((item) => (item.id === kept.id ? kept : item)) : [...automations, kept]);
+                save(kept.id, kept);
                 setDraft(null);
               }}
             />
@@ -128,12 +129,12 @@ export function AutomationsDialog({ database, properties, onClose }: { database:
                       <Switch
                         label={t("Activer « {name} »", { name: automation.name })}
                         checked={!automation.paused}
-                        onChange={(on) => save(automations.map((item) => (item.id === automation.id ? withPause(item, !on) : item)))}
+                        onChange={(on) => save(automation.id, withPause(automation, !on))}
                       />
                       <IconButton label={t("Modifier « {name} »", { name: automation.name })} onClick={() => setDraft(automation)}>
                         <PencilLine className="size-3.5" />
                       </IconButton>
-                      <IconButton label={t("Supprimer « {name} »", { name: automation.name })} onClick={() => save(automations.filter((item) => item.id !== automation.id))}>
+                      <IconButton label={t("Supprimer « {name} »", { name: automation.name })} onClick={() => save(automation.id, null)}>
                         <Trash2 className="size-3.5" />
                       </IconButton>
                     </li>

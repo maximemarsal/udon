@@ -110,7 +110,8 @@ function escapeLineStart(line: string): string {
 /** The order marks open in, outermost first. Code is written per run, innermost: nothing is read inside it. */
 const MARK_ORDER = ["link", "bold", "italic", "strike"];
 const markdownDelimiters: Record<string, [string, string] | ((attrs: Record<string, unknown>, context: ExportContext) => [string, string])> = {
-  link: (attrs, context) => ["[", `](${linkTarget(String(attrs.href ?? ""), context) ?? ""})`],
+  // Parentheses and spaces would end the address early: they are written encoded, which means the same.
+  link: (attrs, context) => ["[", `](${(linkTarget(String(attrs.href ?? ""), context) ?? "").replace(/[()\s<>]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`)})`],
   bold: ["**", "**"],
   italic: ["_", "_"],
   strike: ["~~", "~~"],
@@ -191,7 +192,8 @@ function fence(code: string): string {
 
 function cellMarkdown(cell: Block, context: ExportContext): string {
   const lines = (cell.content ?? []).map((block) => (isInline(block) ? inlineMarkdown([block], context) : inlineMarkdown(block.content ?? [], context)));
-  return lines.join("<br>").replace(/\\?\n/g, "<br>") || " ";
+  // A bar left as it is, in code or a link, would end the cell: tables read an escaped bar as one, even in code.
+  return lines.join("<br>").replace(/\\?\n/g, "<br>").replace(/(?<!\\)\|/g, "\\|") || " ";
 }
 
 function blocksMarkdown(blocks: Block[], context: ExportContext, all: Block[]): string {
@@ -241,7 +243,8 @@ function blockMarkdown(block: Block, context: ExportContext, all: Block[]): stri
     case "codeBlock": {
       const code = plainText(block, context);
       const marks = fence(code);
-      return `${marks}${attr(block, "language")}\n${code}\n${marks}`;
+      // The language is one word: a line break or a backtick in it would end the fence's first line.
+      return `${marks}${attr(block, "language").replace(/[\s`]/g, "")}\n${code}\n${marks}`;
     }
     case "horizontalRule":
       return "---";

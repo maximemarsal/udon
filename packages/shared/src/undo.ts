@@ -1,6 +1,6 @@
 import type { Op } from "./ops";
 import { isMirror, requirePropertyDef } from "./properties";
-import { revertFormat, type ID, type Property, type PropValue, type Records, type SelectOption, type View } from "./types";
+import { revertFormat, type Automation, type ID, type Property, type PropValue, type Records, type SelectOption, type View } from "./types";
 
 export interface Inverse {
   /** The operations that bring back the records as they were, in the order they apply. */
@@ -140,7 +140,13 @@ export function inverseOf(before: Records, after: Records): Inverse {
     if (was.cover !== now.cover) patch.cover = was.cover;
     const format = revertFormat(was.format, now.format);
     if (Object.keys(format).length) patch.format = format;
-    if (!same(was.automations ?? null, now.automations ?? null)) patch.automations = was.automations ?? null;
+    // Only the automations this change touched go back: one someone else changed since stays theirs.
+    const automations: Record<ID, Automation | null> = {};
+    for (const id of new Set([...(was.automations ?? []), ...(now.automations ?? [])].map((item) => item.id))) {
+      const before = was.automations?.find((item) => item.id === id) ?? null;
+      if (!same(before, now.automations?.find((item) => item.id === id) ?? null)) automations[id] = before;
+    }
+    if (Object.keys(automations).length) patch.automations = automations;
     if (Object.keys(patch).length) rows.push({ type: "page.update", id: was.id, patch });
     if (was.databaseId) {
       const props: Record<ID, PropValue> = {};

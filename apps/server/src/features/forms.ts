@@ -8,7 +8,7 @@ import type { Db } from "../db";
 import { pages, properties, views } from "../db/schema";
 import { ApiError } from "../errors";
 import { toProperty, toView } from "../mapping";
-import { canWrite, isTrashed, loadChains, pageAccess } from "../permissions";
+import { canShare, isTrashed, loadChains, pageAccess } from "../permissions";
 import { executeTx } from "../store";
 import { clientAddress } from "./http";
 
@@ -46,8 +46,8 @@ function dateAnswer(answer: unknown): unknown {
 
 /**
  * The form a public link points to, while it may still be used: the link is on, the database is
- * out of the trash, and whoever published it may still add rows to it. Anything else answers as
- * a link that does not exist.
+ * out of the trash, and whoever published it may still open it to everyone, as it took to publish
+ * it (full access to the database, not as a guest). Anything else answers as a link that does not exist.
  */
 async function publishedForm(db: Db, token: string) {
   if (!FORM_TOKEN.test(token)) return null;
@@ -60,7 +60,7 @@ async function publishedForm(db: Db, token: string) {
   const view: View = toView(row);
   if (view.type !== "form" || view.config.formToken !== token || !view.config.formBy) return null;
   const found = await pageAccess(db, view.config.formBy, view.databaseId);
-  if (!found || found.page.kind !== "database" || !canWrite(found.access)) return null;
+  if (!found || found.page.kind !== "database" || !canShare(found.access)) return null;
   const chains = await loadChains(db, view.workspaceId, [view.databaseId]);
   if (isTrashed(chains, view.databaseId)) return null;
   const schema = (await db.select().from(properties).where(eq(properties.databaseId, view.databaseId))).map(toProperty);

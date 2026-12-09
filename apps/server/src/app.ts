@@ -11,7 +11,7 @@ import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
-import { setCookie } from "hono/cookie";
+import { getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { CLIENT_IP_HEADER, getSessionUser, isTrustedOrigin, passwordResetToken, type Auth } from "./auth";
 import type { Collab } from "./collab";
@@ -131,13 +131,20 @@ export function createApp(deps: Deps): Hono {
     await next();
   });
 
-  app.on(["GET", "POST"], "/api/auth/*", (c) => {
+  app.on(["GET", "POST"], "/api/auth/*", async (c) => {
     // The authentication library limits attempts per address: give it the real one, never the client's claim.
     const headers = new Headers(c.req.raw.headers);
     const address = clientAddress(c, deps.config.trustProxy ?? false);
     if (address) headers.set(CLIENT_IP_HEADER, address);
     else headers.delete(CLIENT_IP_HEADER);
-    return auth.handler(new Request(c.req.raw, { headers }));
+    const response = await auth.handler(new Request(c.req.raw, { headers }));
+    // Back from Google, the invitation has done its work, used or not: it is not kept for a later account.
+    if (c.req.path.startsWith("/api/auth/callback/") && getCookie(c, INVITE_COOKIE) !== undefined) {
+      const cleared = new Response(response.body, response);
+      cleared.headers.append("set-cookie", `${INVITE_COOKIE}=; Path=/api/auth; Max-Age=0; HttpOnly; SameSite=Lax${securedRequest(c) ? "; Secure" : ""}`);
+      return cleared;
+    }
+    return response;
   });
 
   app.get("/api/me", async (c) => {

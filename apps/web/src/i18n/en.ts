@@ -1310,6 +1310,7 @@ export const en: Record<string, string> = {
   "Vous possédez déjà le nombre maximal d'espaces de travail.": "You already own the largest number of workspaces allowed.",
   "C'est le dernier espace de cette instance : il ne peut pas être supprimé.": "This is the last workspace of this instance: it cannot be deleted.",
   "Ce lien de formulaire est déjà utilisé.": "This form link is already in use.",
+  "Les invités ne peuvent pas retirer de modèle.": "Guests cannot remove a template.",
   "Activer « {name} »": "Turn on “{name}”",
   "Modifier « {name} »": "Edit “{name}”",
   "Supprimer « {name} »": "Delete “{name}”",

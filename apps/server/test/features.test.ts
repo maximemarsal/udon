@@ -1320,7 +1320,7 @@ describe("forms", () => {
   it("keeps its link to itself, takes answers within bounds, and counts answers sent together", async () => {
     const created = createDatabaseOps({ parentId: null, position: positionBetween("a6", null), title: "Inscriptions", titlePropertyName: "Nom", viewName: "Table" });
     const titleId = (created.ops.find((op) => op.type === "property.create") as { id: string }).id;
-    const [when, form, copycat] = [newId(), newId(), newId()];
+    const [when, form, copycat, rule] = [newId(), newId(), newId(), newId()];
     const token = "h".repeat(43);
     expect(
       await alice.tx(workspaceId, [
@@ -1338,7 +1338,7 @@ describe("forms", () => {
         {
           type: "page.update",
           id: created.databaseId,
-          patch: { automations: [{ id: newId(), name: "Nouvelle inscription", trigger: { type: "row_added" }, actions: [{ type: "notify", people: [alice.userId], propertyIds: [], message: "" }] }] },
+          patch: { automations: { [rule]: { id: rule, name: "Nouvelle inscription", trigger: { type: "row_added" }, actions: [{ type: "notify", people: [alice.userId], propertyIds: [], message: "" }] } } },
         },
       ]),
     ).toMatchObject({ status: 200 });
@@ -1361,6 +1361,16 @@ describe("forms", () => {
     // The publisher hears of the answer from the automation, though it is added in their name.
     for (let attempt = 0; attempt < 50 && (await inboxOf()).length === heard; attempt++) await new Promise((resolve) => setTimeout(resolve, 20));
     expect(await inboxOf()).toHaveLength(heard + 1);
+
+    // A form stays open as long as whoever published it could open it: with less than full access, it closes.
+    const own = createDatabaseOps({ parentId: null, position: positionBetween("a6", null), title: "Sondage", titlePropertyName: "Nom", viewName: "Table" });
+    const poll = "p".repeat(43);
+    expect(
+      await bob.tx(workspaceId, [...own.ops, { type: "view.create", id: newId(), databaseId: own.databaseId, name: "F", viewType: "form", position: "a5", config: { formToken: poll } }]),
+    ).toMatchObject({ status: 200 });
+    expect((await fetch(`${base}/api/forms/${poll}`)).status).toBe(200);
+    await alice.tx(workspaceId, [{ type: "page.setAccess", id: own.databaseId, access: { restricted: true, grants: { [alice.userId]: "full", [bob.userId]: "write" } } }]);
+    expect((await fetch(`${base}/api/forms/${poll}`)).status).toBe(404);
 
     // Answers sent all at once are counted all at once.
     const statuses = await Promise.all(Array.from({ length: 12 }, (_, index) => answer({ [titleId]: `Lot ${index}` })));
@@ -1404,12 +1414,12 @@ describe("automations", () => {
         { type: "property.create", id: signed, databaseId: created.databaseId, name: "Signé le", propertyType: "date", position: "a2" },
         { type: "property.create", id: owner, databaseId: created.databaseId, name: "Responsable", propertyType: "person", position: "a3" },
         { type: "page.create", id: row, parentId: created.databaseId, kind: "page", title: "Cuisine Martin", position: "a0", props: { [stage]: quoted, [owner]: [bob.userId] } },
-        { type: "page.update", id: created.databaseId, patch: { automations: [automation] } },
+        { type: "page.update", id: created.databaseId, patch: { automations: { [automation.id]: automation } } },
       ]),
     ).toMatchObject({ status: 200 });
     // Only a database has automations, and they are checked like any value.
-    expect(await alice.tx(workspaceId, [{ type: "page.update", id: row, patch: { automations: [automation] } }])).toMatchObject({ status: 400 });
-    expect(await alice.tx(workspaceId, [{ type: "page.update", id: created.databaseId, patch: { automations: [{ ...automation, actions: [] }] } }])).toMatchObject({ status: 400 });
+    expect(await alice.tx(workspaceId, [{ type: "page.update", id: row, patch: { automations: { [automation.id]: automation } } }])).toMatchObject({ status: 400 });
+    expect(await alice.tx(workspaceId, [{ type: "page.update", id: created.databaseId, patch: { automations: { [automation.id]: { ...automation, actions: [] } } } }])).toMatchObject({ status: 400 });
 
     const before = (await inbox(bob)).length;
     const aliceBefore = (await inbox(alice)).length;

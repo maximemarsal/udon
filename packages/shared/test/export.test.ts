@@ -107,6 +107,15 @@ describe("export to Markdown", () => {
     expect(docToBlocks(document)).toHaveLength(1);
   });
 
+  it("keeps a bar in code inside its cell, an address with parentheses whole, and a code block's language on its line", () => {
+    const cell = (...content: Block[]): Block => ({ type: "tableCell", content: [paragraph(...content)] });
+    const table: Block = { type: "table", content: [{ type: "tableRow", content: [cell(text("x|y", [{ type: "code" }])), cell(text("z"))] }] };
+    expect(blocksToMarkdown([table], context)).toContain("| `x\\|y` | z |");
+    const linked = blocksToMarkdown(stored([paragraph(text("wiki", [{ type: "link", attrs: { href: "https://fr.wikipedia.org/wiki/Udon_(nouilles)" } }]))]), context);
+    expect(linked).toContain("[wiki](https://fr.wikipedia.org/wiki/Udon_%28nouilles%29)");
+    expect(blocksToMarkdown([{ type: "codeBlock", attrs: { language: "js\n# titre" }, content: [{ type: "text", text: "x" }] }], context)).toBe("```js#titre\nx\n```\n");
+  });
+
   it("writes tables of values with what would break them escaped", () => {
     expect(markdownTable(["Nom", "Note"], [["a|b", "x\ny"]])).toBe("| Nom | Note |\n| --- | --- |\n| a\\|b | x<br>y |");
   });

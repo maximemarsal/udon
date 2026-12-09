@@ -18,7 +18,8 @@ const BACKLINKS_SHOWN = 100;
 /** Bodies read at a time when indexing the links of those stored before links were kept. */
 const INDEX_BATCH = 20;
 
-const summaryColumns = {
+/** What a list of pages gives of each: enough to show it and find it in the tree. */
+export const summaryColumns = {
   id: pages.id,
   title: pages.title,
   icon: pages.icon,
@@ -74,12 +75,16 @@ export function registerNavigationRoutes(app: Hono, deps: Deps): void {
     const { workspaceId } = await requireWorkspace(deps, c, user.id);
     const pageId = idParam(c, "pageId");
     await requireLivePage(deps, user.id, workspaceId, pageId);
-    const [{ count } = { count: 0 }] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(favorites)
-      .where(and(eq(favorites.userId, user.id), eq(favorites.workspaceId, workspaceId), ne(favorites.pageId, pageId)));
-    if (count >= MAX_FAVORITES) throw new ApiError(409, "Vous avez déjà 100 favoris : retirez-en un d'abord.");
-    await db.insert(favorites).values({ userId: user.id, pageId, workspaceId }).onConflictDoNothing();
+    await db.transaction(async (trx) => {
+      // Counted and added under one lock, per person: two added at once do not both find room for one.
+      await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`favorites:${user.id}:${workspaceId}`}, 0))`);
+      const [{ count } = { count: 0 }] = await trx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(favorites)
+        .where(and(eq(favorites.userId, user.id), eq(favorites.workspaceId, workspaceId), ne(favorites.pageId, pageId)));
+      if (count >= MAX_FAVORITES) throw new ApiError(409, "Vous avez déjà 100 favoris : retirez-en un d'abord.");
+      await trx.insert(favorites).values({ userId: user.id, pageId, workspaceId }).onConflictDoNothing();
+    });
     changed(workspaceId, user.id);
     return c.json({ ok: true });
   });

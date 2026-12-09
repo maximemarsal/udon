@@ -1,6 +1,6 @@
 import { isAnswered, type OptionColor, type PropValue } from "@app/shared";
 import { Check } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "../i18n";
 import { Button, cx, TextInput } from "../ui";
 
@@ -16,15 +16,33 @@ export interface FormField {
 export type Answers = Record<string, PropValue>;
 
 const INPUT_TYPES: Record<string, string> = { email: "email", url: "url", phone: "tel", number: "number" };
+/** The longest answer each kind of text takes: an address as mail allows, a number with its spaces. */
+const MAX_LENGTHS: Record<string, number> = { email: 254, phone: 50, url: 2_000 };
+const AUTOCOMPLETE: Record<string, string> = { email: "email", phone: "tel", url: "url" };
 
-function Field({ field, value, onChange }: { field: FormField; value: PropValue | undefined; onChange(value: PropValue | undefined): void }) {
+/** Moves the focus, and the choice of a single answer, with the arrow keys among the options of a question. */
+function arrowKeys(event: KeyboardEvent<HTMLDivElement>, choose: ((index: number) => void) | null) {
+  const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+  if (step === 0) return;
+  const options = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
+  const at = options.indexOf(document.activeElement as HTMLButtonElement);
+  if (at === -1 || options.length === 0) return;
+  event.preventDefault();
+  const next = (at + step + options.length) % options.length;
+  options[next]!.focus();
+  choose?.(next);
+}
+
+function Field({ field, value, invalid, onChange }: { field: FormField; value: PropValue | undefined; invalid: boolean; onChange(value: PropValue | undefined): void }) {
   const id = `form-${field.id}`;
+  // What every control says of itself: required, wrong, and where the message about it is.
+  const state = { "aria-required": field.required || undefined, "aria-invalid": invalid || undefined, "aria-describedby": invalid ? `${id}-error` : undefined };
   switch (field.type) {
     case "checkbox":
       return (
         <label className="flex cursor-pointer items-center gap-2 text-sm">
-          <input id={id} type="checkbox" className="size-4 accent-[var(--accent)]" checked={value === true} onChange={(event) => onChange(event.target.checked)} />
-          {t("Oui")}
+          <input id={id} type="checkbox" className="size-4 accent-[var(--accent)]" checked={value === true} onChange={(event) => onChange(event.target.checked)} {...state} aria-labelledby={`${id}-label ${id}-yes`} />
+          <span id={`${id}-yes`}>{t("Oui")}</span>
         </label>
       );
     case "select":
@@ -32,9 +50,24 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
     case "multi_select": {
       const multi = field.type === "multi_select";
       const chosen = new Set(multi ? (Array.isArray(value) ? (value as string[]) : []) : typeof value === "string" ? [value] : []);
+      const options = field.options ?? [];
+      // One stop for the whole of a single choice, on the answer given or the first: the arrows go through the rest.
+      const stop = multi ? null : (options.find((option) => chosen.has(option.id)) ?? options[0])?.id;
       return (
-        <div className="flex flex-wrap gap-1.5" role={multi ? "group" : "radiogroup"} aria-labelledby={`${id}-label`}>
-          {(field.options ?? []).map((option) => {
+        <div
+          id={id}
+          tabIndex={-1}
+          className="flex flex-wrap gap-1.5 outline-none"
+          role={multi ? "group" : "radiogroup"}
+          aria-labelledby={`${id}-label`}
+          {...state}
+          onFocus={(event) => {
+            // Brought here for a missing answer: to its first option.
+            if (event.target === event.currentTarget) event.currentTarget.querySelector<HTMLButtonElement>("button[tabindex='0'], button")?.focus();
+          }}
+          onKeyDown={(event) => arrowKeys(event, multi ? null : (index) => onChange(options[index]!.id))}
+        >
+          {options.map((option) => {
             const on = chosen.has(option.id);
             return (
               <button
@@ -42,6 +75,7 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
                 type="button"
                 role={multi ? "checkbox" : "radio"}
                 aria-checked={on}
+                tabIndex={stop === null || stop === option.id ? 0 : -1}
                 className={cx("tag h-7 cursor-pointer gap-1 px-2.5 text-sm outline-offset-2", on ? "ring-2 ring-accent" : "opacity-80 hover:opacity-100")}
                 style={{ background: `var(--tag-${option.color})` }}
                 onClick={() => {
@@ -64,6 +98,7 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
           id={id}
           type="date"
           className="w-48"
+          {...state}
           value={value && typeof value === "object" && "start" in value ? String(value.start).slice(0, 10) : ""}
           onChange={(event) => onChange(event.target.value ? { start: event.target.value } : undefined)}
         />
@@ -76,6 +111,7 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
           inputMode="decimal"
           step="any"
           className="w-48"
+          {...state}
           value={typeof value === "number" ? String(value) : ""}
           onChange={(event) => {
             const number = event.target.valueAsNumber;
@@ -89,6 +125,7 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
           id={id}
           rows={3}
           maxLength={20_000}
+          {...state}
           className="w-full resize-y rounded-md border border-line-strong bg-bg px-3 py-2 text-sm text-ink placeholder:text-faint focus:border-accent focus:ring-2 focus:ring-accent/20"
           value={typeof value === "string" ? value : ""}
           onChange={(event) => onChange(event.target.value || undefined)}
@@ -99,7 +136,9 @@ function Field({ field, value, onChange }: { field: FormField; value: PropValue 
         <TextInput
           id={id}
           type={INPUT_TYPES[field.type] ?? "text"}
-          maxLength={2_000}
+          maxLength={MAX_LENGTHS[field.type] ?? 2_000}
+          autoComplete={AUTOCOMPLETE[field.type]}
+          {...state}
           value={typeof value === "string" ? value : ""}
           onChange={(event) => onChange(event.target.value || undefined)}
         />
@@ -151,15 +190,19 @@ export function FormFields({
             <label id={`form-${field.id}-label`} htmlFor={`form-${field.id}`} className="min-w-0 flex-1 text-sm font-medium">
               {field.name}
               {field.required && (
-                <span className="ml-0.5 text-danger" aria-label={t("obligatoire")}>
-                  *
-                </span>
+                <>
+                  <span className="ml-0.5 text-danger" aria-hidden="true">
+                    *
+                  </span>
+                  <span className="sr-only"> ({t("obligatoire")})</span>
+                </>
               )}
             </label>
             {aside?.(field)}
           </div>
           <Field
             field={field}
+            invalid={missing.has(field.id)}
             value={answers[field.id]}
             onChange={(value) => {
               setAnswers((current) => {
@@ -169,7 +212,11 @@ export function FormFields({
               if (missing.has(field.id)) setMissing((current) => new Set([...current].filter((id) => id !== field.id)));
             }}
           />
-          {missing.has(field.id) && <p className="text-xs text-danger">{t("Cette réponse est obligatoire.")}</p>}
+          {missing.has(field.id) && (
+            <p id={`form-${field.id}-error`} className="text-xs text-danger">
+              {t("Cette réponse est obligatoire.")}
+            </p>
+          )}
         </div>
       ))}
       <div>

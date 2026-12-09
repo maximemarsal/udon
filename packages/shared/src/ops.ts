@@ -203,8 +203,13 @@ export const opSchema = z.discriminatedUnion("type", [
         .object({ fullWidth: z.boolean().optional(), smallText: z.boolean().optional(), font: z.enum(PAGE_FONTS).optional(), locked: z.boolean().optional() })
         .strict()
         .optional(),
-      // The whole list of a database's automations, replaced at once; null removes them all.
-      automations: z.array(automation).max(MAX_AUTOMATIONS).nullable().optional(),
+      // A database's automations, by id: each given is set (a new one at the end), null removes it. Two
+      // people changing two automations at once both see theirs kept, as with the format.
+      automations: z
+        .record(id, automation.nullable())
+        .refine((changes) => Object.keys(changes).length <= MAX_AUTOMATIONS, "too many automations")
+        .refine((changes) => Object.entries(changes).every(([key, value]) => value === null || value.id === key), "an automation is set under its own id")
+        .optional(),
     }),
   }),
   z.object({ type: z.literal("page.setProps"), id, props: z.record(id, propValue) }),

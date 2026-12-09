@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { applyOps, createDatabaseOps, dayIn, emptyRecords, inverseOf, newId, positionBetween, runAutomations, type Automation, type OpContext, type Records } from "../src";
+import { opSchema } from "../src/ops";
 
 const alice: OpContext = { workspaceId: newId(), userId: "alice", now: "2026-12-09T23:30:00.000Z" };
 const bob: OpContext = { ...alice, userId: "bob" };
@@ -31,7 +32,7 @@ function setup() {
     alice,
   );
   const automate = (records: Records, automations: Automation[]) =>
-    applyOps(records, [{ type: "page.update", id: created.databaseId, patch: { automations } }], alice);
+    applyOps(records, [{ type: "page.update", id: created.databaseId, patch: { automations: Object.fromEntries(automations.map((item) => [item.id, item])) } }], alice);
   return { records, databaseId: created.databaseId, stage, done, owner, author, note, sent, won, row, automate };
 }
 
@@ -111,8 +112,9 @@ describe("automations", () => {
 
   it("belongs to databases only", () => {
     const s = setup();
-    expect(() => applyOps(s.records, [{ type: "page.update", id: s.row, patch: { automations: [] } }], alice)).toThrow(/database/);
-    const cleared = applyOps(s.automate(s.records, [{ id: newId(), name: "x", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: s.note, value: "x" }] }]), [{ type: "page.update", id: s.databaseId, patch: { automations: null } }], alice);
+    expect(() => applyOps(s.records, [{ type: "page.update", id: s.row, patch: { automations: {} } }], alice)).toThrow(/database/);
+    const only = { id: newId(), name: "x", trigger: { type: "row_added" as const }, actions: [{ type: "set" as const, propertyId: s.note, value: "x" }] };
+    const cleared = applyOps(s.automate(s.records, [only]), [{ type: "page.update", id: s.databaseId, patch: { automations: { [only.id]: null } } }], alice);
     expect(cleared.pages[s.databaseId]).not.toHaveProperty("automations");
   });
 
@@ -121,6 +123,28 @@ describe("automations", () => {
     const after = s.automate(s.records, [{ id: newId(), name: "x", trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: s.note, value: "x" }] }]);
     const back = applyOps(after, inverseOf(s.records, after).ops, alice);
     expect(back.pages[s.databaseId]).not.toHaveProperty("automations");
+  });
+
+  it("is changed one at a time: two people changing two automations keep both, and undo takes back only its own", () => {
+    const s = setup();
+    const make = (name: string): Automation => ({ id: newId(), name, trigger: { type: "row_added" }, actions: [{ type: "set", propertyId: s.note, value: name }] });
+    const [first, second] = [make("Un"), make("Deux")];
+    const both = s.automate(s.records, [first, second]);
+    // Alice pauses the first while Bob, from the same list, renames the second.
+    const paused = applyOps(both, [{ type: "page.update", id: s.databaseId, patch: { automations: { [first.id]: { ...first, paused: true } } } }], alice);
+    const renamed = applyOps(paused, [{ type: "page.update", id: s.databaseId, patch: { automations: { [second.id]: { ...second, name: "Deux bis" } } } }], alice);
+    expect(renamed.pages[s.databaseId]!.automations!.map((item) => [item.name, item.paused ?? false])).toEqual([
+      ["Un", true],
+      ["Deux bis", false],
+    ]);
+    // Alice undoes her pause: Bob's new name stays.
+    const undone = applyOps(renamed, inverseOf(both, paused).ops, alice);
+    expect(undone.pages[s.databaseId]!.automations!.map((item) => [item.name, item.paused ?? false])).toEqual([
+      ["Un", false],
+      ["Deux bis", false],
+    ]);
+    // An automation is set under its own id only.
+    expect(opSchema.safeParse({ type: "page.update", id: s.databaseId, patch: { automations: { [newId()]: first } } }).success).toBe(false);
   });
 
   it("counts days where it was set up", () => {

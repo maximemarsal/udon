@@ -75,6 +75,16 @@ export interface PageFormatPatch {
   locked?: boolean;
 }
 
+/**
+ * A database's automations once `changes` are made: each one given takes the place of the one of its
+ * id, or comes last when new; null takes it out. The others stay as they are, in their order.
+ */
+export function mergeAutomations(current: Automation[], changes: Record<ID, Automation | null>): Automation[] {
+  const next = current.flatMap((item) => (item.id in changes ? (changes[item.id] ? [changes[item.id]!] : []) : [item]));
+  for (const [id, automation] of Object.entries(changes)) if (automation && !current.some((item) => item.id === id)) next.push(automation);
+  return next;
+}
+
 /** A format with a change applied, or undefined when everything is back to the default. */
 export function applyFormat(format: PageFormat | undefined, patch: PageFormatPatch): PageFormat | undefined {
   const next: PageFormat = { ...format };

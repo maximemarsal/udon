@@ -307,6 +307,10 @@ describe("accounts: two-step sign-in, Google, who may create an account", () => 
       expect(line).toMatch(/Path=\/api\/auth/);
       expect(line).toMatch(/HttpOnly/);
       expect(line).toMatch(/SameSite=Lax/);
+
+      // Back from Google, even from a failed attempt, the invitation is not kept for a later account.
+      const back = await fetch(`${base}/api/auth/callback/google?code=x&state=y`, { headers: { cookie: `udon_invite=${invite.data.token}` }, redirect: "manual" });
+      expect(back.headers.getSetCookie().find((value) => value.startsWith("udon_invite="))).toMatch(/^udon_invite=;.*Max-Age=0/);
     });
   });
 

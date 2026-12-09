@@ -11,6 +11,7 @@ import { canWrite, filterReadable, pageAccess } from "../permissions";
 import { executeTx } from "../store";
 import { createCopier } from "./duplicate";
 import { idParam, jsonBody, requireUser, requireWorkspace } from "./http";
+import { summaryColumns } from "./navigation";
 import { bodyIndex, documentFromState } from "./text";
 
 /** More than a gallery shows usefully. */
@@ -49,7 +50,6 @@ const describedPage = z.object({
 
 const useInput = z.union([z.object({ pageId: z.string().uuid() }), z.object({ page: describedPage })]);
 
-const summaryColumns = { id: pages.id, title: pages.title, icon: pages.icon, kind: pages.kind, parentId: pages.parentId, databaseId: pages.databaseId };
 
 export function registerTemplateRoutes(app: Hono, deps: Deps): void {
   const { db, hub } = deps;
@@ -87,16 +87,22 @@ export function registerTemplateRoutes(app: Hono, deps: Deps): void {
     if (!canWrite(access)) throw new ApiError(403, "Les invités ne peuvent pas ajouter de modèle.");
     const page = await requireTemplateCandidate(user.id, workspaceId, idParam(c, "pageId"));
     if (page.deletedAt) throw new ApiError(400, "Une page de la corbeille ne peut pas servir de modèle.");
-    const [{ count } = { count: 0 }] = await db.select({ count: sql<number>`count(*)::int` }).from(pageTemplates).where(eq(pageTemplates.workspaceId, workspaceId));
-    if (count >= MAX_TEMPLATES) throw new ApiError(409, "Cet espace a déjà 200 modèles : retirez-en un d'abord.");
-    await db.insert(pageTemplates).values({ pageId: page.id, workspaceId, addedBy: user.id }).onConflictDoNothing();
+    await db.transaction(async (trx) => {
+      // Counted and added under one lock: two added at once do not both find room for one.
+      await trx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`templates:${workspaceId}`}, 0))`);
+      const [{ count } = { count: 0 }] = await trx.select({ count: sql<number>`count(*)::int` }).from(pageTemplates).where(eq(pageTemplates.workspaceId, workspaceId));
+      if (count >= MAX_TEMPLATES) throw new ApiError(409, "Cet espace a déjà 200 modèles : retirez-en un d'abord.");
+      await trx.insert(pageTemplates).values({ pageId: page.id, workspaceId, addedBy: user.id }).onConflictDoNothing();
+    });
     changed(workspaceId);
     return c.json({ ok: true });
   });
 
   app.delete("/api/workspaces/:workspaceId/templates/:pageId", async (c) => {
     const user = await requireUser(deps, c);
-    const { workspaceId } = await requireWorkspace(deps, c, user.id);
+    const { workspaceId, access } = await requireWorkspace(deps, c, user.id);
+    // Whoever may offer a template may take it back, and nobody else.
+    if (!canWrite(access)) throw new ApiError(403, "Les invités ne peuvent pas retirer de modèle.");
     const page = await requireTemplateCandidate(user.id, workspaceId, idParam(c, "pageId"));
     await db.delete(pageTemplates).where(eq(pageTemplates.pageId, page.id));
     changed(workspaceId);

@@ -224,8 +224,10 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
 - Une base garde ses automatisations dans `pages.automations` : un déclencheur (une ligne ajoutée,
   créée, déplacée dans la base ou reçue d'un formulaire, ou une propriété qui change, éventuellement
   vers une valeur précise) et des actions (remplir une propriété de la ligne, `@today` et `@me` comme
-  sur un bouton ; prévenir des membres ou les personnes d'une propriété de la ligne). La liste est
-  remplacée d'un bloc par `page.update`.
+  sur un bouton ; prévenir des membres ou les personnes d'une propriété de la ligne). `page.update`
+  les change une par une (`automations: { [id]: automation | null }`, fusionné comme le format) :
+  deux personnes qui modifient deux automatisations gardent chacune la sienne, et annuler ne reprend
+  que celles que le changement a touchées.
 - Elles s'exécutent sur le serveur, dans `commit`, juste après les opérations : `runAutomations(before,
   after, ops)` est une fonction pure du paquet partagé. Ce qu'elles écrivent part dans la même
   transaction et au nom de l'auteur du changement, qui pouvait déjà écrire ces lignes : l'application,
@@ -236,7 +238,12 @@ conversion sur les lignes qu'il a en mémoire. La conversion ne dépend que de s
   déclenche aucune autre, donc pas de boucle. Une automatisation devenue invalide (une option ou une
   propriété supprimée) est ignorée, sans jamais bloquer le changement. « Aujourd'hui » est compté dans
   le fuseau où l'automatisation a été réglée. Une copie de la base garde ses automatisations, pointées
-  sur ses propres propriétés.
+  sur ses propres propriétés. Une ligne copiée ou faite d'un modèle dans une base qui existait déjà
+  est une ligne ajoutée ; les lignes d'une base copiée entière n'en sont pas.
+- Comme ses vues, ses propriétés et ses boutons, les automatisations font partie de la structure de
+  la base : quiconque la lit les reçoit (noms, messages, personnes prévenues, qu'un invité voit déjà
+  dans la liste des membres). Seuls ceux qui y écrivent les modifient. Une même notification, sur la
+  même page, n'est pas répétée tant qu'elle n'est pas lue dans les dix minutes.
 
 ## Vues liées et blocs synchronisés
 
@@ -526,11 +533,11 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   de Google). Le formulaire donne l'invitation dans `x-invite-token` ; pour Google, la page de
   l'invitation la pose d'abord dans un cookie `udon_invite` (HttpOnly, SameSite=Lax, chemin
   `/api/auth`, un quart d'heure), que le navigateur renvoie au retour de Google. Le hook `after`
-  réserve une invitation à usage unique au compte créé, et tient pour vérifiée l'adresse d'un compte
-  créé avec une invitation envoyée à cette même adresse.
+  réserve une invitation à usage unique au compte créé ; elle ne tient pas l'adresse pour vérifiée
+  (un lien d'invitation se transmet). Au retour de Google, le cookie est effacé, qu'il ait servi ou non.
 - Google (`socialProviders.google`) : l'adresse de retour est construite depuis `APP_URL`. Un compte
-  existant n'est lié à Google d'office que si son adresse est vérifiée (`requireLocalEmailVerified`) ;
-  sinon on le lie depuis « Mon compte » (`/api/auth/link-social`), connecté. Les erreurs reviennent
+  existant n'est jamais lié à Google sur la seule foi de l'adresse (`disableImplicitLinking`) : on le
+  lie depuis « Mon compte » (`/api/auth/link-social`), connecté aux deux. Les erreurs reviennent
   dans `?error=` et sont dites en clair (`lib/google.tsx`).
 - Double authentification : le plugin `twoFactor` de Better Auth (table `two_factor`, secret et codes
   chiffrés avec le secret de l'instance). Après le mot de passe, la connexion répond
@@ -538,6 +545,10 @@ qui s'en sert seulement pour adapter l'interface : le serveur a le dernier mot.
   cinq essais au plus, et dix codes faux d'affilée bloquent le compte un quart d'heure. « Faire
   confiance à cet appareil » évite le code trente jours sur ce navigateur. Les vérifications des
   origines restent actives sous les tests (`disableOriginCheck: false`), que Better Auth sinon saute.
+- Choix assumé : la connexion avec Google ne demande pas le code de double authentification d'Udon.
+  Elle prouve la possession du compte Google, qui a sa propre validation en deux étapes ; le code
+  protège le mot de passe d'Udon. Comme le lien à Google ne se fait que connecté, personne n'ajoute
+  par là une porte à un compte qui n'est pas le sien.
 - Le QR code est dessiné dans la page (`lib/qr.ts`, encodeur écrit à la main, versions 1 à 40, niveau
   M) : l'adresse `otpauth://` porte le secret, elle n'est envoyée à aucun service.
 - `udon disable-2fa` passe par le serveur en marche, comme `udon reset-password`.
