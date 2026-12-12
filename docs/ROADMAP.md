@@ -24,8 +24,8 @@ le protocole de synchronisation et la structure du dépôt.
 - [x] Éditeur de blocs de base : titres, listes, cases à cocher, citation, code, séparateur, menu « / »
 - [x] Base de données : vue table, premiers types de propriétés, tri, édition en temps réel
 - [x] Base Postgres embarquée pour le développement (zéro configuration), Postgres externe par variable
-- [~] Docker : `Dockerfile` et `docker-compose.yml` écrits ; la disposition de l'image a été reproduite
-      et lancée à la main, mais aucune image n'a encore été construite (pas de Docker sur le poste)
+- [x] Docker : `Dockerfile` et `docker-compose.yml`, construits et lancés par l'intégration continue
+      (avec Postgres et avec la base embarquée)
 
 Vérifié par : les tests du modèle partagé et du serveur, un essai à deux comptes dans le navigateur
 (texte et cellules en direct), et une revue de code indépendante dont les constats bloquants ont été corrigés.
@@ -111,9 +111,9 @@ glisser), le réglage `TRUST_PROXY` derrière un vrai proxy (couvert par un test
 
 ## Phase 4 — Déploiement et ouverture
 
-- [ ] Image Docker testée, modèle Railway, guide Coolify et VPS — guides VPS (Caddy, Nginx), Coolify et
-      Railway écrits, `railway.json` prêt ; reste à construire l'image sur une machine qui a Docker et à
-      publier le modèle depuis un compte Railway
+- [~] Image Docker testée, modèle Railway, guide Coolify et VPS — image construite, lancée, sauvegardée et
+      restaurée par l'intégration continue ; guides VPS (Caddy, Nginx), Coolify et Railway écrits ; reste à
+      suivre ces guides sur de vrais services et à publier le modèle depuis un compte Railway
 - [x] Sauvegarde et restauration en une commande (`udon backup`, `udon restore`), copie automatique avant
       chaque mise à jour du schéma, refus de démarrer sur une base plus récente
 - [x] Import de l'export Notion (ZIP Markdown + CSV) : pages, bases avec types déduits, relations, images
