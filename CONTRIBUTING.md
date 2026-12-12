@@ -1,11 +1,20 @@
-# Contribuer à Udon
+# Contributing to Udon
 
-Merci de votre intérêt. Udon est un espace de travail libre (AGPL-3.0) pour les très petites entreprises :
-toute contribution doit rester utilisable par elles sans configuration ni service payant.
+Thank you for your interest. *(Version française : [CONTRIBUTING.fr.md](CONTRIBUTING.fr.md).)*
 
-## Mettre en place
+Udon is a free (AGPL-3.0) workspace, first designed for very small companies: whatever is added must stay usable by them, with no configuration and no paid service.
 
-Il faut Node 22 ou plus récent et pnpm 9.
+## Good ways to start
+
+- Report a bug or an unclear message, with the steps to reproduce it.
+- Improve or translate the documentation. Several documents exist only in French: [API](docs/API.md), [architecture](docs/ARCHITECTURE.md) and [roadmap](docs/ROADMAP.md).
+- For a large change, open an issue first so we can agree on the approach.
+
+You can write in English or in French.
+
+## Set up
+
+You need Node 22 or later and pnpm 9.
 
 ```bash
 pnpm install
@@ -15,10 +24,9 @@ pnpm install
 pnpm dev
 ```
 
-L'interface est sur http://localhost:5173, le serveur sur le port 3000. Sans `DATABASE_URL`, une base
-Postgres embarquée est créée dans `apps/server/data` : rien d'autre à installer.
+The interface is on http://localhost:5173 and the server on port 3000. Without `DATABASE_URL`, an embedded Postgres database is created in `apps/server/data`: there is nothing else to install.
 
-## Avant d'ouvrir une demande de fusion
+## Before you open a pull request
 
 ```bash
 pnpm typecheck
@@ -32,44 +40,28 @@ pnpm test
 pnpm test:e2e
 ```
 
-- Les tests du serveur tournent sur la base embarquée. Pour les jouer sur un vrai Postgres, définissez
-  `TEST_DATABASE_URL` (une base vide par fichier de test).
-- Les tests de bout en bout (`e2e/`) construisent l'application, la lancent sur une base vierge et y
-  font travailler deux personnes dans deux fenêtres. La première fois,
-  `pnpm --filter @app/e2e exec playwright install chromium` ; ou, sans rien télécharger, avec le Chrome
-  de la machine : `E2E_CHANNEL=chrome pnpm test:e2e`.
-- Une correction vient avec le test qui l'aurait détectée. Pour une règle de sécurité, vérifiez que le test
-  échoue quand la règle est retirée.
+- Server tests run on the embedded database. Set `TEST_DATABASE_URL` to run them on a real Postgres (one empty database per test file).
+- End-to-end tests build the application and have two people work in two windows. The first time, run `pnpm --filter @app/e2e exec playwright install chromium`, or use the Chrome already on your machine: `E2E_CHANNEL=chrome pnpm test:e2e`.
+- A fix comes with the test that would have caught it. For a security rule, check that the test fails when the rule is removed.
 
-## Comment le code est organisé
+## How the code is organised
 
-Voir [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). En résumé :
-
-- `packages/shared` : le modèle et le réducteur. Une opération n'a qu'une définition, exécutée par le
-  navigateur (affichage immédiat) et par le serveur (qui fait foi). Toute nouvelle opération passe par là.
-- `apps/server` : API, synchronisation, permissions, fichiers, recherche. Les permissions se décident
-  uniquement côté serveur, dans `permissions.ts` et `store.ts` ; le navigateur ne fait qu'adapter l'interface.
-- `apps/web` : l'interface React.
+- `packages/shared`: the data model and its reducer. An operation is defined once, and run both by the browser (to show it at once) and by the server (which has the final say). Every new operation goes through here.
+- `apps/server`: API, synchronisation, permissions, files, search. Permissions are decided only on the server, in `permissions.ts` and `store.ts`; the browser just adapts the interface.
+- `apps/web`: the React interface.
 
 ## Conventions
 
-- TypeScript strict, sans `any`. Suivez le style des fichiers voisins ; le projet n'utilise pas de formateur.
-- Les commentaires disent pourquoi, pas quoi, en anglais dans le code.
-- Les textes de l'interface sont écrits en français dans le code, entre `t("…")`, et traduits en anglais
-  dans `apps/web/src/i18n/en.ts`. Un test vérifie que chaque texte a sa traduction et que chacune sert.
-  Les messages d'erreur du serveur suivent la même règle.
-- Un changement de schéma passe par une migration Drizzle (`pnpm --filter @app/server db:generate`),
-  jamais par une modification d'une migration déjà publiée : les instances existantes doivent se mettre à jour
-  sans perte.
-- Pas de nouvelle dépendance pour ce que quelques dizaines de lignes font bien. Toute dépendance doit être
-  sous une licence compatible avec l'AGPL-3.0.
+- Strict TypeScript, without `any`. Follow the style of the neighbouring files; the project does not use a formatter.
+- Comments are in English and say why, not what.
+- Interface texts are written in French in the code, inside `t("…")`, and translated to English in `apps/web/src/i18n/en.ts`. A test checks that every text has a translation and that every translation is used.
+- Schema changes go through a Drizzle migration (`pnpm --filter @app/server db:generate`). Never edit a published migration: existing instances must upgrade without losing anything.
+- No new dependency for what a few dozen lines do well. Every dependency must have a license compatible with AGPL-3.0.
 
-## Signaler une faille
+## Vulnerabilities
 
-Ne l'ouvrez pas en ticket public : utilisez le signalement privé de la forge du projet. Décrivez comment la
-reproduire ; nous répondons avant de publier quoi que ce soit.
+Do not open a public issue: see [SECURITY.md](SECURITY.md).
 
-## Licence
+## License
 
-En contribuant, vous acceptez que votre contribution soit publiée sous la licence AGPL-3.0, comme le reste
-du projet.
+By contributing, you agree that your contribution is published under AGPL-3.0, like the rest of the project. There is no contributor license agreement: you keep your copyright.

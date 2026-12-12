@@ -1,5 +1,7 @@
 # Déployer Udon
 
+*(English version: [DEPLOYMENT.md](DEPLOYMENT.md).)*
+
 Udon est un seul programme, sur un seul port (3000), qui sert l'interface, l'API et les
 WebSockets. Il range ce qu'il doit garder dans un dossier de données (`/data` dans l'image Docker) :
 la base embarquée quand il n'y a pas de Postgres, les fichiers envoyés (sauf avec un bucket S3), le
@@ -12,7 +14,7 @@ secret de session et les sauvegardes faites avant chaque mise à jour.
 - **Base embarquée** (pas de `DATABASE_URL`) : rien d'autre à installer. Elle suffit pour un essai
   ou une très petite équipe. Un seul serveur à la fois peut l'ouvrir.
 
-Toutes les variables sont décrites dans le [README](../README.md#réglages) et dans `.env.example`.
+Toutes les variables sont décrites dans le [README](../README.fr.md#réglages) et dans `.env.example`.
 
 ## Sur un VPS (Docker Compose)
 
@@ -20,7 +22,7 @@ N'importe quel serveur Linux avec 1 Go de mémoire suffit pour commencer. Instal
 [docs.docker.com/engine/install](https://docs.docker.com/engine/install/)), puis :
 
 ```bash
-git clone <adresse du dépôt> udon && cd udon
+git clone https://github.com/maximemarsal/udon.git udon && cd udon
 ```
 
 Créez un fichier `.env` à côté de `docker-compose.yml` :

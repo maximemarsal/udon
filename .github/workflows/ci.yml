@@ -70,3 +70,35 @@ jobs:
             e2e/playwright-report
             e2e/test-results
           retention-days: 7
+
+  docker:
+    name: Docker image and Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compose, with Postgres
+        run: |
+          docker compose up -d --build --wait --wait-timeout 180
+          curl -fsS http://localhost:3000/api/health
+          curl -fsS http://localhost:3000/ | grep -q "<title>Udon</title>"
+      - name: Backup and restore
+        run: |
+          docker compose exec -T app udon backup - > /tmp/udon.udon
+          test -s /tmp/udon.udon
+          docker compose stop app
+          docker compose exec -T db dropdb -U app app
+          docker compose exec -T db createdb -U app app
+          docker compose run --rm -T app udon restore - < /tmp/udon.udon
+          docker compose start app
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://localhost:3000/api/health
+      - name: A single container, on the embedded database
+        run: |
+          docker build -t udon .
+          docker run -d --name udon -p 3001:3000 -v udon-data:/data udon
+          curl -fsS --retry 60 --retry-delay 1 --retry-all-errors http://localhost:3001/api/health
+          docker exec udon udon backup
+      - name: Logs
+        if: failure()
+        run: |
+          docker compose logs || true
+          docker logs udon || true
